@@ -379,6 +379,10 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		case "modrinth":
 			modLoader = storage.ModLoaderModrinth
 		}
+		// Uploaded Modrinth packs (.mrpack) are installed by the Modrinth server type
+		if _, ok := s.manualMrpackPath(ctx, modpack); ok {
+			modLoader = storage.ModLoaderModrinth
+		}
 
 		// Get MC version from modpack if not explicitly set
 		if msg.McVersion == "" {
@@ -612,7 +616,12 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 	// Configure modpack if selected
 	if msg.ModpackId != "" {
 		modpack, _ := s.store.GetIndexedModpack(ctx, msg.ModpackId)
-		if modpack != nil && modpack.Indexer == "manual" {
+		if mrpackPath, ok := s.manualMrpackPath(ctx, modpack); ok {
+			// For uploaded Modrinth packs, copy the .mrpack and use MODRINTH_MODPACK
+			if err := installManualMrpack(mrpackPath, server.DataPath, serverConfig); err != nil {
+				s.log.Error("Failed to copy mrpack for server %s: %v", server.ID, err)
+			}
+		} else if modpack != nil && modpack.Indexer == "manual" {
 			// For manual modpacks, copy the zip file
 			modpackFile, err := s.store.GetIndexedModpackFiles(ctx, msg.ModpackId)
 			if err == nil && len(modpackFile) > 0 {
@@ -894,8 +903,18 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		if err == nil {
 			modpackURL := modpack.WebsiteURL
 
-			switch modpack.Indexer {
-			case "fuego", "manual":
+			mrpackPath, isMrpack := s.manualMrpackPath(ctx, modpack)
+
+			switch {
+			case isMrpack:
+				// Uploaded Modrinth pack: copy the .mrpack and use MODRINTH_MODPACK
+				server.ModLoader = storage.ModLoaderModrinth
+				needsRecreation = true
+
+				if err := installManualMrpack(mrpackPath, server.DataPath, serverConfig); err != nil {
+					s.log.Error("Failed to copy mrpack for server %s: %v", server.ID, err)
+				}
+			case modpack.Indexer == "fuego" || modpack.Indexer == "manual":
 				server.ModLoader = storage.ModLoaderAutoCurseForge
 				needsRecreation = true
 
@@ -905,7 +924,7 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 				} else {
 					serverConfig.CFPageURL = &modpackURL
 				}
-			case "modrinth":
+			case modpack.Indexer == "modrinth":
 				server.ModLoader = storage.ModLoaderModrinth
 				needsRecreation = true
 
@@ -1574,4 +1593,28 @@ func (s *ServerService) GetNextAvailablePort(ctx context.Context, req *connect.R
 		Port:      nextPort,
 		UsedPorts: usedPorts,
 	}), nil
+}
+
+// manualMrpackPath returns the stored file of an uploaded modpack when it is a
+// Modrinth .mrpack (uploaded CurseForge packs are stored as .zip).
+func (s *ServerService) manualMrpackPath(ctx context.Context, modpack *storage.IndexedModpack) (string, bool) {
+	if modpack == nil || modpack.Indexer != "manual" {
+		return "", false
+	}
+	modpackFiles, err := s.store.GetIndexedModpackFiles(ctx, modpack.ID)
+	if err != nil || len(modpackFiles) == 0 || !isMrpackPath(modpackFiles[0].DownloadURL) {
+		return "", false
+	}
+	return modpackFiles[0].DownloadURL, true
+}
+
+// installManualMrpack copies an uploaded .mrpack into the server data directory
+// and points MODRINTH_MODPACK at it (the container mounts the data dir at /data).
+func installManualMrpack(sourcePath, dataPath string, serverConfig *storage.ServerConfig) error {
+	if err := files.CopyFile(sourcePath, filepath.Join(dataPath, "modpack.mrpack")); err != nil {
+		return err
+	}
+	modrinthModpack := "/data/modpack.mrpack"
+	serverConfig.ModrinthModpack = &modrinthModpack
+	return nil
 }

@@ -257,8 +257,8 @@
 		if (!files || files.length === 0) return;
 
 		const file = files[0];
-		if (!file.name.endsWith('.zip')) {
-			toast.error('Please select a valid modpack ZIP file');
+		if (!/\.(zip|mrpack)$/i.test(file.name)) {
+			toast.error('Please select a valid modpack file (.zip or .mrpack)');
 			return;
 		}
 
@@ -281,7 +281,7 @@
 			// Import the uploaded modpack
 			const result = await rpcClient.modpack.importUploadedModpack({
 				uploadSessionId: uploadResult.sessionId,
-				name: file.name.replace('.zip', ''),
+				name: file.name.replace(/\.(zip|mrpack)$/i, ''),
 				description: ''
 			});
 
@@ -521,7 +521,7 @@
 				<input
 					bind:this={fileInput}
 					type="file"
-					accept=".zip"
+					accept=".zip,.mrpack"
 					onchange={handleModpackUpload}
 					class="hidden"
 				/>

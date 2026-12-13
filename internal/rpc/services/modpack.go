@@ -515,10 +515,11 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		}
 	}
 
-	// Validate file extension
-	if !strings.HasSuffix(strings.ToLower(originalFilename), ".zip") {
+	// Validate file extension: CurseForge .zip or Modrinth .mrpack
+	isMrpack := isMrpackPath(originalFilename)
+	if !isMrpack && !strings.HasSuffix(strings.ToLower(originalFilename), ".zip") {
 		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("modpack must be a ZIP file"))
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("modpack must be a ZIP (CurseForge) or MRPACK (Modrinth) file"))
 	}
 
 	// Open zip file for reading
@@ -529,83 +530,120 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 	}
 	defer zipReader.Close()
 
-	// Look for manifest.json to determine modpack type
-	var manifestFile *zip.File
-	for _, f := range zipReader.File {
-		if f.Name == "manifest.json" || strings.HasSuffix(f.Name, "/manifest.json") {
-			manifestFile = f
-			break
+	var (
+		packName        string
+		packVersion     string
+		packAuthor      string
+		packDescription string
+		mcVersion       string
+		modLoader       storage.ModLoader
+	)
+
+	if isMrpack {
+		// Modrinth: read modrinth.index.json
+		index, err := readMrpackIndex(&zipReader.Reader)
+		if err != nil {
+			s.log.Error("Failed to read mrpack index: %v", err)
+			cleanupOnError()
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
-	}
+		packName = index.Name
+		packVersion = index.VersionID
+		packDescription = index.Summary
+		mcVersion = index.MinecraftVersion()
+		if matched, ok := index.ModLoader(); ok {
+			modLoader = matched
+		}
+	} else {
+		// Look for manifest.json to determine modpack type
+		var manifestFile *zip.File
+		for _, f := range zipReader.File {
+			if f.Name == "manifest.json" || strings.HasSuffix(f.Name, "/manifest.json") {
+				manifestFile = f
+				break
+			}
+		}
 
-	if manifestFile == nil {
-		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("no manifest.json found in modpack"))
-	}
+		if manifestFile == nil {
+			cleanupOnError()
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("no manifest.json found in modpack"))
+		}
 
-	// Read manifest
-	manifestReader, err := manifestFile.Open()
-	if err != nil {
-		s.log.Error("Failed to open manifest: %v", err)
-		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to read manifest"))
-	}
-	defer manifestReader.Close()
+		// Read manifest
+		manifestReader, err := manifestFile.Open()
+		if err != nil {
+			s.log.Error("Failed to open manifest: %v", err)
+			cleanupOnError()
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to read manifest"))
+		}
+		defer manifestReader.Close()
 
-	var manifest struct {
-		Name        string `json:"name"`
-		Version     string `json:"version"`
-		Author      string `json:"author"`
-		Description string `json:"description,omitempty"`
-		Minecraft   struct {
-			Version    string `json:"version"`
-			ModLoaders []struct {
-				ID      string `json:"id"`
-				Primary bool   `json:"primary"`
-			} `json:"modLoaders"`
-		} `json:"minecraft"`
-	}
+		var manifest struct {
+			Name        string `json:"name"`
+			Version     string `json:"version"`
+			Author      string `json:"author"`
+			Description string `json:"description,omitempty"`
+			Minecraft   struct {
+				Version    string `json:"version"`
+				ModLoaders []struct {
+					ID      string `json:"id"`
+					Primary bool   `json:"primary"`
+				} `json:"modLoaders"`
+			} `json:"minecraft"`
+		}
 
-	if err := json.NewDecoder(manifestReader).Decode(&manifest); err != nil {
-		s.log.Error("Failed to parse manifest: %v", err)
-		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid manifest.json"))
+		if err := json.NewDecoder(manifestReader).Decode(&manifest); err != nil {
+			s.log.Error("Failed to parse manifest: %v", err)
+			cleanupOnError()
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid manifest.json"))
+		}
+
+		packName = manifest.Name
+		packVersion = manifest.Version
+		packAuthor = manifest.Author
+		packDescription = manifest.Description
+		mcVersion = manifest.Minecraft.Version
+
+		// Determine mod loader from manifest
+		loaderID := ""
+		for _, ml := range manifest.Minecraft.ModLoaders {
+			if loaderID == "" || ml.Primary {
+				loaderID = ml.ID
+			}
+		}
+		if matched, ok := minecraft.MatchModLoader(loaderID); ok {
+			modLoader = matched
+		}
 	}
 
 	// Generate ID for the uploaded modpack
 	modpackID = uuid.New().String()
 
-	// Determine mod loader from manifest
-	var modLoader storage.ModLoader
-	loaderID := ""
-	for _, ml := range manifest.Minecraft.ModLoaders {
-		if loaderID == "" || ml.Primary {
-			loaderID = ml.ID
-		}
-	}
-	if matched, ok := minecraft.MatchModLoader(loaderID); ok {
-		modLoader = matched
-	}
-
 	if modLoader == "" {
 		modLoader = storage.ModLoaderCustom
 	}
 
-	javaVersion := docker.GetRequiredJavaVersion(manifest.Minecraft.Version, modLoader)
-	dockerImage := docker.GetOptimalDockerTag(manifest.Minecraft.Version, modLoader, false)
+	javaVersion := docker.GetRequiredJavaVersion(mcVersion, modLoader)
+	dockerImage := docker.GetOptimalDockerTag(mcVersion, modLoader, false)
+
+	// CurseForge manifests have an author; Modrinth indexes do not
+	summary := fmt.Sprintf("Version %s by %s", packVersion, packAuthor)
+	if isMrpack {
+		summary = fmt.Sprintf("Version %s", packVersion)
+	}
 
 	// Create database entry
-	gameVersionsJSON, _ := json.Marshal([]string{manifest.Minecraft.Version})
+	gameVersionsJSON, _ := json.Marshal([]string{mcVersion})
 	modLoadersJSON, _ := json.Marshal([]string{string(modLoader)})
 
 	dbModpack := &storage.IndexedModpack{
 		ID:             modpackID,
 		IndexerID:      modpackID,
 		Indexer:        "manual",
-		Name:           manifest.Name,
-		Slug:           strings.ToLower(strings.ReplaceAll(manifest.Name, " ", "-")),
-		Summary:        fmt.Sprintf("Version %s by %s", manifest.Version, manifest.Author),
-		Description:    manifest.Description,
+		Name:           packName,
+		Slug:           strings.ToLower(strings.ReplaceAll(packName, " ", "-")),
+		Summary:        summary,
+		Description:    packDescription,
 		LogoURL:        "", // No logo for manual uploads
 		WebsiteURL:     "",
 		DownloadCount:  0,
@@ -616,7 +654,7 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		DateCreated:    time.Now(),
 		DateModified:   time.Now(),
 		DateReleased:   time.Now(),
-		MCVersion:      manifest.Minecraft.Version,
+		MCVersion:      mcVersion,
 		JavaVersion:    javaVersion,
 		DockerImage:    dockerImage,
 		RecommendedRAM: 6144, // 6GB for modpacks
@@ -645,8 +683,12 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 	}
 	fileSize := fileInfo.Size()
 
-	// Move file from temp location to storage
-	destPath := filepath.Join(manualDir, modpackID+".zip")
+	// Move file from temp location to storage, keeping the format in the extension
+	ext := ".zip"
+	if isMrpack {
+		ext = ".mrpack"
+	}
+	destPath := filepath.Join(manualDir, modpackID+ext)
 	if err := os.Rename(tempPath, destPath); err != nil {
 		// If rename fails (cross-device), fall back to copy
 		if err := files.CopyFile(tempPath, destPath); err != nil {
@@ -680,7 +722,7 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		// Don't fail the upload, just log the error
 	}
 
-	s.log.Info("Successfully imported uploaded modpack '%s' (id: %s) from session %s", manifest.Name, modpackID, msg.UploadSessionId)
+	s.log.Info("Successfully imported uploaded modpack '%s' (id: %s) from session %s", packName, modpackID, msg.UploadSessionId)
 
 	// Convert to proto format for response
 	javaVersionInt, _ := strconv.Atoi(dbModpack.JavaVersion)
@@ -710,9 +752,14 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		IsFavorited:    false,
 	}
 
+	message := fmt.Sprintf("Modpack '%s' v%s by %s uploaded successfully", packName, packVersion, packAuthor)
+	if isMrpack {
+		message = fmt.Sprintf("Modpack '%s' v%s uploaded successfully", packName, packVersion)
+	}
+
 	return connect.NewResponse(&v1.ImportUploadedModpackResponse{
 		Modpack: protoModpack,
-		Message: fmt.Sprintf("Modpack '%s' v%s by %s uploaded successfully", manifest.Name, manifest.Version, manifest.Author),
+		Message: message,
 	}), nil
 }
 
