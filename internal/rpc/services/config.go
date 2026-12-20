@@ -320,6 +320,7 @@ func buildConfigCategories(config any) ([]*v1.ConfigCategory, error) {
 		{Name: "Auto-Stop", Properties: []*v1.ConfigProperty{}},
 		{Name: "CurseForge", Properties: []*v1.ConfigProperty{}},
 		{Name: "Modrinth", Properties: []*v1.ConfigProperty{}},
+		{Name: "GTNH", Properties: []*v1.ConfigProperty{}},
 	}
 
 	configValue := reflect.ValueOf(config).Elem()
@@ -508,6 +509,10 @@ func getCategoryIndex(key string) int {
 		"modrinthProjects", "modrinthDownloadDependencies", "modrinthProjectsDefaultVersionType",
 		"versionFromModrinthProjects":
 		return 12
+
+	// GTNH (13)
+	case "gtnhPackVersion", "skipGtnhUpdateCheck", "gtnhUseDailyBuild", "gtnhDeleteBackups":
+		return 13
 
 	default:
 		return -1 // Unknown

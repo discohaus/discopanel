@@ -39,6 +39,7 @@ enum ModLoader {
   MOD_LOADER_MODRINTH = 15;
   MOD_LOADER_NEOFORGE = 16;
   MOD_LOADER_FOLIA = 17;
+  MOD_LOADER_GTNH = 18;
 }
 
 // System user account

@@ -197,7 +197,8 @@
 			[ModLoader.ARCLIGHT]: 'mods',
 			[ModLoader.AUTO_CURSEFORGE]: 'mods',
 			[ModLoader.MODRINTH]: 'mods',
-			[ModLoader.FOLIA]: 'plugins'
+			[ModLoader.FOLIA]: 'plugins',
+			[ModLoader.GTNH]: 'mods'
 		};
 
 		return modLoaderInfo[server.modLoader] || 'mods';

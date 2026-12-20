@@ -67,6 +67,7 @@ const (
 	ModLoaderCurseForge     ModLoader = "curseforge"
 	ModLoaderFTBA           ModLoader = "ftba"
 	ModLoaderModrinth       ModLoader = "modrinth"
+	ModLoaderGTNH           ModLoader = "gtnh"
 )
 
 type Server struct {
@@ -305,6 +306,12 @@ type ServerConfig struct {
 	ModrinthDownloadDependencies       *string `json:"modrinthDownloadDependencies" env:"MODRINTH_DOWNLOAD_DEPENDENCIES" default:"none" desc:"Dependency download mode (none, required, optional)" input:"select" label:"Modrinth Download Dependencies"`
 	ModrinthProjectsDefaultVersionType *string `json:"modrinthProjectsDefaultVersionType" env:"MODRINTH_PROJECTS_DEFAULT_VERSION_TYPE" default:"release" desc:"Default version type to select (release, beta, alpha)" input:"select" label:"Modrinth Default Version Type"`
 	VersionFromModrinthProjects        *bool   `json:"versionFromModrinthProjects" env:"VERSION_FROM_MODRINTH_PROJECTS" default:"false" desc:"Automatically set VERSION from Modrinth project compatibility" input:"checkbox" label:"Version From Modrinth Projects"`
+
+	// GTNH
+	GTNHPackVersion     *string `json:"gtnhPackVersion" env:"GTNH_PACK_VERSION" default:"latest" desc:"GTNH pack version to install (e.g., latest, latest-beta, 2.8.4, or daily build run ID)" input:"text" label:"GTNH Pack Version"`
+	SkipGTNHUpdateCheck *bool   `json:"skipGtnhUpdateCheck" env:"SKIP_GTNH_UPDATE_CHECK" default:"false" desc:"Skip GTNH download and update checks on startup" input:"checkbox" label:"Skip GTNH Update Check"`
+	GTNHUseDailyBuild   *bool   `json:"gtnhUseDailyBuild" env:"GTNH_USE_DAILY_BUILD" default:"false" desc:"Download GTNH daily builds from GitHub Actions (requires GH_TOKEN)" input:"checkbox" label:"Use Daily Build"`
+	GTNHDeleteBackups   *bool   `json:"gtnhDeleteBackups" env:"GTNH_DELETE_BACKUPS" default:"false" desc:"Delete GTNH backups created during upgrades" input:"checkbox" label:"Delete Upgrade Backups"`
 }
 
 type Mod struct {
