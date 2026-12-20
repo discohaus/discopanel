@@ -164,6 +164,8 @@ func dbModLoaderToProto(loader storage.ModLoader) v1.ModLoader {
 		return v1.ModLoader_MOD_LOADER_AUTO_CURSEFORGE
 	case storage.ModLoaderModrinth:
 		return v1.ModLoader_MOD_LOADER_MODRINTH
+	case storage.ModLoaderGTNH:
+		return v1.ModLoader_MOD_LOADER_GTNH
 	case storage.ModLoaderNeoForge:
 		return v1.ModLoader_MOD_LOADER_NEOFORGE
 	default:
@@ -204,6 +206,8 @@ func protoModLoaderToDB(loader v1.ModLoader) storage.ModLoader {
 		return storage.ModLoaderAutoCurseForge
 	case v1.ModLoader_MOD_LOADER_MODRINTH:
 		return storage.ModLoaderModrinth
+	case v1.ModLoader_MOD_LOADER_GTNH:
+		return storage.ModLoaderGTNH
 	case v1.ModLoader_MOD_LOADER_NEOFORGE:
 		return storage.ModLoaderNeoForge
 	default:
@@ -392,6 +396,10 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		if msg.Memory < 4096 {
 			msg.Memory = 4096
 		}
+	}
+
+	if modLoader == storage.ModLoaderGTNH && msg.McVersion == "" {
+		msg.McVersion = "1.7.10"
 	}
 
 	// Validate request

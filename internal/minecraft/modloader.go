@@ -331,6 +331,16 @@ func GetModLoaderInfo(loader models.ModLoader) ModLoaderInfo {
 			ConfigDirectory: "config",
 			FileExtensions:  []string{".jar"},
 		}
+	case models.ModLoaderGTNH:
+		return ModLoaderInfo{
+			Name:            string(loader),
+			DisplayName:     "GTNH",
+			Description:     "GregTech: New Horizons modpack (Minecraft 1.7.10)",
+			Category:        "Modpack",
+			ModsDirectory:   "mods",
+			ConfigDirectory: "config",
+			FileExtensions:  []string{".jar"},
+		}
 
 	default:
 		return ModLoaderInfo{
@@ -414,6 +424,7 @@ func GetAllModLoaders() []ModLoaderInfo {
 		models.ModLoaderCurseForge,
 		models.ModLoaderFTBA,
 		models.ModLoaderModrinth,
+		models.ModLoaderGTNH,
 	}
 
 	infos := make([]ModLoaderInfo, len(loaders))

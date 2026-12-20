@@ -162,7 +162,7 @@ func GetTPSCommand(modLoader models.ModLoader) string {
 	switch modLoader {
 	case models.ModLoaderPaper, models.ModLoaderFolia, models.ModLoaderPurpur, models.ModLoaderSpigot, models.ModLoaderBukkit, models.ModLoaderPufferfish:
 		return "tps"
-	case models.ModLoaderForge:
+	case models.ModLoaderForge, models.ModLoaderGTNH:
 		return "forge tps"
 	case models.ModLoaderNeoForge:
 		return "neoforge tps"
