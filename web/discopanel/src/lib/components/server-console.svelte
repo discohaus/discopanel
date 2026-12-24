@@ -199,6 +199,7 @@
 
 	onDestroy(() => {
 		untrack(() => cleanupWebSocket());
+		clearCompletions();
 		if (commandTimeout) clearTimeout(commandTimeout);
 	});
 
@@ -242,6 +243,7 @@
 				sourceFilter = 'all';
 				expandedId = null;
 				command = '';
+				clearCompletions();
 				unseenLines = 0;
 
 				if (active) {
@@ -282,7 +284,14 @@
 
 		const unsubCommandCompletionsResult = wsClient.onCommandCompletionsResult((result) => {
 			if (result.serverId === server.id) {
-				handleCompletionResult(result.command, result.tokens);
+				handleCompletionResult(
+					result.command,
+					result.cursor,
+					result.tokens,
+					result.replaceStart,
+					result.replaceEnd,
+					result.usageHints
+				);
 			}
 		});
 
@@ -396,10 +405,12 @@
 
 	$effect(() => {
 		const serverId = server.id;
+		const serverUp = canSend;
 		if (!serverId) {
 			completionSupported = false;
 			return;
 		}
+		void serverUp;
 		const req = create(IsCommandCompletionAvailableRequestSchema, { id: serverId });
 		rpcClient.server
 			.isCommandCompletionAvailable(req, silentCallOptions)
@@ -412,6 +423,9 @@
 	});
 
 	let completionTokens = $state<CommandToken[]>([]);
+	let completionUsageHints = $state<string[]>([]);
+	let completionReplaceStart = $state(0);
+	let completionReplaceEnd = $state(0);
 	let selectedTokenIndex = $state(0);
 	let showCompletions = $state(false);
 	let completionEnabled = $state(
@@ -419,20 +433,41 @@
 			? localStorage.getItem('discopanel_completion_enabled') !== 'false'
 			: true
 	);
-	// Input string matching the pending completion request
-	let pendingCompletionCmd = '';
+	let completionDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+	let completionFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+	let completionGeneration = 0;
+	// Command and cursor position the open or in-flight suggestions belong to
+	let pendingCompletionCmd: string | null = null;
+	let pendingCompletionCursor = 0;
 	let completionAnswered = false;
+	let suppressAutoComplete = false;
+
+	function currentCursor(): number {
+		return inputRef?.selectionStart ?? command.length;
+	}
 
 	function toggleCompletion() {
 		completionEnabled = !completionEnabled;
 		if (typeof window !== 'undefined') {
 			localStorage.setItem('discopanel_completion_enabled', String(completionEnabled));
 		}
+		if (!completionEnabled) {
+			clearCompletions();
+		}
 	}
 
 	function clearCompletions() {
-		pendingCompletionCmd = '';
+		completionGeneration++;
+		if (completionDebounceTimer) clearTimeout(completionDebounceTimer);
+		if (completionFallbackTimer) clearTimeout(completionFallbackTimer);
+		completionDebounceTimer = null;
+		completionFallbackTimer = null;
+		pendingCompletionCmd = null;
+		pendingCompletionCursor = 0;
 		completionTokens = [];
+		completionUsageHints = [];
+		completionReplaceStart = 0;
+		completionReplaceEnd = 0;
 		showCompletions = false;
 	}
 
@@ -448,48 +483,160 @@
 			clearCompletions();
 			return;
 		}
-		untrack(() => fetchCompletions(currentCmd));
+		if (suppressAutoComplete) {
+			suppressAutoComplete = false;
+			return;
+		}
+		untrack(() => scheduleCompletions(currentCmd, currentCursor()));
 	});
 
-	// Ignore completion results for outdated input
-	function handleCompletionResult(cmd: string, tokens: CommandToken[]) {
-		if (!cmd || cmd !== pendingCompletionCmd) return;
+	// Applies suggestions only when they answer the current input & cursor
+	function handleCompletionResult(
+		cmd: string,
+		cursor: number | undefined,
+		tokens: CommandToken[],
+		replaceStart: number,
+		replaceEnd: number,
+		usageHints: string[]
+	) {
+		if (pendingCompletionCmd === null || cmd !== pendingCompletionCmd || completionAnswered) return;
+		if (cursor !== undefined && cursor !== pendingCompletionCursor) return;
 		completionAnswered = true;
+		if (completionFallbackTimer) clearTimeout(completionFallbackTimer);
+		completionFallbackTimer = null;
 		completionTokens = tokens;
+		completionUsageHints = usageHints;
+		completionReplaceStart = replaceStart;
+		completionReplaceEnd = replaceEnd;
 		selectedTokenIndex = 0;
-		showCompletions = tokens.length > 0;
+		showCompletions = tokens.length > 0 || usageHints.length > 0;
 	}
 
-	function fetchCompletions(cmd: string) {
+	function scheduleCompletions(cmd: string, cursor: number, immediate = false) {
+		if (completionDebounceTimer) clearTimeout(completionDebounceTimer);
+		if (completionFallbackTimer) clearTimeout(completionFallbackTimer);
+		const generation = ++completionGeneration;
+		const clampedCursor = Math.max(0, Math.min(cursor, cmd.length));
 		pendingCompletionCmd = cmd;
+		pendingCompletionCursor = clampedCursor;
 		completionAnswered = false;
-		if (!wsClient.sendCommandCompletions(server.id, cmd)) {
-			fetchCompletionsViaRpc(cmd);
+		if (immediate) {
+			fetchCompletions(cmd, clampedCursor, generation);
+			return;
+		}
+		completionDebounceTimer = setTimeout(() => {
+			completionDebounceTimer = null;
+			fetchCompletions(cmd, clampedCursor, generation);
+		}, 60);
+	}
+
+	function fetchCompletions(cmd: string, cursor: number, generation: number) {
+		if (
+			generation !== completionGeneration ||
+			pendingCompletionCmd !== cmd ||
+			pendingCompletionCursor !== cursor
+		) {
+			return;
+		}
+		if (!wsClient.sendCommandCompletions(server.id, cmd, cursor)) {
+			void fetchCompletionsViaRpc(cmd, cursor, generation);
 			return;
 		}
 		// Fall back to RPC if WebSocket times out
-		setTimeout(() => {
-			if (pendingCompletionCmd === cmd && !completionAnswered) fetchCompletionsViaRpc(cmd);
+		completionFallbackTimer = setTimeout(() => {
+			completionFallbackTimer = null;
+			if (generation === completionGeneration && !completionAnswered) {
+				void fetchCompletionsViaRpc(cmd, cursor, generation);
+			}
 		}, 500);
 	}
 
-	async function fetchCompletionsViaRpc(cmd: string) {
+	async function fetchCompletionsViaRpc(cmd: string, cursor: number, generation: number) {
 		try {
-			const req = create(GetCommandCompletionsRequestSchema, { id: server.id, command: cmd });
+			const req = create(GetCommandCompletionsRequestSchema, {
+				id: server.id,
+				command: cmd,
+				cursor
+			});
 			const res = await rpcClient.server.getCommandCompletions(req, silentCallOptions);
-			handleCompletionResult(cmd, res.tokens);
+			if (generation !== completionGeneration) return;
+			handleCompletionResult(
+				cmd,
+				cursor,
+				res.tokens,
+				res.replaceStart,
+				res.replaceEnd,
+				res.usageHints
+			);
 		} catch {
-			if (pendingCompletionCmd === cmd) clearCompletions();
+			if (generation === completionGeneration && pendingCompletionCmd === cmd) clearCompletions();
 		}
 	}
 
+	// Tracks unclosed [...] or {...} outside quotes (selectors / item components / NBT)
+	function hasUnclosedDelimiter(text: string): boolean {
+		let brackets = 0;
+		let braces = 0;
+		let quote: string | null = null;
+		let escaped = false;
+		for (let i = 0; i < text.length; i++) {
+			const ch = text[i];
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (quote) {
+				if (ch === '\\') escaped = true;
+				else if (ch === quote) quote = null;
+				continue;
+			}
+			if (ch === '"' || ch === "'") quote = ch;
+			else if (ch === '[') brackets++;
+			else if (ch === ']' && brackets > 0) brackets--;
+			else if (ch === '{') braces++;
+			else if (ch === '}' && braces > 0) braces--;
+		}
+		return brackets > 0 || braces > 0;
+	}
+
 	function selectCompletion(token: CommandToken) {
-		const parts = command.split(' ');
-		parts[parts.length - 1] = token.text;
-		command = parts.join(' ');
+		const start = Math.max(0, Math.min(completionReplaceStart, command.length));
+		const end = Math.max(start, Math.min(completionReplaceEnd, command.length));
+		const before = command.slice(0, start);
+		const after = command.slice(end);
+		const inserted = token.text;
+
+		const nextBeforeSpace = before + inserted;
+		const insideUnclosed = hasUnclosedDelimiter(nextBeforeSpace);
+		const endsWithContinuation = /[[{=,:!#/]$/.test(inserted);
+		const alreadyHasSpace = after.startsWith(' ');
+		const suffix = !insideUnclosed && !endsWithContinuation && !alreadyHasSpace ? ' ' : '';
+
+		const nextCommand = nextBeforeSpace + suffix + after;
+		const nextCursor = nextBeforeSpace.length + suffix.length;
+
 		clearCompletions();
 		isNavigatingHistory = false;
-		inputRef?.focus();
+		suppressAutoComplete = true;
+		command = nextCommand;
+
+		queueMicrotask(() => {
+			if (inputRef) {
+				inputRef.focus();
+				inputRef.setSelectionRange(nextCursor, nextCursor);
+			}
+			if (completionSupported && completionEnabled && canSend) {
+				scheduleCompletions(nextCommand, nextCursor, true);
+			}
+		});
+	}
+
+	function handleCursorMove() {
+		if (!completionSupported || !completionEnabled || !canSend || isNavigatingHistory) return;
+		if (!command.trim()) return;
+		const pos = currentCursor();
+		if (command === pendingCompletionCmd && pos === pendingCompletionCursor) return;
+		scheduleCompletions(command, pos);
 	}
 
 	function handleInputKeydown(e: KeyboardEvent) {
@@ -509,25 +656,36 @@
 			}
 		}
 
-		if (showCompletions && completionTokens.length > 0) {
-			if (e.key === 'ArrowDown') {
-				e.preventDefault();
-				selectedTokenIndex = (selectedTokenIndex + 1) % completionTokens.length;
-				return;
-			} else if (e.key === 'ArrowUp') {
-				e.preventDefault();
-				selectedTokenIndex =
-					(selectedTokenIndex - 1 + completionTokens.length) % completionTokens.length;
-				return;
+		if (showCompletions) {
+			if (completionTokens.length > 0) {
+				if (e.key === 'ArrowDown') {
+					e.preventDefault();
+					selectedTokenIndex = (selectedTokenIndex + 1) % completionTokens.length;
+					return;
+				} else if (e.key === 'ArrowUp') {
+					e.preventDefault();
+					selectedTokenIndex =
+						(selectedTokenIndex - 1 + completionTokens.length) % completionTokens.length;
+					return;
+				} else if (e.key === 'Tab') {
+					e.preventDefault();
+					selectCompletion(completionTokens[selectedTokenIndex]);
+					return;
+				}
 			} else if (e.key === 'Tab') {
+				// Usage hints are informational only and must not be inserted on Tab
 				e.preventDefault();
-				selectCompletion(completionTokens[selectedTokenIndex]);
 				return;
-			} else if (e.key === 'Escape') {
+			}
+			if (e.key === 'Escape') {
 				e.preventDefault();
 				clearCompletions();
 				return;
 			}
+		} else if (e.key === 'Tab' && completionSupported && completionEnabled && canSend) {
+			e.preventDefault();
+			scheduleCompletions(command, currentCursor(), true);
+			return;
 		}
 
 		if (e.key === 'Enter') {
@@ -966,6 +1124,7 @@
 		{#if showCompletions}
 			<CommandCompletionOverlay
 				tokens={completionTokens}
+				usageHints={completionUsageHints}
 				selectedIndex={selectedTokenIndex}
 				onSelect={selectCompletion}
 			/>
@@ -981,11 +1140,13 @@
 			type="text"
 			bind:this={inputRef}
 			placeholder={canSend
-				? 'Type a command, ↑ for history'
+				? 'Type a command, Tab to complete, ↑ for history'
 				: 'Server must be running to send commands'}
 			bind:value={command}
 			disabled={!canSend}
 			onkeydown={handleInputKeydown}
+			onkeyup={handleCursorMove}
+			onclick={handleCursorMove}
 			spellcheck="false"
 			autocomplete="off"
 			class="min-w-0 flex-1 bg-transparent font-mono text-sm text-terminal-foreground outline-none placeholder:text-terminal-foreground/30 disabled:cursor-not-allowed"

@@ -28,6 +28,7 @@ message AgentMessage {
     TickThreadSample tick_thread_sample = 10;
     FatalError fatal_error = 11;
     CaptureArmed capture_armed = 12;
+    CommandCompletionResponse command_completion_response = 13;
   }
 }
 
@@ -39,6 +40,7 @@ message PanelMessage {
     ChatMessage chat_message = 2;
     ExitAck exit_ack = 3;
     ThreadDumpRequest thread_dump_request = 4;
+    CommandCompletionRequest command_completion_request = 5;
   }
 }
 
@@ -294,4 +296,36 @@ message ChatMessage {
 message ExitAck {
   // Echoes exited_at_unix_ms of the recorded report
   int64 exited_at_unix_ms = 1;
+}
+
+// Requests live command suggestions from the running JVM
+message CommandCompletionRequest {
+  string request_id = 1;
+  string command = 2;
+  // 0-based cursor index in command; omitted or negative means end of command
+  optional int32 cursor = 3;
+}
+
+// One selectable completion suggestion
+message CommandToken {
+  string text = 1;
+  bool is_optional = 2;
+  bool is_argument = 3;
+  bool is_static = 4;
+  bool is_player = 5;
+  // Optional native tooltip (e.g. "All players")
+  string tooltip = 6;
+}
+
+// Returns live completion suggestions, replacement span, and syntax hints
+message CommandCompletionResponse {
+  string request_id = 1;
+  repeated CommandToken tokens = 2;
+  // True once the server's command registry answered this query
+  bool ready = 3;
+  // 0-based [start, end) span in command to replace when accepting a token
+  int32 replace_start = 4;
+  int32 replace_end = 5;
+  // Native usage/placeholder hints for the current argument position (not inserted on Tab)
+  repeated string usage_hints = 6;
 }

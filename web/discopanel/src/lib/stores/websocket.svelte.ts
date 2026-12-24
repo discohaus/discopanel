@@ -486,7 +486,7 @@ class WebSocketClient {
 		return this.send(toBinary(WebSocketClientMessageSchema, msg));
 	}
 
-	sendCommandCompletions(serverId: string, command: string): boolean {
+	sendCommandCompletions(serverId: string, command: string, cursor?: number): boolean {
 		if (this.state.connectionState !== 'authenticated') {
 			return false;
 		}
@@ -495,7 +495,11 @@ class WebSocketClient {
 			type: WSMessageType.WS_MESSAGE_TYPE_COMMAND_COMPLETIONS,
 			payload: {
 				case: 'commandCompletions',
-				value: create(CommandCompletionsMessageSchema, { serverId, command })
+				value: create(CommandCompletionsMessageSchema, {
+					serverId,
+					command,
+					...(cursor !== undefined ? { cursor } : {})
+				})
 			}
 		});
 		return this.send(toBinary(WebSocketClientMessageSchema, msg));

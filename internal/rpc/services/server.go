@@ -33,7 +33,6 @@ import (
 	"github.com/discohaus/discopanel/pkg/files"
 	"github.com/discohaus/discopanel/pkg/indexers"
 	"github.com/discohaus/discopanel/pkg/logger"
-	"github.com/discohaus/discopanel/pkg/mcconsole"
 	"github.com/discohaus/discopanel/pkg/minecraft"
 	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
@@ -1164,14 +1163,17 @@ func (s *ServerService) SendCommand(ctx context.Context, req *connect.Request[v1
 
 // Predicts completions for a partially typed console command
 func (s *ServerService) GetCommandCompletions(ctx context.Context, req *connect.Request[v1.GetCommandCompletionsRequest]) (*connect.Response[v1.GetCommandCompletionsResponse], error) {
-	tokens, err := s.completion.GetCompletion(ctx, req.Msg.Id, req.Msg.Command)
+	result, err := s.completion.GetCompletion(ctx, req.Msg.Id, req.Msg.Command, req.Msg.Cursor)
 	if err != nil {
 		s.log.Warn("Failed to get command completions for server %s: %v", req.Msg.Id, err)
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 
 	return connect.NewResponse(&v1.GetCommandCompletionsResponse{
-		Tokens: mcconsole.ProtoTokens(tokens),
+		Tokens:       result.Tokens,
+		ReplaceStart: result.ReplaceStart,
+		ReplaceEnd:   result.ReplaceEnd,
+		UsageHints:   result.UsageHints,
 	}), nil
 }
 

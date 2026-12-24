@@ -16,7 +16,6 @@ import (
 	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/internal/rbac"
 	"github.com/discohaus/discopanel/pkg/logger"
-	"github.com/discohaus/discopanel/pkg/mcconsole"
 	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/gorilla/websocket"
@@ -519,36 +518,43 @@ func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 
 	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
 	if err != nil || !allowed {
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, msg.Cursor, nil)
 		return
 	}
 
 	if c.hub.completion == nil {
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, msg.Cursor, nil)
 		return
 	}
 
 	ctx := context.Background()
-	tokens, err := c.hub.completion.GetCompletion(ctx, msg.ServerId, msg.Command)
+	result, err := c.hub.completion.GetCompletion(ctx, msg.ServerId, msg.Command, msg.Cursor)
 	if err != nil {
 		c.hub.log.Warn("Failed to get WS completions for server %s: %v", msg.ServerId, err)
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, msg.Cursor, nil)
 		return
 	}
 
-	c.sendCommandCompletionsResult(msg.ServerId, msg.Command, mcconsole.ProtoTokens(tokens))
+	c.sendCommandCompletionsResult(msg.ServerId, msg.Command, msg.Cursor, result)
 }
 
-// Sends autocomplete tokens paired with original command text
-func (c *Client) sendCommandCompletionsResult(serverId, command string, tokens []*v1.CommandToken) {
+// Sends autocomplete tokens paired with original command text and cursor
+func (c *Client) sendCommandCompletionsResult(serverId, command string, cursor *int32, result *command.CompletionResult) {
+	res := &v1.CommandCompletionsResultMessage{
+		ServerId: serverId,
+		Command:  command,
+		Cursor:   cursor,
+	}
+	if result != nil {
+		res.Tokens = result.Tokens
+		res.ReplaceStart = result.ReplaceStart
+		res.ReplaceEnd = result.ReplaceEnd
+		res.UsageHints = result.UsageHints
+	}
 	c.sendMessage(&v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_COMMAND_COMPLETIONS_RESULT,
 		Payload: &v1.WebSocketServerMessage_CommandCompletionsResult{
-			CommandCompletionsResult: &v1.CommandCompletionsResultMessage{
-				ServerId: serverId,
-				Command:  command,
-				Tokens:   tokens,
-			},
+			CommandCompletionsResult: res,
 		},
 	})
 }
