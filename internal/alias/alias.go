@@ -17,22 +17,22 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// Host system info for alias resolution
+// System metadata exposed to alias templates
 type Host struct {
 	UID      int    `json:"uid"`
 	GID      int    `json:"gid"`
 	Hostname string `json:"hostname"`
 }
 
-// Panel wide hostname authority injected at startup
+// Callback returning current panel hostname
 var hostnameSource func() string
 
-// Registers the resolver behind host.hostname
+// Sets callback used to resolve host.hostname
 func SetHostnameSource(fn func() string) {
 	hostnameSource = fn
 }
 
-// Single hostname for env values, any name works alike
+// Returns primary server or panel hostname
 func resolveHostname(ctx *Context) string {
 	if ctx.Server != nil && len(ctx.Server.ProxyHostnames) > 0 {
 		return ctx.Server.ProxyHostnames[0]
@@ -43,17 +43,17 @@ func resolveHostname(ctx *Context) string {
 	return ""
 }
 
-// Objects available for alias resolution
+// Data objects exposed during alias substitution
 type Context struct {
 	Server           *v1.Server
 	ServerProperties *v1.ServerProperties
 	Module           *v1.Module
-	Modules          map[string]*v1.Module // Sibling modules by name (for inter-module references)
+	Modules          map[string]*v1.Module // Sibling modules keyed by name
 	Host             *Host
 	Config           *config.Config
 }
 
-// Creates context with host info populated
+// Creates alias context with host UID and GID
 func NewContext() *Context {
 	return &Context{
 		Host: &Host{
@@ -63,7 +63,7 @@ func NewContext() *Context {
 	}
 }
 
-// Derived from host fields
+// Populates derived ports, paths, and hostname fields
 func (ctx *Context) populateComputed() {
 	if ctx.Server != nil {
 		ctx.Server.ContainerPort = int32(models.InContainerPort(ctx.Server))
@@ -86,14 +86,14 @@ func (ctx *Context) populateComputed() {
 	}
 }
 
-// Returns all available aliases with metadata
+// Lists all available aliases with current example values
 func GetAvailableAliases(ctx *Context) []*v1.AliasInfo {
 	if ctx == nil {
 		ctx = NewContext()
 	}
 	ctx.populateComputed()
 
-	// Zero values first to capture all static aliases
+	// Scan zero values first to include all static aliases
 	staticSources := []struct {
 		prefix   string
 		category v1.AliasCategory
@@ -106,7 +106,7 @@ func GetAvailableAliases(ctx *Context) []*v1.AliasInfo {
 		{"module", v1.AliasCategory_ALIAS_CATEGORY_MODULE, reflect.ValueOf(v1.Module{})},
 	}
 
-	// Context sources for populating values and dynamic aliases (slices)
+	// Scan live context values for examples and dynamic aliases
 	contextSources := []struct {
 		prefix   string
 		category v1.AliasCategory
@@ -121,14 +121,12 @@ func GetAvailableAliases(ctx *Context) []*v1.AliasInfo {
 
 	aliasMap := make(map[string]*v1.AliasInfo)
 
-	// Generate all static aliases with empty values
 	for _, src := range staticSources {
 		for _, a := range generateAliasesFromValue(src.zeroVal, src.prefix, src.category) {
 			aliasMap[a.Alias] = a
 		}
 	}
 
-	// Populate values from context and add dynamic aliases (from slices)
 	for _, src := range contextSources {
 		if v := reflect.ValueOf(src.value); v.IsValid() && !v.IsNil() {
 			for _, a := range generateAliasesFromValue(v.Elem(), src.prefix, src.category) {
@@ -146,7 +144,7 @@ func GetAvailableAliases(ctx *Context) []*v1.AliasInfo {
 		aliases = append(aliases, info)
 	}
 
-	// Sort by category then alias name for stable ordering
+	// Sort by category then name for stable output
 	sort.Slice(aliases, func(i, j int) bool {
 		if aliases[i].Category != aliases[j].Category {
 			return aliases[i].Category < aliases[j].Category
@@ -157,7 +155,7 @@ func GetAvailableAliases(ctx *Context) []*v1.AliasInfo {
 	return aliases
 }
 
-// Returns all aliases with resolved values
+// Returns map of alias placeholders to resolved values
 func GetResolvedAliases(ctx *Context) map[string]string {
 	resolved := make(map[string]string)
 	for _, info := range GetAvailableAliases(ctx) {
@@ -166,7 +164,7 @@ func GetResolvedAliases(ctx *Context) map[string]string {
 	return resolved
 }
 
-// Walks value tree and generates aliases for leaf fields
+// Recursively extracts leaf aliases from a struct or slice
 func generateAliasesFromValue(val reflect.Value, prefix string, category v1.AliasCategory) []*v1.AliasInfo {
 	var aliases []*v1.AliasInfo
 
@@ -203,7 +201,7 @@ func generateAliasesFromValue(val reflect.Value, prefix string, category v1.Alia
 			aliases = append(aliases, generateAliasesFromValue(fieldVal, prefix+"."+jsonName, category)...)
 		}
 	case reflect.Slice:
-		// Scalar lists read as leaves, first element speaks
+		// Treat string slices as leaf values using first element
 		if val.Type().Elem().Kind() == reflect.String {
 			aliases = append(aliases, &v1.AliasInfo{
 				Alias:        "{{" + prefix + "}}",
@@ -243,7 +241,7 @@ func generateAliasesFromValue(val reflect.Value, prefix string, category v1.Alia
 	return aliases
 }
 
-// Marks fields whose values must never resolve
+// Reports whether a struct field is hidden as secret
 func isSecretField(owner reflect.Type, field reflect.StructField) bool {
 	if field.Tag.Get("alias") == "secret" {
 		return true
@@ -253,7 +251,7 @@ func isSecretField(owner reflect.Type, field reflect.StructField) bool {
 
 var protoSecretCache sync.Map
 
-// Json names of password inputs declared on a proto message
+// Returns password field names defined on a protobuf message
 func protoSecretNames(t reflect.Type) map[string]bool {
 	if cached, ok := protoSecretCache.Load(t); ok {
 		return cached.(map[string]bool)
@@ -270,7 +268,7 @@ func protoSecretNames(t reflect.Type) map[string]bool {
 	return names
 }
 
-// Finds field by json tag, returns string value
+// Reads formatted struct field value by JSON tag name
 func getFieldValueByJSONName(val reflect.Value, jsonName string) string {
 	for val.Kind() == reflect.Pointer {
 		if val.IsNil() {
@@ -298,7 +296,7 @@ func getFieldValueByJSONName(val reflect.Value, jsonName string) string {
 	return ""
 }
 
-// Converts reflect value to string representation
+// Formats a reflected value as a string
 func formatValue(v reflect.Value) string {
 	if v.IsValid() && v.CanInterface() {
 		if e, ok := v.Interface().(protoreflect.Enum); ok {
@@ -325,7 +323,7 @@ func formatValue(v reflect.Value) string {
 		}
 		return formatValue(v.Elem())
 	case reflect.Slice:
-		// First element speaks for a scalar list
+		// Use first element for string slices
 		if v.Len() > 0 && v.Type().Elem().Kind() == reflect.String {
 			return v.Index(0).String()
 		}
@@ -335,7 +333,7 @@ func formatValue(v reflect.Value) string {
 	}
 }
 
-// Creates human-readable description from an alias path
+// Builds readable description text from an alias path
 func generateDescription(path string) string {
 	prefix := path
 	fieldName := path
@@ -344,7 +342,7 @@ func generateDescription(path string) string {
 		fieldName = path[i+1:]
 	}
 
-	// Converts CamelCase to words, handles acronyms
+	// Split camelCase and acronyms into words
 	var words []string
 	var current strings.Builder
 
@@ -355,7 +353,7 @@ func generateDescription(path string) string {
 		nextIsLower := !isLastChar && runes[i+1] >= 'a' && runes[i+1] <= 'z'
 
 		if isUpper {
-			// Starts new word on case transition or acronym end
+			// Split on lowercase-to-upper or acronym-end transitions
 			if current.Len() > 0 {
 				lastRune := []rune(current.String())[current.Len()-1]
 				lastWasLower := lastRune >= 'a' && lastRune <= 'z'
@@ -371,11 +369,9 @@ func generateDescription(path string) string {
 		words = append(words, current.String())
 	}
 
-	// Join and format
 	desc := strings.Join(words, " ")
 	desc = strings.ToLower(strings.ReplaceAll(desc, "_", " "))
 
-	// Capitalize first letter
 	if len(desc) > 0 {
 		desc = strings.ToUpper(string(desc[0])) + desc[1:]
 	}
@@ -383,7 +379,7 @@ func generateDescription(path string) string {
 	return fmt.Sprintf("The %s's %s", prefix, desc)
 }
 
-// Replaces alias placeholders with reflected or resolved values
+// Replaces alias placeholders in input using context values
 func Substitute(input string, ctx *Context) string {
 	if !strings.Contains(input, "{{") {
 		return input
@@ -399,7 +395,7 @@ func Substitute(input string, ctx *Context) string {
 		value  any
 	}
 
-	// Order matters - longer prefixes first (server.config before server)
+	// Match longer prefixes first so server.config precedes server
 	sources := []subSource{
 		{"host", ctx.Host},
 		{"config", ctx.Config},
@@ -422,7 +418,7 @@ func Substitute(input string, ctx *Context) string {
 	return result
 }
 
-// Finds and resolves {{prefix.*}} patterns by walking struct
+// Resolves dotted alias paths under a given prefix
 func substituteNestedPaths(input string, val reflect.Value, prefix string) string {
 	result := input
 	pattern := "{{" + prefix + "."
@@ -440,14 +436,14 @@ func substituteNestedPaths(input string, val reflect.Value, prefix string) strin
 		end += start + 2
 
 		alias := result[start:end]
-		path := alias[2 : len(alias)-2] // Strips {{ and }}
+		path := alias[2 : len(alias)-2]
 		pathParts := strings.Split(path, ".")
 
-		// Skips prefix segments, e.g. server.config is 2 segments
+		// Require at least one field segment after prefix
 		if len(pathParts) <= prefixSegments {
 			break
 		}
-		relativePath := pathParts[prefixSegments:] // Path relative to struct
+		relativePath := pathParts[prefixSegments:]
 
 		resolved := resolvePath(val, relativePath)
 		result = strings.Replace(result, alias, resolved, 1)
@@ -456,13 +452,12 @@ func substituteNestedPaths(input string, val reflect.Value, prefix string) strin
 	return result
 }
 
-// Walks struct following path segments
+// Traverses struct fields and named slices along path
 func resolvePath(val reflect.Value, path []string) string {
 	if len(path) == 0 {
 		return formatValue(val)
 	}
 
-	// Dereference pointers
 	for val.Kind() == reflect.Pointer {
 		if val.IsNil() {
 			return ""
@@ -475,7 +470,6 @@ func resolvePath(val reflect.Value, path []string) string {
 
 	switch val.Kind() {
 	case reflect.Struct:
-		// Find field by json tag
 		fieldVal := getFieldByJSONTag(val, segment)
 		if !fieldVal.IsValid() {
 			return ""
@@ -483,10 +477,9 @@ func resolvePath(val reflect.Value, path []string) string {
 		return resolvePath(fieldVal, rest)
 
 	case reflect.Slice:
-		// Find element by "name" field matching segment
+		// Match slice elements by their name field
 		for i := 0; i < val.Len(); i++ {
 			elem := val.Index(i)
-			// Dereference pointers
 			for elem.Kind() == reflect.Pointer {
 				if elem.IsNil() {
 					break
@@ -508,7 +501,7 @@ func resolvePath(val reflect.Value, path []string) string {
 	}
 }
 
-// Finds struct field by json tag, secret fields stay unresolved
+// Looks up non-secret struct field by JSON tag
 func getFieldByJSONTag(val reflect.Value, jsonName string) reflect.Value {
 	if val.Kind() != reflect.Struct {
 		return reflect.Value{}
@@ -531,11 +524,10 @@ func getFieldByJSONTag(val reflect.Value, jsonName string) reflect.Value {
 	return reflect.Value{}
 }
 
-// Handles {{modules.<name>.<field>}} patterns
+// Replaces sibling module references in input
 func substituteModuleReferences(input string, modules map[string]*v1.Module) string {
 	result := input
 
-	// Find all {{modules.*}} patterns
 	for strings.Contains(result, "{{modules.") {
 		start := strings.Index(result, "{{modules.")
 		if start == -1 {
@@ -547,9 +539,7 @@ func substituteModuleReferences(input string, modules map[string]*v1.Module) str
 		}
 		end += start + 2
 
-		// Extracts full alias, e.g. {{modules.mysql.host}}
 		alias := result[start:end]
-		// Extracts path, e.g. modules.mysql.host
 		path := alias[2 : len(alias)-2]
 		parts := strings.SplitN(path, ".", 3)
 
@@ -558,36 +548,34 @@ func substituteModuleReferences(input string, modules map[string]*v1.Module) str
 			fieldName := parts[2]
 
 			if module, ok := modules[moduleName]; ok && module != nil {
-				// Resolve the field value
 				value := getModuleFieldValue(module, fieldName)
 				result = strings.Replace(result, alias, value, 1)
 				continue
 			}
 		}
 
-		// Skips unresolved alias to avoid infinite loop
+		// Strip unresolved alias to prevent infinite loop
 		result = result[:start] + result[end:]
 	}
 
 	return result
 }
 
-// Gets one field value from a module
+// Resolves a struct or computed field from a module
 func getModuleFieldValue(module *v1.Module, field string) string {
-	// First try to resolve via reflection
 	moduleVal := reflect.ValueOf(module).Elem()
 	value := getFieldValueByJSONName(moduleVal, field)
 	if value != "" {
 		return value
 	}
 
-	// Handle computed aliases that don't map directly to struct fields
+	// Handle computed aliases not backed by struct fields
 	switch field {
 	case "host":
-		// Docker container name for internal networking
+		// Internal Docker DNS container name
 		return models.ModuleContainerName(module.Id)
 	case "port":
-		// Return the first port's container port
+		// Default to first configured container port
 		if len(module.Ports) > 0 && module.Ports[0] != nil && module.Ports[0].ContainerPort > 0 {
 			return strconv.Itoa(int(module.Ports[0].ContainerPort))
 		}

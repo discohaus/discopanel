@@ -12,14 +12,14 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// ConfigViolation is one failed config field check
+// Single failed config field validation check
 type ConfigViolation struct {
 	Env      string
 	Message  string
 	Severity v1.ModuleConfigSeverity
 }
 
-// Treats non empty and not false as truthy
+// Reports whether an env value is truthy
 func envTruthy(v string) bool {
 	v = strings.ToLower(strings.TrimSpace(v))
 	return v != "" && v != "false" && v != "0"
@@ -80,7 +80,7 @@ func ValidateConfigFields(fields []*v1.ModuleConfigField, env map[string]string,
 			}
 		}
 		if f.Regex != "" {
-			// Bad patterns are rejected at template save
+			// Invalid patterns are already rejected when saving templates
 			if re, err := regexp.Compile(f.Regex); err == nil && !re.MatchString(val) {
 				msg := f.RegexMessage
 				if msg == "" {
@@ -93,7 +93,7 @@ func ValidateConfigFields(fields []*v1.ModuleConfigField, env map[string]string,
 	return out
 }
 
-// Joins deny violations into one gate error
+// Formats all deny-severity violations into one error
 func DenyError(violations []ConfigViolation) error {
 	var msgs []string
 	for _, v := range violations {
@@ -107,7 +107,7 @@ func DenyError(violations []ConfigViolation) error {
 	return fmt.Errorf("module config invalid: %s", strings.Join(msgs, "; "))
 }
 
-// Checks field definitions are well formed at template save
+// Validates config field definitions before saving a template
 func ValidateConfigFieldDefs(fields []*v1.ModuleConfigField) error {
 	seen := make(map[string]bool)
 	for _, f := range fields {

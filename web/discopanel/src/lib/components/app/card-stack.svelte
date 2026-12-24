@@ -15,10 +15,10 @@
 		empty = undefined
 	}: {
 		items?: T[];
-		// Rows fully shown at once
+		// Number of fully visible rows
 		visible?: number;
 		columns?: number;
-		// Max card edges drawn per side
+		// Max stacked card edges shown per side
 		depth?: number;
 		// Fixed height of one card slot
 		slotHeight: string;
@@ -33,7 +33,7 @@
 	let pageSize = $derived(Math.max(1, visible * columns));
 	let maxOffset = $derived(Math.max(0, items.length - pageSize));
 
-	// Shrinking lists pull the window back up
+	// Clamp scroll offset when item list shrinks
 	$effect(() => {
 		if (offset > maxOffset) offset = maxOffset;
 	});

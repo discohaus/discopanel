@@ -121,11 +121,10 @@
 	let activeSection = $state<ConfigSection>('general');
 	let configValues = $state<Record<string, string>>({});
 
-	// Form state
 	let name = $state('');
 	let certPem = $state('');
 	let keyPem = $state('');
-	// Blocks submits carrying half a certificate pair
+	// Require both certificate and key when providing TLS files
 	const certPairIncomplete = $derived(!!certPem.trim() !== !!keyPem.trim());
 	let autoStart = $state(true);
 	let followServerLifecycle = $state(true);
@@ -150,7 +149,7 @@
 	let metadata = $state<KvRow[]>([]);
 	let serverModules = $state<Module[]>([]);
 
-	// Runtime input the module is waiting on
+	// Pending runtime input prompt from the module
 	let pendingPrompt = $state<ModulePrompt | null>(null);
 	let promptValue = $state('');
 	let promptSubmitting = $state(false);
@@ -161,7 +160,7 @@
 	);
 	let activeTemplate = $derived(mode === 'create' ? selectedTemplate : editTemplate);
 	let configFields = $derived(activeTemplate?.configFields ?? []);
-	// Panel owned modules take config, network and resource edits
+	// System modules restrict editing to config, network, and resources
 	let systemLocked = $derived(mode === 'edit' && !module?.serverId);
 
 	let configIssues = $derived.by(() => {
@@ -219,7 +218,7 @@
 		}
 	};
 
-	// Config fields win over hand added env rows
+	// Config fields override manually added env rows
 	function envPayload(): { [key: string]: string } {
 		const map = kvToMap(envVars);
 		for (const field of configFields) {
@@ -317,7 +316,7 @@
 		envVars = mapToKv(template.defaultEnv).filter((e) => !fieldKeys.has(e.key));
 		seedConfigValues(template.configFields, {});
 		volumes = template.defaultVolumes.map((v) => clone(VolumeMountSchema, v));
-		// Zero host ports stay zero, backend registry allocates them
+		// Keep zero host ports for backend allocation
 		ports = template.ports.map((p) => clone(NetworkPortSchema, p));
 		memory = template.defaultMemory;
 		uid = template.defaultUid;
@@ -407,7 +406,7 @@
 		warningResolve = null;
 	}
 
-	// Snapshots module once on open so polling never wipes edits
+	// Snapshot module on open so polling never overwrites edits
 	$effect(() => {
 		if (open && mode === 'edit') {
 			untrack(() => {
@@ -440,7 +439,7 @@
 		}
 	});
 
-	// Splits env rows into config fields once the template arrives
+	// Split env rows into template config fields after loading
 	async function loadEditTemplate(mod: Module) {
 		editTemplate = null;
 		try {
@@ -471,7 +470,7 @@
 		}
 	});
 
-	// True when this module can raise runtime input prompts
+	// Check if module supports runtime input prompts
 	let promptCapable = $derived(
 		mode === 'edit' &&
 			!!module &&
@@ -484,7 +483,7 @@
 		try {
 			const res = await rpcClient.module.getModulePrompt({ id: module.id }, silentCallOptions);
 			const next = res.pending ? (res.prompt ?? null) : null;
-			// Reset the input only when a different prompt arrives
+			// Clear input field only when prompt changes
 			if (next?.id !== pendingPrompt?.id) {
 				promptValue = '';
 			}
@@ -494,7 +493,7 @@
 		}
 	}
 
-	// Polls the module for pending input while it is running
+	// Poll running module for pending runtime prompts
 	$effect(() => {
 		if (!open || !promptCapable) {
 			pendingPrompt = null;
@@ -517,7 +516,7 @@
 			notify.success('Sent to module');
 			pendingPrompt = null;
 			promptValue = '';
-			// Give the module a moment then re-check
+			// Recheck for follow-up prompts after short delay
 			setTimeout(pollPrompt, 1500);
 		} catch (err) {
 			notify.error(rpcErrorMessage(err, 'Failed to send input'));
@@ -577,7 +576,7 @@
 				});
 				notify.success(`Module "${name}" created`);
 			} else if (module && systemLocked) {
-				// Panel owns everything else on a system module
+				// System modules only send allowed editable fields
 				await rpcClient.module.updateModule({
 					id: module.id,
 					envOverrides: envPayload(),
@@ -612,7 +611,7 @@
 					initCommandDelay,
 					restartAfterInit,
 					logDriver,
-					// Full typed pair rotates, untouched blanks keep the mount
+					// Only include TLS pair when both fields are filled
 					...(certPem.trim() && keyPem.trim()
 						? { certPem: certPem.trim(), keyPem: keyPem.trim() }
 						: {})

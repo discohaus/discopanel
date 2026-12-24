@@ -11,19 +11,19 @@ import (
 	"github.com/discohaus/discopanel/pkg/logger"
 )
 
-// One parsed certificate ready for sni matching
+// Parsed TLS certificate and its SAN names
 type certEntry struct {
 	names   []string
 	expires time.Time
 	pair    tls.Certificate
 }
 
-// Immutable snapshot of file loaded certificates
+// Loaded TLS certificates indexed for SNI matching
 type certIndex struct {
 	entries []certEntry
 }
 
-// Loads config file pem pairs into a matchable index
+// Loads configured PEM certificate pairs into an SNI index
 func LoadTLSCertificates(cfgs []config.TLSCertificate, log *logger.Logger) *certIndex {
 	idx := &certIndex{}
 	for _, c := range cfgs {
@@ -60,7 +60,7 @@ func LoadTLSCertificates(cfgs []config.TLSCertificate, log *logger.Logger) *cert
 	return idx
 }
 
-// Names leaf cert answers for
+// Returns normalized DNS names from a leaf certificate
 func leafNames(leaf *x509.Certificate) []string {
 	var out []string
 	seen := make(map[string]bool)
@@ -82,12 +82,12 @@ func leafNames(leaf *x509.Certificate) []string {
 	return out
 }
 
-// Check san pattern coverage for hostname
+// Checks whether a SAN pattern covers hostname
 func certNameMatches(pattern, hostname string) bool {
 	if pattern == hostname {
 		return true
 	}
-	// Wildcards cover exactly one leading label
+	// Wildcard patterns match exactly one subdomain label
 	suffix, ok := strings.CutPrefix(pattern, "*.")
 	if !ok {
 		return false
@@ -96,12 +96,11 @@ func certNameMatches(pattern, hostname string) bool {
 	return found && head != "" && tail == suffix
 }
 
-// Best unexpired certificate for a server name
+// Finds the best unexpired certificate for a hostname
 func (idx *certIndex) match(serverName string) (*tls.Certificate, bool) {
 	if idx == nil {
 		return nil, false
 	}
-	// Sni names come off the wire like any hostname
 	name := normalizeWireHostname(serverName)
 	if name == "" {
 		return nil, false
@@ -118,7 +117,7 @@ func (idx *certIndex) match(serverName string) (*tls.Certificate, bool) {
 			if !certNameMatches(pattern, name) {
 				continue
 			}
-			// Exact names beat wildcards, longer beats shorter
+			// Prefer exact matches over wildcards and longer patterns
 			score := len(pattern) * 2
 			if !strings.HasPrefix(pattern, "*.") {
 				score++

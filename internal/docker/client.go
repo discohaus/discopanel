@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,11 +42,11 @@ const (
 	// Offset added to game port for RCON host binding
 	RCONPortOffset = 10
 
-	// Graceful stop window when server has no configured duration
+	// Default graceful stop timeout in seconds
 	DefaultStopTimeoutSeconds = 60
 )
 
-// Seconds a graceful stop may take, configured or default
+// Returns configured stop timeout or default
 func StopTimeoutFor(cfg *v1.ServerProperties) int {
 	if cfg != nil && cfg.StopDuration != nil && *cfg.StopDuration > 0 {
 		return int(*cfg.StopDuration)
@@ -62,24 +61,39 @@ type ContainerStats struct {
 	MemoryLimit float64 `json:"memory_limit"` // In MB
 }
 
-// Converts a panel data path to the path the docker host sees
+// Translates a container data path to a host path
 func TranslateToHostPath(path string) string {
 	hostDataPath := os.Getenv("DISCOPANEL_HOST_DATA_PATH")
 	if hostDataPath == "" {
 		return path
 	}
-	relPath, err := filepath.Rel(panelDataDir(), path)
-	if err != nil || strings.HasPrefix(relPath, "..") {
-		// Path is not under the panel data dir, return as-is
+	base := filepath.Clean(panelDataDir())
+	clean := filepath.Clean(path)
+	if filepath.IsAbs(base) != filepath.IsAbs(clean) {
+		if absBase, err := filepath.Abs(base); err == nil {
+			base = absBase
+		}
+		if absClean, err := filepath.Abs(clean); err == nil {
+			clean = absClean
+		}
+	}
+	// Require exact match or path separator boundary under data dir
+	sep := string(filepath.Separator)
+	if base != sep && clean != base && !strings.HasPrefix(clean, base+sep) {
+		return path
+	}
+	relPath, err := filepath.Rel(base, clean)
+	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+sep) {
+		// Leave paths outside the panel data dir unchanged
 		return path
 	}
 	return filepath.Join(hostDataPath, relPath)
 }
 
-// Data dir recorded by NewClient, empty until the client exists
+// Data directory recorded when creating the Docker client
 var configuredDataDir atomic.Pointer[string]
 
-// Data dir the panel writes, same env keys config.Load reads
+// Returns configured panel data directory
 func panelDataDir() string {
 	if dir := configuredDataDir.Load(); dir != nil && *dir != "" {
 		return *dir
@@ -113,16 +127,21 @@ type Client struct {
 	healthChecker HealthChecker
 	log           *logger.Logger
 
-	// Background image refresh bookkeeping for ensureImage
+	// Tracks recent background image refreshes
 	refreshMu      sync.Mutex
 	imageRefreshed map[string]time.Time
 
-	// Cached module-facing panel URL, stable per process
+	// Cached panel URL for module containers
 	panelURLOnce sync.Once
 	panelURL     string
+
+	// Cached log driver detected from daemon
+	logDriverMu      sync.Mutex
+	autoLogDriver    string
+	logDriverRetryAt time.Time
 }
 
-// Registers panel-side health source for container status
+// Sets panel-side health checker for containers
 func (c *Client) SetHealthChecker(hc HealthChecker) {
 	c.healthChecker = hc
 }
@@ -133,7 +152,6 @@ func NewClient(host string, log *logger.Logger, config ...ClientConfig) (*Client
 		client.WithAPIVersionNegotiation(),
 	}
 
-	// Apply API version if provided
 	if len(config) > 0 && config[0].APIVersion != "" {
 		opts = append(opts, client.WithVersion(config[0].APIVersion))
 	}
@@ -154,7 +172,6 @@ func NewClient(host string, log *logger.Logger, config ...ClientConfig) (*Client
 			configuredDataDir.Store(&dir)
 		}
 	} else {
-		// Set defaults
 		c.config = ClientConfig{
 			NetworkName: "discopanel-network",
 		}
@@ -167,8 +184,7 @@ func (c *Client) Close() error {
 	return c.docker.Close()
 }
 
-// Get the docker client instance from the client object
-// Version of the daemon the client talks to
+// Returns Docker daemon version
 func (c *Client) ServerVersion(ctx context.Context) (string, error) {
 	v, err := c.docker.ServerVersion(ctx)
 	if err != nil {
@@ -181,23 +197,23 @@ func (c *Client) GetDockerClient() *client.Client {
 	return c.docker
 }
 
-// Name of the managed bridge network
+// Returns managed bridge network name
 func (c *Client) NetworkName() string {
 	return c.config.NetworkName
 }
 
-// Reported when the panel process runs outside any container
+// Returned when panel is not running inside a container
 var ErrNotContainerized = errors.New("panel is not running in a container")
 
-// Full container ids as docker and podman write them
+// Matches 64-char hex container IDs
 var containerIDPattern = regexp.MustCompile(`[0-9a-f]{64}`)
 
-// Own container id candidates, mountinfo first, hostname last
+// Collects candidate container IDs for this process
 func selfContainerIDs() []string {
 	mountinfo, _ := os.ReadFile("/proc/self/mountinfo")
 	cgroup, _ := os.ReadFile("/proc/self/cgroup")
 	hostname := ""
-	// Hostname is the short id unless host networking replaced it
+	// Fall back to container hostname when inside a container
 	_, dockerEnv := os.Stat("/.dockerenv")
 	_, podmanEnv := os.Stat("/run/.containerenv")
 	if dockerEnv == nil || podmanEnv == nil {
@@ -206,7 +222,7 @@ func selfContainerIDs() []string {
 	return parseSelfContainerIDs(mountinfo, cgroup, hostname)
 }
 
-// Container ids named by mountinfo, cgroup, then the hostname
+// Parses container IDs from mountinfo, cgroup, and hostname
 func parseSelfContainerIDs(mountinfo, cgroup []byte, hostname string) []string {
 	var ids []string
 	seen := map[string]bool{}
@@ -216,7 +232,7 @@ func parseSelfContainerIDs(mountinfo, cgroup []byte, hostname string) []string {
 			ids = append(ids, id)
 		}
 	}
-	// Runtimes bind these three files from a per container dir
+	// Extract container ID from runtime-mounted etc files
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 5 {
@@ -234,7 +250,7 @@ func parseSelfContainerIDs(mountinfo, cgroup []byte, hostname string) []string {
 	return ids
 }
 
-// Inspects the container the panel itself runs in
+// Inspects the container running the panel
 func (c *Client) InspectSelf(ctx context.Context) (*container.InspectResponse, error) {
 	ids := selfContainerIDs()
 	if len(ids) == 0 {
@@ -257,21 +273,18 @@ func ApplyOverrides(overrides *v1.DockerOverrides, config *container.Config, hos
 		return
 	}
 
-	// Apply environment variable overrides
 	if len(overrides.GetEnvironment()) > 0 {
 		for key, value := range overrides.GetEnvironment() {
 			config.Env = append(config.Env, fmt.Sprintf("%s=%s", key, value))
 		}
 	}
 
-	// Apply restart policy override
 	if overrides.GetRestartPolicy() != "" {
 		hostConfig.RestartPolicy = container.RestartPolicy{
 			Name: container.RestartPolicyMode(overrides.GetRestartPolicy()),
 		}
 	}
 
-	// Apply resource limits
 	if overrides.GetCpuLimit() > 0 {
 		hostConfig.Resources.NanoCPUs = int64(overrides.GetCpuLimit() * 1e9)
 	}
@@ -280,12 +293,19 @@ func ApplyOverrides(overrides *v1.DockerOverrides, config *container.Config, hos
 		hostConfig.Resources.MemorySwap = overrides.GetMemoryLimit() * 1024 * 1024
 	}
 
-	// Apply additional labels
 	if len(overrides.GetLabels()) > 0 {
-		maps.Copy(config.Labels, overrides.GetLabels())
+		if config.Labels == nil {
+			config.Labels = make(map[string]string)
+		}
+		for key, val := range overrides.GetLabels() {
+			// Skip reserved panel management labels as defense in depth
+			if strings.HasPrefix(key, "discopanel.") {
+				continue
+			}
+			config.Labels[key] = val
+		}
 	}
 
-	// Apply capabilities
 	if len(overrides.GetCapAdd()) > 0 {
 		hostConfig.CapAdd = overrides.GetCapAdd()
 	}
@@ -293,7 +313,6 @@ func ApplyOverrides(overrides *v1.DockerOverrides, config *container.Config, hos
 		hostConfig.CapDrop = overrides.GetCapDrop()
 	}
 
-	// Apply devices
 	for _, device := range overrides.GetDevices() {
 		parts := strings.Split(device, ":")
 		if len(parts) >= 2 {
@@ -305,56 +324,46 @@ func ApplyOverrides(overrides *v1.DockerOverrides, config *container.Config, hos
 		}
 	}
 
-	// Apply extra hosts
 	if len(overrides.GetExtraHosts()) > 0 {
 		hostConfig.ExtraHosts = overrides.GetExtraHosts()
 	}
 
-	// Apply security settings
 	hostConfig.Privileged = overrides.GetPrivileged()
 	hostConfig.ReadonlyRootfs = overrides.GetReadOnly()
 	if len(overrides.GetSecurityOpt()) > 0 {
 		hostConfig.SecurityOpt = overrides.GetSecurityOpt()
 	}
 
-	// Apply SHM size
 	if overrides.GetShmSize() > 0 {
 		hostConfig.ShmSize = overrides.GetShmSize()
 	}
 
-	// Apply user
 	if overrides.GetUser() != "" {
 		config.User = overrides.GetUser()
 	}
 
-	// Apply working directory
 	if overrides.GetWorkingDir() != "" {
 		config.WorkingDir = overrides.GetWorkingDir()
 	}
 
-	// Apply entrypoint
 	if len(overrides.GetEntrypoint()) > 0 {
 		config.Entrypoint = overrides.GetEntrypoint()
 	}
 
-	// Apply command
 	if len(overrides.GetCommand()) > 0 {
 		config.Cmd = overrides.GetCommand()
 	}
 
-	// Apply network mode override
 	if overrides.GetNetworkMode() != "" {
 		hostConfig.NetworkMode = container.NetworkMode(overrides.GetNetworkMode())
 	}
 
-	// Apply DNS override
 	if len(overrides.GetDns()) > 0 {
 		hostConfig.DNS = overrides.GetDns()
 	}
 
-	// Apply log type override
 	if overrides.GetLogDriver() != "" {
-		hostConfig.LogConfig.Type = overrides.GetLogDriver()
+		hostConfig.LogConfig = buildLogConfig(overrides.GetLogDriver())
 	}
 }
 
@@ -369,7 +378,6 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 		return "", err
 	}
 
-	// Build environment variables
 	env := buildEnvFromConfig(serverConfig)
 
 	// Proxy servers always use default port internally
@@ -378,7 +386,6 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 
 	c.log.Debug("Creating container for server %s with image %s", server.Id, imageName)
 
-	// Build exposed ports
 	exposedPorts := nat.PortSet{
 		nat.Port(fmt.Sprintf("%d/tcp", containerPort)):   struct{}{},
 		nat.Port(fmt.Sprintf("%d/tcp", DefaultRCONPort)): struct{}{},
@@ -388,10 +395,8 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 		exposedPorts[nat.Port(fmt.Sprintf("%d/%s", port.GetContainerPort(), protocol))] = struct{}{}
 	}
 
-	// Build port bindings
 	portBindings := nat.PortMap{}
 	if !useProxy {
-		// Bind game port to host
 		portBindings[nat.Port(fmt.Sprintf("%d/tcp", containerPort))] = []nat.PortBinding{
 			{HostIP: "0.0.0.0", HostPort: fmt.Sprintf("%d", server.Port)},
 		}
@@ -400,9 +405,8 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 			{HostIP: "127.0.0.1", HostPort: fmt.Sprintf("%d", server.Port+RCONPortOffset)},
 		}
 	}
-	// Add additional port bindings
 	for _, port := range server.AdditionalPorts {
-		// Proxied ports reach the container over the panel network
+		// Skip host binding for proxied ports
 		if port.GetProxyEnabled() {
 			continue
 		}
@@ -414,20 +418,19 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 		c.log.Debug("Additional port mapping: %s (%d:%d/%s)", port.GetName(), port.GetHostPort(), port.GetContainerPort(), protocol)
 	}
 
-	// Handle path translation when DiscoPanel runs in a container
 	dataPath := TranslateToHostPath(server.DataPath)
 
 	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
 		return "", fmt.Errorf("failed to create server data directory: %w", err)
 	}
 
-	// Docker initiated stops honor the configured save budget
+	// Match Docker stop timeout to server save budget
 	stopTimeout := StopTimeoutFor(serverConfig)
 
 	config := &container.Config{
 		Image: imageName,
 		Env:   env,
-		// PTY adds per-line overhead and the streamer demuxes pipes fine
+		// Disable PTY since log streamer demuxes pipes directly
 		Tty:          false,
 		AttachStdout: true,
 		AttachStderr: true,
@@ -443,11 +446,7 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 		},
 	}
 
-	// Log driver via config
-	logDriver := c.config.LogDriver
-	if logDriver == "" {
-		logDriver = "local"
-	}
+	logDriver := c.DefaultLogDriver()
 
 	hostConfig := &container.HostConfig{
 		PortBindings: portBindings,
@@ -458,39 +457,38 @@ func (c *Client) CreateContainer(ctx context.Context, server *v1.Server, serverC
 		Resources: container.Resources{
 			Memory:     int64(server.Memory) * 1024 * 1024,
 			MemorySwap: int64(server.Memory) * 1024 * 1024,
-			// Servers win CPU contention against modules and sidecars
+			// Prioritize game server CPU over modules
 			CPUShares: 8192,
 		},
-		LogConfig: container.LogConfig{
-			Type:   logDriver,
-			Config: map[string]string{"max-size": "10m", "max-file": "3"},
-		},
+		LogConfig: buildLogConfig(logDriver),
 	}
 
-	// Apply global DNS from config
 	if c.config.DNS != "" {
 		hostConfig.DNS = []string{c.config.DNS}
 	}
 
-	// Apply global labels from config
-	if c.config.Labels != nil {
-		maps.Copy(config.Labels, c.config.Labels)
+	for key, val := range c.config.Labels {
+		if strings.HasPrefix(key, "discopanel.") {
+			continue
+		}
+		config.Labels[key] = val
 	}
 
-	// Apply docker overrides
 	ApplyOverrides(server.DockerOverrides, config, hostConfig)
 
-	// Override volumes take the module volume path, aliases and all
+	// Resolve and validate override volume mounts
 	aliasCtx := &alias.Context{Server: server, ServerProperties: serverConfig}
 	overrideVols := c.resolveVolumes(server.DockerOverrides.GetVolumes(), aliasCtx)
+	if err := checkJailedBinds(overrideVols, server.DataPath); err != nil {
+		return "", err
+	}
 	hostConfig.Mounts = append(hostConfig.Mounts, c.volumesToMounts(overrideVols)...)
 
-	// Lets the supervisor raise tick thread priority
+	// Allow supervisor to raise tick thread priority
 	if !slices.Contains(hostConfig.CapAdd, "SYS_NICE") {
 		hostConfig.CapAdd = append(hostConfig.CapAdd, "SYS_NICE")
 	}
 
-	// Network configuration
 	networkConfig := &network.NetworkingConfig{}
 	if c.config.NetworkName != "" && hostConfig.NetworkMode == "" {
 		networkConfig.EndpointsConfig = map[string]*network.EndpointSettings{
@@ -513,7 +511,7 @@ func (c *Client) StartContainer(ctx context.Context, containerID string) error {
 	return c.docker.ContainerStart(ctx, containerID, container.StartOptions{})
 }
 
-// Reports whether err means the docker object is gone
+// Reports whether error indicates a missing Docker object
 func IsNotFound(err error) bool {
 	return errdefs.IsNotFound(err)
 }
@@ -528,16 +526,13 @@ func (c *Client) StopContainer(ctx context.Context, containerID string, timeoutS
 	})
 
 	if err != nil {
-		// If container non-existent on stop
 		if errdefs.IsNotFound(err) {
 			c.log.Debug("Container %s not found, treating as already stopped", containerID)
 			return false, nil
 		}
-		// If graceful stop fails, force kill the container
 		c.log.Warn("Graceful stop failed for container %s: %v, attempting force kill", containerID, err)
 		killErr := c.docker.ContainerKill(ctx, containerID, "KILL")
 		if killErr != nil {
-			// If container non-existent on kill
 			if errdefs.IsNotFound(killErr) {
 				return false, nil
 			}
@@ -575,7 +570,6 @@ func (c *Client) RestartContainer(ctx context.Context, containerID string, delay
 	return nil
 }
 
-// Result of a container recreation operation
 type RecreateContainerResult struct {
 	NewContainerID string
 	WasRunning     bool
@@ -585,11 +579,15 @@ type RecreateContainerResult struct {
 func (c *Client) RecreateContainer(ctx context.Context, oldContainerID string, server *v1.Server, serverConfig *v1.ServerProperties, progress func(string)) (*RecreateContainerResult, error) {
 	result := &RecreateContainerResult{}
 
-	// Check if container was running before we stop it
+	// Keep old container if mount validation fails
+	if err := c.CheckServerBinds(server, serverConfig); err != nil {
+		return nil, err
+	}
+
 	if oldContainerID != "" {
 		status, err := c.GetContainerStatus(ctx, oldContainerID)
 		if err != nil {
-			// Container may not exist, that's ok - continue with creation
+			// Missing old container is fine
 			c.log.Debug("Container %s not found during recreation: %v", oldContainerID, err)
 		} else if status == v1.ServerStatus_SERVER_STATUS_RUNNING || status == v1.ServerStatus_SERVER_STATUS_UNHEALTHY {
 			result.WasRunning = true
@@ -598,21 +596,18 @@ func (c *Client) RecreateContainer(ctx context.Context, oldContainerID string, s
 			}
 		}
 
-		// Remove old container
 		if err := c.RemoveContainer(ctx, oldContainerID); err != nil {
-			// Log but continue - container may already be removed
+			// Ignore remove errors if already deleted
 			c.log.Debug("Could not remove old container (may not exist): %v", err)
 		}
 	}
 
-	// Create new container
 	newContainerID, err := c.CreateContainer(ctx, server, serverConfig, progress)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create container: %w", err)
 	}
 	result.NewContainerID = newContainerID
 
-	// Start if it was running before
 	if result.WasRunning {
 		if err := c.StartContainer(ctx, newContainerID); err != nil {
 			return result, fmt.Errorf("failed to start new container: %w", err)
@@ -630,7 +625,7 @@ func (c *Client) GetContainerStatus(ctx context.Context, containerID string) (v1
 
 	switch inspect.State.Status {
 	case "running":
-		// Health comes from the panel-side SLP checker
+		// Use panel-side health checker when available
 		if c.healthChecker != nil {
 			startedAt, _ := time.Parse(time.RFC3339Nano, inspect.State.StartedAt)
 			if verdict := c.healthChecker.ContainerHealth(containerID, startedAt); verdict != v1.ServerStatus_SERVER_STATUS_UNSPECIFIED {
@@ -668,7 +663,7 @@ func (c *Client) IsContainerPaused(ctx context.Context, containerID string) (boo
 	return inspect.State.Status == "paused", nil
 }
 
-// Reports container image name and desired build match
+// Returns container image name and whether digest matches
 func (c *Client) ContainerImageState(ctx context.Context, containerID, desired string) (string, bool, error) {
 	inspect, err := c.docker.ContainerInspect(ctx, containerID)
 	if err != nil {
@@ -680,13 +675,13 @@ func (c *Client) ContainerImageState(ctx context.Context, containerID, desired s
 	}
 	img, err := c.docker.ImageInspect(ctx, desired)
 	if err != nil {
-		// Tag missing locally, keep the container
+		// Keep existing container when tag is missing locally
 		return name, true, nil
 	}
 	return name, img.ID == inspect.Image, nil
 }
 
-// Returns the registry digest of a container's image
+// Returns registry digest or local ID for container image
 func (c *Client) ContainerImageDigest(ctx context.Context, containerID string) (string, error) {
 	inspect, err := c.docker.ContainerInspect(ctx, containerID)
 	if err != nil {
@@ -699,7 +694,7 @@ func (c *Client) ContainerImageDigest(ctx context.Context, containerID string) (
 	if len(img.RepoDigests) > 0 {
 		return img.RepoDigests[0], nil
 	}
-	// Locally built images have no repo digest
+	// Fall back to image ID for local builds
 	return img.ID, nil
 }
 
@@ -725,7 +720,6 @@ func (c *Client) GetContainerRunInfo(ctx context.Context, containerID string) (*
 }
 
 func (c *Client) GetContainerStats(ctx context.Context, containerID string) (*ContainerStats, error) {
-	// Get real-time stats
 	statsResponse, err := c.docker.ContainerStats(ctx, containerID, false)
 	if err != nil {
 		return nil, err
@@ -737,12 +731,10 @@ func (c *Client) GetContainerStats(ctx context.Context, containerID string) (*Co
 		return nil, err
 	}
 
-	// Calculate CPU percentage (ns)
 	cpuPercent := 0.0
 	cpuDelta := float64(stats.CPUStats.CPUUsage.TotalUsage) - float64(stats.PreCPUStats.CPUUsage.TotalUsage)
 	systemDelta := float64(stats.CPUStats.SystemUsage) - float64(stats.PreCPUStats.SystemUsage)
 
-	// Number of CPU cores
 	cpuCount := float64(len(stats.CPUStats.CPUUsage.PercpuUsage))
 	if cpuCount == 0 {
 		cpuCount = float64(stats.CPUStats.OnlineCPUs)
@@ -755,7 +747,7 @@ func (c *Client) GetContainerStats(ctx context.Context, containerID string) (*Co
 		cpuPercent = (cpuDelta / systemDelta) * cpuCount * 100.0
 	}
 
-	// Get memory usage in MB (excluding reclaimable file cache)
+	// Memory usage in MB excluding file cache
 	memoryUsage := memUsageNoCache(stats.MemoryStats) / 1024 / 1024
 	memoryLimit := float64(stats.MemoryStats.Limit) / 1024 / 1024
 
@@ -769,21 +761,21 @@ func (c *Client) GetContainerStats(ctx context.Context, containerID string) (*Co
 
 // Subtracts reclaimable file cache like docker stats does
 func memUsageNoCache(mem container.MemoryStats) float64 {
-	// Cgroup v1 key
+	// Cgroup v1 cache key
 	if v, ok := mem.Stats["total_inactive_file"]; ok && v < mem.Usage {
 		return float64(mem.Usage - v)
 	}
-	// Cgroup v2 key
+	// Cgroup v2 cache key
 	if v := mem.Stats["inactive_file"]; v < mem.Usage {
 		return float64(mem.Usage - v)
 	}
 	return float64(mem.Usage)
 }
 
-// Newest bytes kept per exec stream, older output is dropped
+// Max output bytes retained per exec stream
 const MaxExecOutputBytes = 1 << 20
 
-// Starts exec output whose oldest bytes fell past the cap
+// Prefix added when exec output was truncated
 const ExecTruncatedPrefix = "[output truncated, oldest bytes dropped]\n"
 
 // Demultiplexes an exec stream into capped stdout and stderr
@@ -796,7 +788,7 @@ func readExecOutput(r io.Reader) (string, string, error) {
 	return execOutput(stdout), execOutput(stderr), nil
 }
 
-// Flags a capped stream so callers never assume it complete
+// Prepends truncation notice when bytes were dropped
 func execOutput(t *utils.TailWriter) string {
 	if t.Dropped() > 0 {
 		return ExecTruncatedPrefix + t.String()
@@ -804,7 +796,7 @@ func execOutput(t *utils.TailWriter) string {
 	return t.String()
 }
 
-// Runs command inside container, returns stdout and stderr
+// Runs command in container and returns stdout and stderr
 func (c *Client) Exec(ctx context.Context, containerID string, execCmd []string) (string, string, error) {
 	execConfig := container.ExecOptions{
 		AttachStdin:  true,
@@ -825,7 +817,6 @@ func (c *Client) Exec(ctx context.Context, containerID string, execCmd []string)
 	}
 	defer attachResp.Close()
 
-	// Output past the cap drops oldest first, memory stays bounded
 	stdout, stderr, err := readExecOutput(attachResp.Reader)
 	if err != nil {
 		return "", "", err
@@ -847,7 +838,7 @@ func (c *Client) Exec(ctx context.Context, containerID string, execCmd []string)
 	return stdout, stderr, nil
 }
 
-// Pulls image only when absent so starts never block
+// Pulls missing image and refreshes existing ones asynchronously
 func (c *Client) ensureImage(ctx context.Context, imageName string, progress func(string)) error {
 	if _, err := c.docker.ImageInspect(ctx, imageName); err == nil {
 		c.refreshImageAsync(imageName)
@@ -914,12 +905,12 @@ func (c *Client) ensureImage(ctx context.Context, imageName string, progress fun
 	return nil
 }
 
-// Pulls a missing image, refreshes a present one in background
+// Ensures image exists locally and refreshes asynchronously
 func (c *Client) EnsureImage(ctx context.Context, imageName string, progress func(string)) error {
 	return c.ensureImage(ctx, imageName, progress)
 }
 
-// Re-pulls present image in background without blocking starts
+// Refreshes local image in background at most hourly
 func (c *Client) refreshImageAsync(imageName string) {
 	c.refreshMu.Lock()
 	if time.Since(c.imageRefreshed[imageName]) < time.Hour {
@@ -933,14 +924,14 @@ func (c *Client) refreshImageAsync(imageName string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 
-		// Never clobbers a locally built image with registry pull
+		// Skip refreshing locally built images
 		if img, err := c.docker.ImageInspect(ctx, imageName); err == nil &&
 			img.Config != nil && img.Config.Labels["app.discopanel.build"] == "local" {
 			c.log.Debug("Image %s is locally built, skipping background refresh", imageName)
 			return
 		}
 
-		// Failed pulls retry on the next start, not next hour
+		// Allow immediate retry on failed background pull
 		clearMark := func() {
 			c.refreshMu.Lock()
 			delete(c.imageRefreshed, imageName)
@@ -979,10 +970,10 @@ func (c *Client) ContainerIP(ctx context.Context, containerID string) (string, e
 	return "", fmt.Errorf("no IP address found for container")
 }
 
-// DNS name containerized panel registers on managed network
+// DNS alias for containerized panel on managed network
 const PanelNetworkAlias = "discopanel-panel"
 
-// Resolves URL runtime containers use to reach the panel
+// Resolves panel URL reachable from runtime containers
 func (c *Client) PanelAgentURL(ctx context.Context, panelPort string) (string, error) {
 	if info, err := c.InspectSelf(ctx); err == nil {
 		if ep, ok := info.NetworkSettings.Networks[c.config.NetworkName]; ok {
@@ -1023,13 +1014,11 @@ func (c *Client) ModulePanelURL(panelPort string) string {
 func (c *Client) EnsureNetwork() error {
 	ctx := context.Background()
 
-	// List existing networks
 	networks, err := c.docker.NetworkList(ctx, network.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to list networks: %w", err)
 	}
 
-	// Check if network already exists
 	exists := false
 	for _, net := range networks {
 		if net.Name == c.config.NetworkName {
@@ -1039,7 +1028,7 @@ func (c *Client) EnsureNetwork() error {
 	}
 
 	if !exists {
-		// Creates network so Docker allocates the subnet automatically
+		// Let Docker assign the bridge subnet automatically
 		createOpts := network.CreateOptions{
 			Driver: "bridge",
 			Labels: map[string]string{
@@ -1102,7 +1091,7 @@ func buildEnvFromConfig(config *v1.ServerProperties) []string {
 		if !set {
 			continue
 		}
-		// Empty strings stay out, zero numbers and bools go in
+		// Skip empty strings but keep zero numbers and booleans
 		if value == "" && p.Field.Kind() == protoreflect.StringKind {
 			continue
 		}

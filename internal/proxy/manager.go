@@ -26,7 +26,7 @@ type Manager struct {
 	tcpSockets  map[int]*ListenerSocket
 	udpSockets  map[int]*UDPProxy
 	listenerIDs map[int]string
-	bindErrors  map[int]error // Last reconcile's failed socket binds by port
+	bindErrors  map[int]error // Failed socket bind errors by port from last sync
 	statsBase   map[string]*v1.ProxyRoute
 	statsLast   map[string]*v1.ProxyRoute
 	store       *db.Store
@@ -37,17 +37,17 @@ type Manager struct {
 	mu          sync.Mutex
 	gate        ServerGate
 
-	// Runtime toggle state owned by the manager
+	// Whether the proxy is currently enabled
 	enabled bool
 
-	// Hostnames the panel answers on
+	// Configured hostnames for the panel web UI
 	panelNames []string
 
-	// Cached outbound address for suggestions
+	// Cached outbound LAN IPv4 address
 	detectedIP string
 	detectedAt time.Time
 
-	// Cached router address from internet echo services
+	// Cached public IPv4 address
 	publicIP    string
 	publicAt    time.Time
 	publicTried time.Time
@@ -56,50 +56,50 @@ type Manager struct {
 	gatewayIP string
 	gatewayAt time.Time
 
-	// Granted checkouts awaiting their callers' persists
+	// Pending network reservations not yet saved to DB
 	pendingClaims map[uint64]pendingClaim
 	claimSeq      uint64
 
-	// Loopback port the panel http server answers on
+	// Local HTTP port where the panel server listens
 	panelBackend int
 
-	// Config file certificates every socket terminates with
+	// Loaded TLS certificates shared across listener sockets
 	certs *certIndex
 
-	// Panel also answers unmatched hostnames
+	// Whether panel handles unmatched HTTP hostnames
 	panelCatchAll bool
 
-	// Base domain hostname suggestions derive under
+	// Base domain used for suggested server hostnames
 	baseURL string
 
-	// Cached agent reachability names for panel routes
+	// Cached internal hostnames used by remote agents
 	infraNames   []string
 	infraNamesAt time.Time
 
-	// Container addresses cached so inspects stay off the lock
+	// Cached container IPs to avoid Docker calls under lock
 	ipCache   map[string]ipEntry
 	ipCacheMu sync.Mutex
 
-	// Encoded server icons cached by file identity
+	// Cached base64 server favicons
 	favicons minecraft.FaviconCache
 
-	// Pending reroutes shared by every socket
+	// Pending player transfer intents shared across sockets
 	intents *IntentTable
 
-	// Panel hosted lobby shared by every socket
+	// Shared lobby runtime across listener sockets
 	hub *HubRuntime
 
-	// Traffic shape counters diagnostics read
+	// Shared traffic observer for proxy diagnostics
 	edge *EdgeObserver
 }
 
-// One cached container address with its inspect time
+// Cached container IP and expiration timestamp
 type ipEntry struct {
 	ip string
 	at time.Time
 }
 
-// Registers the wake gate, must be called before Start
+// Registers server wake callbacks before calling Start
 func (m *Manager) SetServerGate(gate ServerGate) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -143,7 +143,7 @@ func NewManager(store *db.Store, dockerClient *docker.Client, cfg *config.Config
 	return m, nil
 }
 
-// Active relay conns per server for lobby signs
+// Returns active player counts per server for lobby signs
 func (m *Manager) activeConnsByServer() map[string]int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -156,7 +156,7 @@ func (m *Manager) activeConnsByServer() map[string]int64 {
 	return out
 }
 
-// Rebuilds the lobby fleet from servers and listeners
+// Rebuilds lobby server targets from servers and listeners
 func (m *Manager) syncHubTargets(ctx context.Context, servers []*v1.Server, listenersByID map[string]*v1.ProxyListener) {
 	if m.hub == nil {
 		return
@@ -198,7 +198,7 @@ func (m *Manager) syncHubTargets(ctx context.Context, servers []*v1.Server, list
 	m.hub.SetTargets(targets)
 }
 
-// Refreshes the lobby fleet off fresh store reads
+// Reloads servers and listeners to refresh lobby targets
 func (m *Manager) refreshHubTargets(ctx context.Context) {
 	if m.hub == nil {
 		return
@@ -218,14 +218,14 @@ func (m *Manager) refreshHubTargets(ctx context.Context) {
 	m.syncHubTargets(ctx, servers, byID)
 }
 
-// Panel http backend target, must precede Start
+// Sets the local HTTP port for panel backend traffic
 func (m *Manager) SetPanelBackend(port int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.panelBackend = port
 }
 
-// Panel web port from the server config
+// Returns configured panel web port
 func (m *Manager) panelWebPort() int {
 	if m.appCfg == nil {
 		return 0
@@ -237,10 +237,10 @@ func (m *Manager) panelWebPort() int {
 	return p
 }
 
-// How long resolved agent names stay cached
+// Cache TTL for internal agent hostnames
 const infraNameTTL = 5 * time.Minute
 
-// Agent reachability names the panel always answers
+// Returns internal hostnames agents use to reach panel
 func (m *Manager) infraNamesLocked(ctx context.Context) []string {
 	if m.infraNames != nil && time.Since(m.infraNamesAt) < infraNameTTL {
 		return m.infraNames
@@ -255,7 +255,7 @@ func (m *Manager) infraNamesLocked(ctx context.Context) []string {
 		seen[name] = true
 		out = append(out, name)
 	}
-	// Loopback access works no matter the catch all
+	// Always allow localhost regardless of catch-all setting
 	add("localhost")
 	add("127.0.0.1")
 	add(docker.PanelNetworkAlias)
@@ -270,7 +270,7 @@ func (m *Manager) infraNamesLocked(ctx context.Context) []string {
 		agentURL, err := m.docker.PanelAgentURL(inspectCtx, m.appCfg.Server.Port)
 		cancel()
 		if err != nil && m.infraNames != nil {
-			// Inspect hiccup keeps the last good set
+			// Keep previous cached names if Docker inspect fails
 			return m.infraNames
 		}
 		if err == nil {
@@ -279,7 +279,7 @@ func (m *Manager) infraNamesLocked(ctx context.Context) []string {
 			}
 		}
 	}
-	// Ip keeps the host hostname alias reachable
+	// Include LAN IP when no panel hostnames are configured
 	if len(m.panelNames) == 0 {
 		if ip, ok := m.lanIPLocked(); ok {
 			add(ip)
@@ -290,7 +290,7 @@ func (m *Manager) infraNamesLocked(ctx context.Context) []string {
 	return out
 }
 
-// Reservations reuse the sync time name snapshot
+// Returns cached internal agent hostnames for reservation checks
 func (m *Manager) infraNamesSnapshotLocked(ctx context.Context) []string {
 	if m.infraNames != nil {
 		return m.infraNames
@@ -298,7 +298,7 @@ func (m *Manager) infraNamesSnapshotLocked(ctx context.Context) []string {
 	return m.infraNamesLocked(ctx)
 }
 
-// User names plus agent names the panel serves
+// Returns configured panel hostnames plus internal agent hostnames
 func (m *Manager) panelServedNamesLocked(ctx context.Context) []string {
 	seen := make(map[string]bool)
 	var out []string
@@ -317,7 +317,7 @@ func (m *Manager) panelServedNamesLocked(ctx context.Context) []string {
 	return out
 }
 
-// Server names when present, else panel served names
+// Returns server hostnames or falls back to panel hostnames
 func (m *Manager) moduleFallbackLocked(ctx context.Context, hostnames []string) []string {
 	if len(hostnames) > 0 {
 		return hostnames
@@ -325,14 +325,14 @@ func (m *Manager) moduleFallbackLocked(ctx context.Context, hostnames []string) 
 	return m.panelServedNamesLocked(ctx)
 }
 
-// Module fallback names for one server hostname set
+// Returns fallback hostnames for module routes
 func (m *Manager) ModuleFallbackNames(ctx context.Context, serverHostnames []string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.moduleFallbackLocked(ctx, serverHostnames)
 }
 
-// Panel routes, named always plus an optional catch all
+// Builds HTTP routes for the panel web UI
 func (m *Manager) panelRoutesLocked(ctx context.Context) []Route {
 	if m.panelBackend == 0 {
 		return nil
@@ -346,7 +346,7 @@ func (m *Manager) panelRoutesLocked(ctx context.Context) []Route {
 		Protocol:    v1.ModuleProtocol_MODULE_PROTOCOL_HTTP,
 	}
 	var routes []Route
-	// Hostless panel answers any name until named
+	// Serve catch-all when enabled or no panel names exist
 	if m.panelCatchAll || len(m.panelNames) == 0 {
 		routes = append(routes, base)
 	}
@@ -358,7 +358,7 @@ func (m *Manager) panelRoutesLocked(ctx context.Context) []Route {
 	return routes
 }
 
-// Keeps the panel listener row present and current
+// Ensures the panel proxy listener row exists and matches config
 func (m *Manager) ensurePanelListenerLocked(ctx context.Context) error {
 	port := m.panelWebPort()
 	if port == 0 {
@@ -384,7 +384,7 @@ func (m *Manager) ensurePanelListenerLocked(ctx context.Context) error {
 	return m.store.UpdateProxyListener(ctx, row)
 }
 
-// Starts the always on panel socket when missing
+// Starts the panel listener socket if not running
 func (m *Manager) ensurePanelSocketLocked() error {
 	port := m.panelWebPort()
 	if port == 0 || m.panelBackend == 0 {
@@ -403,28 +403,28 @@ func (m *Manager) ensurePanelSocketLocked() error {
 	return nil
 }
 
-// Reports the runtime proxy toggle
-// Why the last reconcile left a port without a socket
+// Returns last bind error for a listener port
 func (m *Manager) BindError(port int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.bindErrors[port]
 }
 
+// Reports whether the proxy is enabled
 func (m *Manager) Enabled() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.enabled
 }
 
-// Reports the panel catch all state
+// Reports whether panel catch-all routing is enabled
 func (m *Manager) PanelCatchAll() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.panelCatchAll
 }
 
-// Reports the panel lobby state
+// Reports whether the lobby is enabled
 func (m *Manager) LobbyEnabled() bool {
 	if m.hub == nil {
 		return false
@@ -432,7 +432,7 @@ func (m *Manager) LobbyEnabled() bool {
 	return m.hub.Enabled()
 }
 
-// Reports the lobby online auth state
+// Reports whether lobby Mojang auth is enabled
 func (m *Manager) LobbyOnline() bool {
 	if m.hub == nil {
 		return false
@@ -440,7 +440,7 @@ func (m *Manager) LobbyOnline() bool {
 	return m.hub.OnlineMode()
 }
 
-// Members standing in the lobby right now
+// Returns current number of players in the lobby
 func (m *Manager) LobbyMembers() int32 {
 	if m.hub == nil {
 		return 0
@@ -448,7 +448,7 @@ func (m *Manager) LobbyMembers() int32 {
 	return int32(m.hub.Population())
 }
 
-// Lobby members waiting per waking server id
+// Returns waiting lobby player counts per server ID
 func (m *Manager) LobbyWaiting() map[string]int32 {
 	if m.hub == nil {
 		return nil
@@ -456,7 +456,7 @@ func (m *Manager) LobbyWaiting() map[string]int32 {
 	return m.hub.WaitingByServer()
 }
 
-// Applies a config change and reconciles running sockets
+// Updates proxy configuration and reconciles listener sockets
 func (m *Manager) ApplyConfig(ctx context.Context, cfg *v1.ProxyConfig) error {
 	m.warmContainerIPs(ctx)
 	m.mu.Lock()
@@ -468,20 +468,20 @@ func (m *Manager) ApplyConfig(ctx context.Context, cfg *v1.ProxyConfig) error {
 		m.hub.SetEnabled(cfg.Lobby)
 		m.hub.SetOnline(cfg.LobbyOnline)
 	}
-	// Panel names gate the lan alias, recompute
+	// Invalidate cached internal names after panel hostname change
 	m.infraNames = nil
 	err := m.syncListenersLocked(ctx)
 	m.mu.Unlock()
 	return err
 }
 
-// Bounds docker inspects so a hung daemon cannot wedge syncs
+// Timeout for Docker inspect during route sync
 const containerInspectTimeout = 5 * time.Second
 
-// How long a cached container address stays trusted
+// Cache TTL for resolved container IPs
 const containerIPTTL = 15 * time.Second
 
-// Resolves a container IP, fresh cache entries skip docker
+// Returns cached container IP or inspects Docker
 func (m *Manager) containerIP(ctx context.Context, containerID string) (string, error) {
 	m.ipCacheMu.Lock()
 	entry, ok := m.ipCache[containerID]
@@ -492,7 +492,7 @@ func (m *Manager) containerIP(ctx context.Context, containerID string) (string, 
 	return m.refreshContainerIP(ctx, containerID)
 }
 
-// Inspects one container and recaches its address
+// Inspects container IP from Docker and updates cache
 func (m *Manager) refreshContainerIP(ctx context.Context, containerID string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -509,7 +509,7 @@ func (m *Manager) refreshContainerIP(ctx context.Context, containerID string) (s
 	return ip, nil
 }
 
-// True while a server container can hold an address
+// Reports whether a server status can have a container IP
 func containerAddressable(status v1.ServerStatus) bool {
 	switch status {
 	case v1.ServerStatus_SERVER_STATUS_RUNNING, v1.ServerStatus_SERVER_STATUS_PAUSED,
@@ -520,7 +520,7 @@ func containerAddressable(status v1.ServerStatus) bool {
 	return false
 }
 
-// Warms eligible container addresses ahead of a locked pass
+// Refreshes active container IPs before taking manager lock
 func (m *Manager) warmContainerIPs(ctx context.Context) {
 	if m.docker == nil {
 		return
@@ -545,7 +545,7 @@ func (m *Manager) warmContainerIPs(ctx context.Context) {
 			m.logger.Debug("Warm inspect failed for container %s: %v", id, err)
 		}
 	}
-	// Dead ids fall out so the cache cannot grow
+	// Evict inactive containers from the IP cache
 	m.ipCacheMu.Lock()
 	for id := range m.ipCache {
 		if !eligible[id] {
@@ -557,13 +557,12 @@ func (m *Manager) warmContainerIPs(ctx context.Context) {
 
 // Initializes and starts the proxy if enabled
 func (m *Manager) Start() error {
-	// Public address cache warms even while the proxy is off
+	// Start public IP detection even when proxy is disabled
 	m.mu.Lock()
 	m.publicTried = time.Now()
 	m.mu.Unlock()
 	go m.refreshPublicIP()
 
-	// Panel hostnames live on the config row
 	var names []string
 	var baseURL string
 	catchAll, lobby, lobbyOnline := false, false, true
@@ -595,14 +594,14 @@ func (m *Manager) Start() error {
 
 // Reconciles sockets and routes against database state
 func (m *Manager) SyncListeners(ctx context.Context) error {
-	// Inspects land in cache before the lock is held
+	// Preload container IPs before acquiring the lock
 	m.warmContainerIPs(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.syncListenersLocked(ctx)
 }
 
-// Full reconcile pass, caller must hold the lock
+// Reconciles sockets and routes while caller holds mutex
 func (m *Manager) syncListenersLocked(ctx context.Context) error {
 	if err := m.ensurePanelListenerLocked(ctx); err != nil {
 		m.logger.Error("Failed to reconcile the panel listener row: %v", err)
@@ -633,7 +632,7 @@ func (m *Manager) syncListenersLocked(ctx context.Context) error {
 		}
 	}
 
-	// Sockets for removed or disabled listeners stop first
+	// Stop sockets for removed or disabled listeners first
 	m.reapSocketsLocked(func(port int) bool { return desired[port] != nil })
 	for port := range m.bindErrors {
 		if desired[port] == nil {
@@ -641,7 +640,7 @@ func (m *Manager) syncListenersLocked(ctx context.Context) error {
 		}
 	}
 
-	// Missing or updated sockets start, running matching ones stay untouched
+	// Start missing or changed sockets and keep matching ones
 	for port, listener := range desired {
 		m.listenerIDs[port] = listener.Id
 		sock, ok := m.tcpSockets[port]
@@ -676,12 +675,12 @@ func (m *Manager) syncListenersLocked(ctx context.Context) error {
 		tcpRoutes[m.panelWebPort()] = append(tcpRoutes[m.panelWebPort()], panelRoutes...)
 	}
 
-	// Route tables replace wholesale, stale entries die here
+	// Replace route tables on all active TCP sockets
 	for port, sock := range m.tcpSockets {
 		sock.SetRoutes(tcpRoutes[port])
 	}
 
-	// UDP relay sockets follow their routes
+	// Reconcile UDP proxy sockets against desired routes
 	for port, route := range udpRoutes {
 		if desired[port] == nil {
 			continue
@@ -708,7 +707,7 @@ func (m *Manager) syncListenersLocked(ctx context.Context) error {
 	return nil
 }
 
-// Disabled proxy keeps only the panel socket serving itself
+// Stops game sockets while keeping panel web socket running
 func (m *Manager) syncDisabledLocked(ctx context.Context) error {
 	clear(m.bindErrors)
 	panelPort := m.panelWebPort()
@@ -719,7 +718,7 @@ func (m *Manager) syncDisabledLocked(ctx context.Context) error {
 	return nil
 }
 
-// Builds a listener socket bound to one address for a specific ProxyListener
+// Creates a listener socket configured for a ProxyListener row
 func (m *Manager) newSocketForListenerLocked(addr string, l *v1.ProxyListener) *ListenerSocket {
 	ingressPP := m.config.IngressProxyProtocol
 	trustedP := m.config.TrustedProxies
@@ -749,7 +748,7 @@ func (m *Manager) newSocketLocked(addr string) *ListenerSocket {
 	return m.newSocketForListenerLocked(addr, nil)
 }
 
-// Stops and forgets every socket the keep test rejects
+// Stops and removes TCP sockets rejected by keep
 func (m *Manager) reapSocketsLocked(keep func(port int) bool) {
 	for port, sock := range m.tcpSockets {
 		if keep(port) {
@@ -771,7 +770,7 @@ func (m *Manager) reapSocketsLocked(keep func(port int) bool) {
 	}
 }
 
-// Desired route tables derived from rows and containers
+// Builds desired TCP and UDP route tables from DB
 func (m *Manager) desiredRoutesLocked(ctx context.Context, listenersByID map[string]*v1.ProxyListener) (map[int][]Route, map[int]Route) {
 	tcpRoutes := make(map[int][]Route)
 	udpRoutes := make(map[int]Route)
@@ -793,14 +792,13 @@ func (m *Manager) desiredRoutesLocked(ctx context.Context, listenersByID map[str
 	m.syncHubTargets(ctx, servers, listenersByID)
 
 	for _, server := range servers {
-		// Game routes register even for stopped wakeable servers
+		// Register game routes for stopped servers to handle pings
 		if len(server.ProxyHostnames) > 0 {
 			if listener := listenersByID[server.ProxyListenerId]; listener != nil {
 				route, want, err := m.desiredRoute(ctx, server)
 				if err != nil {
 					m.logger.Error("Failed to build route for server %s: %v", server.Name, err)
 				} else if want {
-					// Every hostname relays to the same backend
 					port := int(listener.Port)
 					for _, name := range serverRouteNames(server) {
 						variant := route
@@ -811,7 +809,7 @@ func (m *Manager) desiredRoutesLocked(ctx context.Context, listenersByID map[str
 			}
 		}
 
-		// Extra proxied ports need a live container backend
+		// Skip additional proxied ports without a running container
 		if !HasProxyPorts(server.AdditionalPorts) || server.ContainerId == "" {
 			continue
 		}
@@ -848,7 +846,7 @@ func (m *Manager) desiredRoutesLocked(ctx context.Context, listenersByID map[str
 		if srv := serversByID[mod.ServerId]; srv != nil {
 			hostnames = srv.ProxyHostnames
 		}
-		// Global modules use panel names
+		// Fall back to panel hostnames for global modules
 		hostnames = m.moduleFallbackLocked(ctx, hostnames)
 		module := mod
 		appendPortRoutes(tcpRoutes, udpRoutes, mod.Ports, hostnames,
@@ -860,9 +858,9 @@ func (m *Manager) desiredRoutesLocked(ctx context.Context, listenersByID map[str
 	return tcpRoutes, udpRoutes
 }
 
-// Drops stat baselines for routes whose owner or key vanished
+// Removes cached stat baselines for deleted owners or routes
 func (m *Manager) pruneStatsLocked(servers []*v1.Server, modules []*v1.Module, tcpRoutes map[int][]Route, udpRoutes map[int]Route) {
-	// Owner ids keep service counters across stop and start
+	// Keep counters for active owners across restarts
 	owners := make(map[string]bool, len(servers)+len(modules)+1)
 	owners[PanelListenerID] = true
 	for _, s := range servers {
@@ -883,7 +881,7 @@ func (m *Manager) pruneStatsLocked(servers []*v1.Server, modules []*v1.Module, t
 	m.dropStatsLocked(func(id string) bool { return !live[id] && !owners[id] })
 }
 
-// Deletes counter rows both stat maps agree to drop
+// Deletes matching route entries from stats tracking maps
 func (m *Manager) dropStatsLocked(drop func(string) bool) {
 	for id := range m.statsBase {
 		if drop(id) {
@@ -897,7 +895,7 @@ func (m *Manager) dropStatsLocked(drop func(string) bool) {
 	}
 }
 
-// Adds one port list's routes onto the desired tables
+// Appends network port routes to TCP and UDP maps
 func appendPortRoutes(tcpRoutes map[int][]Route, udpRoutes map[int]Route, ports []*v1.NetworkPort, fallbackHostnames []string, ownerKind, ownerID, backendHost string, containerPort func(*v1.NetworkPort) int) {
 	for _, port := range ports {
 		if port == nil || !port.ProxyEnabled || port.HostPort <= 0 {
@@ -925,7 +923,7 @@ func appendPortRoutes(tcpRoutes map[int][]Route, udpRoutes map[int]Route, ports 
 				tcpRoutes[hostPort] = append(tcpRoutes[hostPort], variant)
 			}
 		case v1.ModuleProtocol_MODULE_PROTOCOL_UDP:
-			// Udp counters never share a tcp stream id
+			// Suffix UDP route stats ID to avoid TCP collision
 			route.ServerID += "-udp"
 			udpRoutes[hostPort] = route
 		default:
@@ -935,7 +933,7 @@ func appendPortRoutes(tcpRoutes map[int][]Route, udpRoutes map[int]Route, ports 
 	}
 }
 
-// True when any port wants proxy routing
+// Reports whether any port requires proxy routing
 func HasProxyPorts(ports []*v1.NetworkPort) bool {
 	for _, port := range ports {
 		if port != nil && port.ProxyEnabled && port.HostPort > 0 {
@@ -945,9 +943,9 @@ func HasProxyPorts(ports []*v1.NetworkPort) bool {
 	return false
 }
 
-// Keeps listener rows matching demand and default rules
+// Reconciles auto-managed proxy listener rows in the database
 func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
-	// Routed and relay demand keyed by port
+	// Collect ports needed by routed and relay reservations
 	all, err := m.reservationsLocked(ctx)
 	if err != nil {
 		return err
@@ -958,7 +956,7 @@ func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
 			demand[r.Port] = true
 		}
 	}
-	// Unsettled checkouts count as demand too
+	// Include ports from active uncommitted network claims
 	m.sweepClaimsLocked()
 	for _, claim := range m.pendingClaims {
 		for _, r := range claim.held {
@@ -973,7 +971,7 @@ func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
 		return err
 	}
 
-	// Panel row never counts toward listener bootstrap
+	// Exclude panel listener row when checking initial bootstrap
 	nonPanel := 0
 	for _, l := range listeners {
 		if l.Id != PanelListenerID {
@@ -981,10 +979,10 @@ func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
 		}
 	}
 
-	// First run bootstraps the primary listener
+	// Create default listener on first startup
 	if nonPanel == 0 {
 		var port int
-		// Configured listen port wins when free
+		// Prefer configured listen port if available
 		if m.config.ListenPort > 0 {
 			port, _ = m.findFreePortLocked(ctx, FreePortOpts{
 				Protocol: v1.ModuleProtocol_MODULE_PROTOCOL_MINECRAFT,
@@ -1027,7 +1025,7 @@ func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
 		}
 	}
 
-	// Idle auto rows leave, demand recreates them later
+	// Delete unused auto-managed listener rows
 	kept := listeners[:0]
 	for _, l := range listeners {
 		if l.AutoCreated && !l.IsDefault && !demand[int(l.Port)] && !referenced[l.Id] {
@@ -1040,13 +1038,13 @@ func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
 	}
 	listeners = kept
 
-	// Missing rows appear for routed and relay ports
+	// Create auto-managed listener rows for newly needed ports
 	have := make(map[int]bool, len(listeners))
 	for _, l := range listeners {
 		have[int(l.Port)] = true
 	}
 	for port := range demand {
-		// Panel socket serves its own port, never a row here
+		// Skip panel port since it has its own row
 		if have[port] || port == m.panelWebPort() {
 			continue
 		}
@@ -1058,7 +1056,7 @@ func (m *Manager) ensureListenerInvariantsLocked(ctx context.Context) error {
 		listeners = append(listeners, listener)
 	}
 
-	// Exactly one default listener, never the panel row
+	// Ensure exactly one non-panel listener is marked default
 	var defaults []*v1.ProxyListener
 	var candidates []*v1.ProxyListener
 	for _, l := range listeners {
@@ -1104,7 +1102,7 @@ func (m *Manager) Stop() error {
 	return m.stopAllLocked()
 }
 
-// Stops every socket, caller must hold the lock
+// Stops all sockets while caller holds mutex
 func (m *Manager) stopAllLocked() error {
 	if len(m.tcpSockets) == 0 && len(m.udpSockets) == 0 {
 		return nil
@@ -1128,16 +1126,16 @@ func (m *Manager) stopAllLocked() error {
 	return lastErr
 }
 
-// Reconciles a server's game route with its current status
+// Updates a server game route after status changes
 func (m *Manager) UpdateServerRoute(server *v1.Server) error {
-	// Status changes refresh the address before the lock
+	// Refresh container IP before acquiring manager lock
 	if server.ContainerId != "" && m.docker != nil && containerAddressable(server.Status) {
 		if _, err := m.refreshContainerIP(context.Background(), server.ContainerId); err != nil {
 			m.logger.Debug("Refresh inspect failed for server %s: %v", server.Name, err)
 		}
 	}
 
-	// Lobby fleet syncs before the lock, inspects stay off it
+	// Refresh lobby targets outside the manager lock
 	m.refreshHubTargets(context.Background())
 
 	m.mu.Lock()
@@ -1179,7 +1177,7 @@ func (m *Manager) UpdateServerRoute(server *v1.Server) error {
 	return nil
 }
 
-// Every hostname a server routes on, catch all included as ""
+// Returns all server hostnames including empty string for catch-all
 func serverRouteNames(server *v1.Server) []string {
 	names := slices.Clone(server.ProxyHostnames)
 	if server.ProxyCatchAll {
@@ -1188,13 +1186,13 @@ func serverRouteNames(server *v1.Server) []string {
 	return names
 }
 
-// Reconciles every route a server owns after status changes
+// Syncs all routes owned by a server
 func (m *Manager) SyncServerRoutes(ctx context.Context, server *v1.Server) error {
 	var firstErr error
 	if len(server.ProxyHostnames) > 0 {
 		firstErr = m.UpdateServerRoute(server)
 	}
-	// Extra proxied ports only reconcile in a full pass
+	// Run full sync when server has extra proxied ports
 	if HasProxyPorts(server.AdditionalPorts) {
 		if err := m.SyncListeners(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -1203,7 +1201,7 @@ func (m *Manager) SyncServerRoutes(ctx context.Context, server *v1.Server) error
 	return firstErr
 }
 
-// Hostname free route template, callers stamp each name on
+// Builds base Minecraft route template for a server
 func (m *Manager) desiredRoute(ctx context.Context, server *v1.Server) (route Route, want bool, err error) {
 	cfg, cfgErr := m.store.GetServerProperties(ctx, server.Id)
 	if cfgErr != nil {
@@ -1265,7 +1263,7 @@ func (m *Manager) desiredRoute(ctx context.Context, server *v1.Server) (route Ro
 	}
 }
 
-// Server icon else the discopanel avatar fallback
+// Returns server favicon or default DiscoPanel icon
 func (m *Manager) routeFavicon(server *v1.Server) string {
 	if uri := m.favicons.Get(server.Id, server.DataPath); uri != "" {
 		return uri
@@ -1273,7 +1271,7 @@ func (m *Manager) routeFavicon(server *v1.Server) string {
 	return minecraft.DefaultFavicon()
 }
 
-// Reads an optional bool off possibly-nil properties
+// Safely reads an optional boolean server property
 func propEnabled(cfg *v1.ServerProperties, field func(*v1.ServerProperties) *bool) bool {
 	if cfg == nil {
 		return false
@@ -1282,7 +1280,7 @@ func propEnabled(cfg *v1.ServerProperties, field func(*v1.ServerProperties) *boo
 	return v != nil && *v
 }
 
-// Builds both motd lines, custom offline motd replaces head
+// Builds two-line synthetic MOTD using optional custom header
 func SyntheticMOTD(cfg *v1.ServerProperties, head, tail string) string {
 	if cfg != nil && cfg.OfflineMotd != nil && *cfg.OfflineMotd != "" {
 		head = *cfg.OfflineMotd
@@ -1290,7 +1288,7 @@ func SyntheticMOTD(cfg *v1.ServerProperties, head, tail string) string {
 	return head + "\n§r" + tail
 }
 
-// Builds the status lines stopped servers answer with
+// Builds synthetic MOTD for offline servers
 func offlineMOTD(cfg *v1.ServerProperties, wakeable bool) string {
 	if wakeable {
 		return SyntheticMOTD(cfg, "§7offline", "§ajoin to press play")
@@ -1298,7 +1296,7 @@ func offlineMOTD(cfg *v1.ServerProperties, wakeable bool) string {
 	return SyntheticMOTD(cfg, "§7offline", "§7the server is paused")
 }
 
-// Builds the status lines shown while a server boots
+// Builds synthetic MOTD for starting servers
 func bootMOTD(server *v1.Server, cfg *v1.ServerProperties) string {
 	head, tail := "§estarting up...", "§fjoin in a moment"
 	switch server.Status {
@@ -1310,14 +1308,14 @@ func bootMOTD(server *v1.Server, cfg *v1.ServerProperties) string {
 	return SyntheticMOTD(cfg, head, tail)
 }
 
-// One live route with its socket attribution
+// Active route paired with its listener port
 type RouteEntry struct {
 	Port       int
 	ListenerID string
 	Route      *Route
 }
 
-// Returns every live route across all sockets
+// Returns all active routes across all sockets
 func (m *Manager) RouteEntries() []RouteEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1354,7 +1352,7 @@ func (m *Manager) IsRunning() bool {
 	return false
 }
 
-// Resolves a container port from the template when unset
+// Resolves container port falling back to module template
 func (m *Manager) moduleContainerPort(module *v1.Module, port *v1.NetworkPort) int {
 	if port.ContainerPort != 0 {
 		return int(port.ContainerPort)
@@ -1372,7 +1370,7 @@ func (m *Manager) moduleContainerPort(module *v1.Module, port *v1.NetworkPort) i
 	return 0
 }
 
-// Forgets counters owned by a deleted workload
+// Clears cached route stats for a deleted owner
 func (m *Manager) DropOwnerStats(ownerID string) {
 	if ownerID == "" {
 		return
@@ -1421,7 +1419,7 @@ func (m *Manager) GetRouteStats() map[string]*v1.ProxyRoute {
 	return stats
 }
 
-// Detects a counter restart after route removal
+// Detects if monotonic route counters reset after recreation
 func countersReset(last, cur *v1.ProxyRoute) bool {
 	if last == nil || cur == nil {
 		return false
@@ -1434,7 +1432,7 @@ func countersReset(last, cur *v1.ProxyRoute) bool {
 		cur.BytesToClient < last.BytesToClient
 }
 
-// Adds monotonic counters onto a base, gauges pass through
+// Adds current counters to baseline while keeping live gauges
 func addCounters(base, cur *v1.ProxyRoute) *v1.ProxyRoute {
 	if base == nil {
 		base = &v1.ProxyRoute{}

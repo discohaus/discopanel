@@ -1,4 +1,4 @@
-// Package memlimit sizes the Go heap ceiling for the panel
+// Configures Go memory limit from settings or cgroups
 package memlimit
 
 import (
@@ -13,13 +13,13 @@ import (
 	"github.com/discohaus/discopanel/pkg/config"
 )
 
-// Share of a cgroup limit handed to the Go runtime
+// Fraction of cgroup memory limit allocated to Go
 const cgroupRatio = 0.9
 
-// Cgroup v1 reports no limit as a huge int
+// Threshold above which cgroup v1 values mean unlimited
 const unlimitedFloor = int64(1) << 60
 
-// Where the effective limit came from
+// Origin of the resolved memory limit
 const (
 	SourceConfig = "config"
 	SourceEnv    = "GOMEMLIMIT"
@@ -27,25 +27,25 @@ const (
 	SourceNone   = "none"
 )
 
-// Heap ceiling for the runtime, zero bytes means off
+// Resolved Go memory limit where zero means disabled
 type Limit struct {
 	Bytes  int64
 	Source string
 }
 
-// Paths the resolver reads, swapped in tests
+// Filesystem paths and env lookup for limit resolution
 type Paths struct {
 	CgroupRoot string
 	ProcCgroup string
 	Getenv     func(string) string
 }
 
-// Host defaults for the resolver paths
+// Default Linux cgroup paths and environment lookup
 func DefaultPaths() Paths {
 	return Paths{CgroupRoot: "/sys/fs/cgroup", ProcCgroup: "/proc/self/cgroup", Getenv: os.Getenv}
 }
 
-// Picks the limit from config, then GOMEMLIMIT, then the cgroup
+// Resolves memory limit from config, GOMEMLIMIT, or cgroup
 func Resolve(setting string, paths Paths) (Limit, error) {
 	mode, bytes, err := config.ParseMemoryLimit(setting)
 	if err != nil {
@@ -66,7 +66,7 @@ func Resolve(setting string, paths Paths) (Limit, error) {
 	return Limit{Source: SourceNone}, nil
 }
 
-// Reads the limit the runtime holds, off becomes zero
+// Returns current Go memory limit or zero if unlimited
 func runtimeLimit() int64 {
 	current := debug.SetMemoryLimit(-1)
 	if current == math.MaxInt64 {
@@ -75,14 +75,14 @@ func runtimeLimit() int64 {
 	return current
 }
 
-// Hands the limit to the runtime, none and off skip
+// Applies resolved memory limit to the Go runtime
 func Apply(limit Limit) {
 	if limit.Bytes > 0 && limit.Source != SourceEnv {
 		debug.SetMemoryLimit(limit.Bytes)
 	}
 }
 
-// Smallest memory limit across this process's cgroup ancestors
+// Returns lowest memory limit across process cgroup hierarchy
 func cgroupLimit(root, procCgroup string) (int64, bool) {
 	file, err := os.Open(procCgroup)
 	if err != nil {
@@ -117,7 +117,7 @@ func cgroupLimit(root, procCgroup string) (int64, bool) {
 	return best, found
 }
 
-// True when a v1 controller list names the controller
+// Reports whether cgroup v1 list contains a controller
 func hasController(list, want string) bool {
 	for _, c := range strings.Split(list, ",") {
 		if c == want {
@@ -127,7 +127,7 @@ func hasController(list, want string) bool {
 	return false
 }
 
-// Cgroup path and every parent up to the root
+// Returns cgroup path and all ancestor directories
 func ancestors(path string) []string {
 	path = filepath.Clean("/" + path)
 	var out []string
@@ -140,7 +140,7 @@ func ancestors(path string) []string {
 	}
 }
 
-// Parses one limit file, unlimited values report false
+// Reads numeric cgroup limit file ignoring unlimited values
 func readLimit(path string) (int64, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {

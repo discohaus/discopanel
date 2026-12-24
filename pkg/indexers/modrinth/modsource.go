@@ -9,13 +9,12 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers"
 )
 
-// Implements ModSourcer
 var _ indexers.ModSourcer = (*ModrinthIndexer)(nil)
 
-// Caps fuzzy search hits tried per query
+// Maximum search results checked per mod lookup
 const maxSourceHits = 3
 
-// Finds candidate jars for a mod id, best first
+// Searches Modrinth for candidate jars matching a mod query
 func (m *ModrinthIndexer) SourceMod(ctx context.Context, q indexers.ModQuery) ([]indexers.ModCandidate, error) {
 	direct, _, err := m.projectCandidate(ctx, q.ModID, q)
 	if err != nil && !isNotFound(err) {
@@ -51,7 +50,7 @@ func (m *ModrinthIndexer) SourceMod(ctx context.Context, q indexers.ModQuery) ([
 		}
 	}
 
-	// Addons point at the wanted mod as a dependency
+	// Check required dependencies since search hits may be addons
 	for _, id := range depIDs {
 		c, _, err := m.projectCandidate(ctx, id, q)
 		if err != nil || c == nil {
@@ -111,7 +110,7 @@ func (m *ModrinthIndexer) projectCandidate(ctx context.Context, projectID string
 	}, deps, nil
 }
 
-// Primary file wins, first file is the fallback
+// Returns the primary version file or the first file
 func primaryVersionFile(v *Version) *File {
 	for i := range v.Files {
 		if v.Files[i].Primary {
@@ -124,7 +123,6 @@ func primaryVersionFile(v *Version) *File {
 	return nil
 }
 
-// Reports whether an error is an indexer 404
 func isNotFound(err error) bool {
 	var ie *indexers.IndexerError
 	return errors.As(err, &ie) && ie.Kind == indexers.ErrNotFound

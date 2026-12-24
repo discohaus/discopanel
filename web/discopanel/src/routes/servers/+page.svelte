@@ -83,13 +83,13 @@
 	let now = $state(new Date());
 	let lobbyWaiting = $state<Record<string, number>>({});
 
-	// Lobby holds per server show while worlds wake
+	// Poll queued player counts for starting servers
 	async function pollLobbyWaiting() {
 		try {
 			const status = await rpcClient.proxy.getProxyStatus({}, silentCallOptions);
 			lobbyWaiting = status.lobbyWaiting;
 		} catch {
-			// Silent polls swallow transient failures
+			// Ignore transient proxy polling errors
 		}
 	}
 

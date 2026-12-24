@@ -12,32 +12,31 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 )
 
-// Configures a single foreground command run in a container
+// Options for running a one-shot container command
 type OneShotOptions struct {
 	Image      string
 	Cmd        []string
-	DataPath   string // Mounted at /data, no mount when empty
+	DataPath   string // Host path mounted at /data when set
 	WorkingDir string
-	User       string // Format is uid then gid
+	User       string // Container user as uid and gid
 	Name       string
 	Labels     map[string]string
 	Env        []string
-	Network    string // Network to join, default bridge when empty
-	StrictData bool   // Fails when the host side of DataPath is missing
+	Network    string // Docker network to join
+	StrictData bool   // Fail if DataPath does not exist on host
 }
 
-// Pulls image, runs command, removes container, errors on nonzero exit
+// Runs a command in a temporary container
 func (c *Client) RunOneShot(ctx context.Context, opts OneShotOptions, logFn func(line string)) error {
 	if err := c.ensureImage(ctx, opts.Image, logFn); err != nil {
 		return err
 	}
 
-	// Remove any stale container from a previous interrupted run
+	// Remove stale container from an interrupted run
 	if opts.Name != "" {
 		_ = c.docker.ContainerRemove(ctx, opts.Name, container.RemoveOptions{Force: true})
 	}
 
-	// Apply global labels from config
 	labels := map[string]string{}
 	maps.Copy(labels, c.config.Labels)
 	maps.Copy(labels, opts.Labels)
@@ -51,7 +50,7 @@ func (c *Client) RunOneShot(ctx context.Context, opts OneShotOptions, logFn func
 		Labels:     labels,
 	}
 	hostConfig := &container.HostConfig{
-		AutoRemove: false, // Removed explicitly after log collection
+		AutoRemove: false, // Remove manually after collecting logs
 	}
 	if opts.DataPath != "" {
 		hostConfig.Mounts = []mount.Mount{{
@@ -80,7 +79,6 @@ func (c *Client) RunOneShot(ctx context.Context, opts OneShotOptions, logFn func
 		return fmt.Errorf("failed to start container: %w", err)
 	}
 
-	// Stream output while the command runs
 	logsDone := make(chan struct{})
 	var lastLines []string
 	go func() {
@@ -131,7 +129,7 @@ func (c *Client) RunOneShot(ctx context.Context, opts OneShotOptions, logFn func
 	return nil
 }
 
-// Invokes fn once per full line written to it
+// Calls fn for each complete line written
 type lineWriter struct {
 	fn  func(string)
 	buf []byte

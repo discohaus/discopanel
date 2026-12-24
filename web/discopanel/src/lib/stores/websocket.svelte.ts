@@ -21,7 +21,13 @@ import {
 } from '$lib/proto/discopanel/v1/websocket_pb';
 import { authStore } from '$lib/stores/auth';
 
-export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'authenticated';
+// Keeps the socket unauthorized until the next login
+export type ConnectionState =
+	| 'disconnected'
+	| 'connecting'
+	| 'connected'
+	| 'authenticated'
+	| 'unauthorized';
 
 export interface WebSocketState {
 	connectionState: ConnectionState;
@@ -44,9 +50,16 @@ class WebSocketClient {
 	private pingTimer: ReturnType<typeof setInterval> | null = null;
 	private shouldReconnect = false;
 
+	// Backoff state for rejected auth sessions
+	private static readonly AUTH_RETRY_BASE_MS = 30_000;
+	private static readonly AUTH_RETRY_MAX_MS = 5 * 60_000;
+	private authRejected = false;
+	private authRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	private recentRejections: number[] = [];
+
 	constructor() {
 		if (browser) {
-			// Reconnects fast after network loss or tab sleep
+			// Reconnect immediately when network or tab returns
 			window.addEventListener('online', () => this.reconnectNow());
 			document.addEventListener('visibilitychange', () => {
 				if (document.visibilityState === 'visible') {
@@ -56,18 +69,15 @@ class WebSocketClient {
 		}
 	}
 
-	// Log batching
 	private static readonly LOG_FLUSH_INTERVAL_MS = 100;
 	private logBuffer = new Map<string, LogEntry[]>();
 	private logFlushTimer: ReturnType<typeof setInterval> | null = null;
 
-	// Svelte 5 runes for reactive state
 	state = $state<WebSocketState>({
 		connectionState: 'disconnected',
 		error: null
 	});
 
-	// Event handlers
 	private messageHandlers = new Set<MessageHandler>();
 	private logHandlers = new Set<LogHandler>();
 	private logEntryHandlers = new Set<LogEntryHandler>();
@@ -75,15 +85,17 @@ class WebSocketClient {
 	private commandCompletionsResultHandlers = new Set<CommandCompletionsResultHandler>();
 	private metricsHandlers = new Set<MetricsHandler>();
 
-	// Active subscriptions (serverId -> tail)
+	// Maps serverId to log tail size
 	private subscriptions = new Map<string, number>();
 
-	// Active metrics subscriptions (serverId -> refcount)
+	// Maps serverId to active metrics subscriber count
 	private metricsSubscriptions = new Map<string, number>();
 
 	connect(): void {
 		if (!browser) return;
 		this.shouldReconnect = true;
+		// Wait for login before retrying a rejected token
+		if (this.authRejected) return;
 		if (this.socket?.readyState === WebSocket.OPEN) return;
 		if (this.state.connectionState === 'connecting') return;
 
@@ -95,6 +107,7 @@ class WebSocketClient {
 
 		try {
 			this.socket = new WebSocket(wsUrl);
+			const socket = this.socket;
 			this.socket.binaryType = 'arraybuffer';
 
 			this.socket.onopen = () => {
@@ -102,21 +115,22 @@ class WebSocketClient {
 				this.state.connectionState = 'connected';
 				this.reconnectAttempts = 0;
 
-				// Token auth, empty string yields an anon token
+				// Empty token authenticates as an anonymous session
 				const authState = get(authStore);
 				this.authenticate(authState.token || '');
 
-				// Start ping timer and log flush timer
 				this.startPingTimer();
 				this.startLogFlushTimer();
 			};
 
 			this.socket.onclose = (event) => {
 				console.log('[WS] Disconnected:', event.code, event.reason);
+				// Ignore close events from superseded sockets
+				if (this.socket !== socket) return;
 				this.cleanup();
-				this.state.connectionState = 'disconnected';
+				this.state.connectionState = this.authRejected ? 'unauthorized' : 'disconnected';
 
-				// Reconnects on any close unless disconnect turned it off
+				// Auto-reconnect unless explicitly disconnected
 				this.scheduleReconnect();
 			};
 
@@ -138,6 +152,8 @@ class WebSocketClient {
 
 	disconnect(): void {
 		this.shouldReconnect = false;
+		this.clearAuthRejection();
+		this.recentRejections = [];
 		if (this.socket) {
 			this.socket.close(1000, 'Client disconnect');
 			this.socket = null;
@@ -183,7 +199,7 @@ class WebSocketClient {
 	}
 
 	private scheduleReconnect(): void {
-		if (!this.shouldReconnect || this.reconnectTimer) return;
+		if (!this.shouldReconnect || this.authRejected || this.reconnectTimer) return;
 
 		const delay = Math.min(
 			this.reconnectDelay * Math.pow(2, this.reconnectAttempts),
@@ -199,7 +215,7 @@ class WebSocketClient {
 	}
 
 	private reconnectNow(): void {
-		if (!this.shouldReconnect) return;
+		if (!this.shouldReconnect || this.authRejected) return;
 		if (this.socket?.readyState === WebSocket.OPEN) return;
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
@@ -210,7 +226,6 @@ class WebSocketClient {
 	}
 
 	private startPingTimer(): void {
-		// Send ping every 30 seconds
 		this.pingTimer = setInterval(() => {
 			this.sendPing();
 		}, 30000);
@@ -220,20 +235,18 @@ class WebSocketClient {
 		try {
 			const msg = fromBinary(WebSocketServerMessageSchema, new Uint8Array(data));
 
-			// Notify all message handlers
 			this.messageHandlers.forEach((handler) => handler(msg));
 
 			switch (msg.type) {
 				case WSMessageType.WS_MESSAGE_TYPE_AUTH_OK:
 					console.log('[WS] Authenticated');
 					this.state.connectionState = 'authenticated';
-					// Re-subscribe to all active subscriptions
 					this.resubscribeAll();
 					break;
 
 				case WSMessageType.WS_MESSAGE_TYPE_AUTH_FAIL:
 					console.error('[WS] Auth failed:', msg.payload.value);
-					this.state.error = 'Authentication failed';
+					this.handleAuthRejected();
 					break;
 
 				case WSMessageType.WS_MESSAGE_TYPE_SUBSCRIBED:
@@ -300,7 +313,6 @@ class WebSocketClient {
 					break;
 
 				case WSMessageType.WS_MESSAGE_TYPE_PONG:
-					// Pong received, connection is alive
 					break;
 			}
 		} catch (error) {
@@ -317,11 +329,57 @@ class WebSocketClient {
 		return true;
 	}
 
-	// Re-sends auth with the current token after login
+	// Re-authenticates the socket with the current token
 	reauthenticate(): void {
+		const wasRejected = this.authRejected;
+		this.clearAuthRejection();
+		this.state.error = null;
 		if (this.socket?.readyState === WebSocket.OPEN) {
+			if (wasRejected) this.state.connectionState = 'connected';
 			const authState = get(authStore);
 			this.authenticate(authState.token || '');
+		} else {
+			// Reconnect socket after auth rejection
+			this.reconnectNow();
+		}
+	}
+
+	// Pause reconnects and validate the current session
+	private handleAuthRejected(): void {
+		this.state.connectionState = 'unauthorized';
+		this.state.error = 'Signed out, sign in again to resume live updates';
+		if (this.authRejected) return;
+		this.authRejected = true;
+		const now = Date.now();
+		this.recentRejections = this.recentRejections.filter(
+			(t) => now - t < WebSocketClient.AUTH_RETRY_MAX_MS
+		);
+		this.recentRejections.push(now);
+		// RPC interceptor logs out revoked sessions automatically
+		authStore.validateSession().then((valid) => {
+			if (!this.authRejected) return;
+			// Stay disconnected after sign out
+			if (!get(authStore).token) return;
+			if (valid && this.recentRejections.length === 1) {
+				this.reauthenticate();
+				return;
+			}
+			const delay = Math.min(
+				WebSocketClient.AUTH_RETRY_BASE_MS * 2 ** (this.recentRejections.length - 1),
+				WebSocketClient.AUTH_RETRY_MAX_MS
+			);
+			this.authRetryTimer = setTimeout(() => {
+				this.authRetryTimer = null;
+				if (this.authRejected) this.reauthenticate();
+			}, delay);
+		});
+	}
+
+	private clearAuthRejection(): void {
+		this.authRejected = false;
+		if (this.authRetryTimer) {
+			clearTimeout(this.authRetryTimer);
+			this.authRetryTimer = null;
 		}
 	}
 
@@ -412,9 +470,10 @@ class WebSocketClient {
 		this.send(toBinary(WebSocketClientMessageSchema, msg));
 	}
 
-	sendCommand(serverId: string, command: string): void {
+	// Returns false when unauthenticated so callers fall back
+	sendCommand(serverId: string, command: string): boolean {
 		if (this.state.connectionState !== 'authenticated') {
-			return;
+			return false;
 		}
 
 		const msg = create(WebSocketClientMessageSchema, {
@@ -424,7 +483,7 @@ class WebSocketClient {
 				value: create(CommandMessageSchema, { serverId, command })
 			}
 		});
-		this.send(toBinary(WebSocketClientMessageSchema, msg));
+		return this.send(toBinary(WebSocketClientMessageSchema, msg));
 	}
 
 	sendCommandCompletions(serverId: string, command: string): boolean {
@@ -480,7 +539,6 @@ class WebSocketClient {
 		}
 	}
 
-	// Event handler registration
 	onMessage(handler: MessageHandler): () => void {
 		this.messageHandlers.add(handler);
 		return () => this.messageHandlers.delete(handler);
@@ -511,7 +569,6 @@ class WebSocketClient {
 		return () => this.metricsHandlers.delete(handler);
 	}
 
-	// Check if connected and authenticated
 	get isReady(): boolean {
 		return this.state.connectionState === 'authenticated';
 	}

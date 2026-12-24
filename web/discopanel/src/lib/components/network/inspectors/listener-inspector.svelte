@@ -11,22 +11,11 @@
 	import { Label } from '$lib/components/ui/label';
 	import { Button } from '$lib/components/ui/button';
 	import { Switch } from '$lib/components/ui/switch';
-	import { Checkbox } from '$lib/components/ui/checkbox';
-	import * as AlertDialog from '$lib/components/ui/alert-dialog';
 	import { ConfirmDialog, ListInput } from '$lib/components/app';
 	import InspectorHeader from './inspector-header.svelte';
 	import { notify } from '$lib/stores/activity.svelte';
 	import { groupServices, laneLabel } from '../topology-data';
-	import {
-		AlertTriangle,
-		ArrowUpRight,
-		Loader2,
-		Network,
-		Plus,
-		Save,
-		Trash2,
-		Zap
-	} from '@lucide/svelte';
+	import { ArrowUpRight, Loader2, Network, Plus, Save, Trash2, Zap } from '@lucide/svelte';
 
 	let {
 		target,
@@ -50,7 +39,7 @@
 
 	let editing = $derived(target?.listener ?? null);
 	let workloadCount = $derived(target?.workloadCount ?? 0);
-	// Panel listener follows the server config, form stays hidden
+	// Hide edit form for config-managed panel listener
 	let isPanel = $derived(editing?.id === 'panel');
 
 	let name = $state('');
@@ -58,21 +47,23 @@
 	let port = $state(25565);
 	let enabled = $state(true);
 	let isDefault = $state(false);
-	const DISMISS_CIDR_WARNING_KEY = 'discopanel:dismiss_proxy_cidr_warning';
 
 	let portError = $state('');
 	let saving = $state(false);
 	let deleteOpen = $state(false);
-	let proxyWarningOpen = $state(false);
-	let dontWarnAgain = $state(false);
 
 	let ingressProxyProtocol = $state(false);
 	let trustedProxies = $state<string[]>([]);
+	let trustedProxiesError = $derived(
+		ingressProxyProtocol && trustedProxies.length === 0
+			? 'At least one trusted proxy IP or CIDR is required'
+			: ''
+	);
 
-	// Sole default cannot be unset, another must take over
+	// Prevent unsetting default until another listener becomes default
 	let defaultLocked = $derived(!!editing?.isDefault);
 
-	// Seed the draft whenever the focused listener changes
+	// Reset form state when selected listener changes
 	let seededId = $state<string | null>('unseeded');
 	$effect(() => {
 		const id = editing?.id ?? null;
@@ -98,7 +89,7 @@
 		portError = '';
 	});
 
-	// One service row grouping every hostname it answers on
+	// Routing table row grouping hostnames by service
 	interface ServiceRow {
 		key: string;
 		name: string;
@@ -110,7 +101,7 @@
 		live: boolean;
 	}
 
-	// Routing table grouped per service instead of per hostname
+	// Group routing table rows by service
 	let serviceRows = $derived.by((): ServiceRow[] => {
 		if (!editing || !topology) return [];
 		return groupServices(topology.reservations, topology.routes, editing.port)
@@ -169,31 +160,49 @@
 		return true;
 	}
 
+	function validIPv4(ip: string): boolean {
+		const octets = ip.split('.');
+		if (octets.length !== 4) return false;
+		return octets.every((o) => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
+	}
+
+	function validIPv6(ip: string): boolean {
+		const halves = ip.split('::');
+		if (halves.length > 2) return false;
+
+		const compressed = halves.length === 2;
+		const left = halves[0] === '' ? [] : halves[0].split(':');
+		const right = compressed && halves[1] !== '' ? halves[1].split(':') : [];
+
+		let v4Groups = 0;
+		const tail = compressed ? right : left;
+		if (tail.length > 0 && tail[tail.length - 1].includes('.')) {
+			const v4 = tail.pop()!;
+			if (!validIPv4(v4)) return false;
+			v4Groups = 2;
+		}
+
+		const groups = [...left, ...right];
+		if (!groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g))) return false;
+
+		const total = groups.length + v4Groups;
+		return compressed ? total < 8 : total === 8;
+	}
+
 	function validCIDR(str: string): boolean {
 		const trimmed = str.trim();
 		if (!trimmed) return false;
 		const parts = trimmed.split('/');
 		if (parts.length > 2) return false;
-		const ip = parts[0];
-		const mask = parts[1];
+		const [ip, mask] = parts;
+		const isV6 = ip.includes(':');
 
 		if (mask !== undefined) {
-			if (!/^\d+$/.test(mask)) return false;
-			const num = parseInt(mask, 10);
-			if (ip.includes(':')) {
-				if (num < 0 || num > 128) return false;
-			} else {
-				if (num < 0 || num > 32) return false;
-			}
+			if (!/^(0|[1-9]\d*)$/.test(mask)) return false;
+			if (Number(mask) > (isV6 ? 128 : 32)) return false;
 		}
 
-		if (ip.includes(':')) {
-			return /^[0-9a-fA-F:]+$/.test(ip) && (ip.includes('::') || ip.split(':').length === 8);
-		} else {
-			const octets = ip.split('.');
-			if (octets.length !== 4) return false;
-			return octets.every((o) => /^\d+$/.test(o) && parseInt(o, 10) >= 0 && parseInt(o, 10) <= 255);
-		}
+		return isV6 ? validIPv6(ip) : validIPv4(ip);
 	}
 
 	async function doSubmit() {
@@ -226,7 +235,6 @@
 		} catch (error: unknown) {
 			notify.error(error instanceof Error ? error.message : 'Failed to save listener');
 		} finally {
-			proxyWarningOpen = false;
 			saving = false;
 		}
 	}
@@ -237,23 +245,11 @@
 			return;
 		}
 		if (!editing && !validatePort(port)) return;
-
-		const dismissed =
-			typeof localStorage !== 'undefined' &&
-			localStorage.getItem(DISMISS_CIDR_WARNING_KEY) === 'true';
-		if (ingressProxyProtocol && trustedProxies.length === 0 && !dismissed) {
-			proxyWarningOpen = true;
+		if (ingressProxyProtocol && trustedProxies.length === 0) {
+			notify.error('At least one trusted proxy IP or CIDR is required');
 			return;
 		}
 		doSubmit();
-	}
-
-	async function handleWarningConfirm() {
-		if (dontWarnAgain && typeof localStorage !== 'undefined') {
-			localStorage.setItem(DISMISS_CIDR_WARNING_KEY, 'true');
-		}
-		console.log('Submit');
-		await doSubmit();
 	}
 
 	async function confirmDelete() {
@@ -421,21 +417,22 @@
 			</div>
 
 			{#if ingressProxyProtocol}
-				<div class="space-y-2" id="trusted-proxies">
-					<Label for="trusted-proxies">Trusted upstream proxies (CIDRs)</Label>
+				<div class="space-y-2">
+					<Label for="trusted-proxies">Trusted upstream proxies (IPs or CIDRs)</Label>
 					<ListInput
 						inputId="trusted-proxies"
 						bind:items={trustedProxies}
-						placeholder="e.g. 172.19.0.0/16, 10.0.0.0/8"
+						placeholder="e.g. 172.19.0.2, 10.0.0.0/8"
 						disabled={saving}
-						emptyText="No trusted proxies configured (all IPs allowed)"
-						removeTitle="Remove proxy CIDR"
+						error={trustedProxiesError}
+						emptyText="At least one trusted proxy IP or CIDR is required"
+						removeTitle="Remove trusted proxy"
 						validate={(cidr) =>
 							validCIDR(cidr) ? undefined : `${cidr} is not a valid IP or CIDR network`}
 					/>
 					<p class="text-xs text-muted-foreground">
-						IP ranges allowed to send PROXY headers. PROXY headers sent by untrusted IPs are ignored
-						to prevent IP spoofing.
+						IPs or CIDRs allowed to send PROXY headers. Required when PROXY protocol is enabled;
+						untrusted peers bypass PROXY header parsing.
 					</p>
 				</div>
 			{/if}
@@ -464,7 +461,11 @@
 
 	{#if !isPanel}
 		<div class="flex items-center justify-end gap-2 border-t bg-muted/20 px-4 py-3">
-			<Button size="sm" onclick={submit} disabled={saving || !name.trim() || !!portError}>
+			<Button
+				size="sm"
+				onclick={submit}
+				disabled={saving || !name.trim() || !!portError || !!trustedProxiesError}
+			>
 				{#if saving}
 					<Loader2 class="size-4 animate-spin" />
 				{:else if editing}
@@ -486,44 +487,3 @@
 	destructive
 	onConfirm={confirmDelete}
 />
-
-<AlertDialog.Root
-	open={proxyWarningOpen}
-	onOpenChange={(o) => {
-		if (!o) proxyWarningOpen = false;
-	}}
->
-	<AlertDialog.Content>
-		<AlertDialog.Header>
-			<AlertDialog.Title class="flex items-center gap-2">
-				<AlertTriangle class="size-5 text-status-warn" />
-				Review warning
-			</AlertDialog.Title>
-			<AlertDialog.Description>
-				The following issue was detected. You can still proceed, but you may want to review it
-				first.
-			</AlertDialog.Description>
-		</AlertDialog.Header>
-		<div class="space-y-2 py-2">
-			<div
-				class="flex items-start gap-2 rounded-md border border-status-warn/30 bg-status-warn/10 p-3 text-sm text-status-warn"
-			>
-				<AlertTriangle class="mt-0.5 size-4 shrink-0" />
-				<span>
-					PROXY protocol (v1/v2) ingress is enabled, but no trusted proxy CIDRs are set. Any IP
-					address will be allowed to send PROXY headers and potentially spoof client IP addresses.
-				</span>
-			</div>
-			<label class="flex cursor-pointer items-center gap-2 pt-2 text-xs text-muted-foreground">
-				<Checkbox bind:checked={dontWarnAgain} />
-				<span>Don't warn me again on this device</span>
-			</label>
-		</div>
-		<AlertDialog.Footer>
-			<AlertDialog.Cancel onclick={() => (proxyWarningOpen = false)}>Go back</AlertDialog.Cancel>
-			<AlertDialog.Action onclick={handleWarningConfirm}>
-				{editing ? 'Save anyway' : 'Add anyway'}
-			</AlertDialog.Action>
-		</AlertDialog.Footer>
-	</AlertDialog.Content>
-</AlertDialog.Root>

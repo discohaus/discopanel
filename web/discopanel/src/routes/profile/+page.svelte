@@ -58,7 +58,6 @@
 	});
 	let saving = $state(false);
 
-	// API token state
 	let apiTokens = $state<ApiToken[]>([]);
 	let loadingTokens = $state(false);
 	let showCreateTokenDialog = $state(false);
@@ -95,7 +94,7 @@
 			const resp = await rpcClient.auth.listAPITokens({}, silentCallOptions);
 			apiTokens = resp.apiTokens;
 		} catch {
-			// Anonymous users simply have no tokens
+			// Ignore errors for anonymous users without tokens
 		} finally {
 			loadingTokens = false;
 		}

@@ -15,10 +15,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/logger"
 )
 
-// Context key marking tls terminated requests
+// Context key for TLS terminated connections
 type secureConnKey struct{}
 
-// True when the panel itself terminated the request
+// Reports whether the proxy terminated TLS for this request
 func panelTerminated(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -27,9 +27,9 @@ func panelTerminated(r *http.Request) bool {
 	return secure
 }
 
-// Rewrites forwarding identity headers for one outbound hop
+// Sets X-Forwarded headers for proxied HTTP requests
 func (p *httpLane) stampForwarded(in *http.Request, header http.Header) {
-	// Spoofed edge claims die unless the edge is trusted
+	// Strip client forwarding headers from untrusted peers
 	if !p.trustedEdge {
 		for _, name := range []string{"Forwarded", "X-Real-Ip", "X-Forwarded-Port", "X-Forwarded-Server", "X-Forwarded-Ssl", "Via"} {
 			header.Del(name)
@@ -55,13 +55,13 @@ func (p *httpLane) stampForwarded(in *http.Request, header http.Header) {
 	}
 }
 
-// Keys the proxy cache by backend and transport flavor
+// Cache key for backend address and transport type
 type proxyKey struct {
 	addr string
 	h2c  bool
 }
 
-// Serves a listener socket http lane by host header
+// Routes HTTP requests on a listener socket by host
 type httpLane struct {
 	routesMap    map[string]*Route
 	routesMutex  sync.RWMutex
@@ -75,7 +75,7 @@ type httpLane struct {
 	observer     *EdgeObserver
 }
 
-// Creates the http lane for one socket
+// Creates an HTTP routing lane for one socket
 func newHTTPLane(log *logger.Logger, trustedEdge bool, stats func(string) *RouteStats) *httpLane {
 	return &httpLane{
 		routesMap:   make(map[string]*Route),
@@ -86,7 +86,7 @@ func newHTTPLane(log *logger.Logger, trustedEdge bool, stats func(string) *Route
 	}
 }
 
-// Counts bytes the backend writes to the client
+// Tracks response bytes written to the client
 type countingWriter struct {
 	http.ResponseWriter
 	n *atomic.Int64
@@ -98,10 +98,10 @@ func (w *countingWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// Lets ResponseController reach flush on the real writer
+// Exposes underlying ResponseWriter for ResponseController flushing
 func (w *countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// Counts request body bytes headed to the backend
+// Tracks request body bytes sent to the backend
 type countingReader struct {
 	io.ReadCloser
 	n *atomic.Int64
@@ -113,22 +113,22 @@ func (r *countingReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// Serves sniffed connections handed over by the mux
+// Starts the HTTP server reading from the mux feed
 func (p *httpLane) start(feed *connFeed) {
 	p.serverMutex.Lock()
 	defer p.serverMutex.Unlock()
-	// Header stalls drop, bodies stay open for long streams
+	// Timeout slow headers without breaking long streams
 	p.server = &http.Server{
 		Handler:           p,
-		ReadHeaderTimeout: 0,
+		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	// Agent streams arrive as cleartext http2
+	// Enable cleartext HTTP/2 for agent streams
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	p.server.Protocols = protocols
-	// Terminated conns stamp their requests as secure
+	// Mark TLS terminated connections in request context
 	p.server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		if rc, ok := c.(*replayConn); ok && rc.secure {
 			return context.WithValue(ctx, secureConnKey{}, true)
@@ -142,7 +142,7 @@ func (p *httpLane) start(feed *connFeed) {
 	}(p.server)
 }
 
-// Drops in-flight requests, hijacked relays drain on their own
+// Stops the HTTP server while letting hijacked connections drain
 func (p *httpLane) stop() {
 	p.serverMutex.Lock()
 	defer p.serverMutex.Unlock()
@@ -152,17 +152,16 @@ func (p *httpLane) stop() {
 	}
 }
 
-// Checks if this is a WebSocket upgrade request
+// Reports whether the request is a WebSocket upgrade
 func isWebSocketRequest(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
-// Implements http.Handler for routing requests
+// Routes incoming HTTP requests to matching backends
 func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Same normalizer as route keys, trailing dots included
 	hostname := normalizeWireHostname(r.Host)
 
-	// Find the route, empty hostname key is the catch all
+	// Fall back to the empty hostname catch-all route
 	p.routesMutex.RLock()
 	route, exists := p.routesMap[hostname]
 	if !exists {
@@ -184,7 +183,6 @@ func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	st.ActiveConns.Add(1)
 	defer st.ActiveConns.Add(-1)
 
-	// Handle WebSocket upgrade separately
 	if isWebSocketRequest(r) {
 		p.handleWebSocket(w, r, route, st)
 		return
@@ -194,7 +192,6 @@ func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.proxyFor(route).ServeHTTP(&countingWriter{ResponseWriter: w, n: &st.BytesToClient}, r)
 }
 
-// Cache key for a route's backend transport
 func routeProxyKey(route *Route) proxyKey {
 	return proxyKey{addr: route.BackendAddr(), h2c: route.OwnerKind == OwnerPanel}
 }
@@ -214,7 +211,7 @@ func (p *httpLane) proxyFor(route *Route) *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			// Hand rolled, SetXForwarded overwrites the edge scheme
+			// Set forwarding headers manually to preserve upstream scheme
 			p.stampForwarded(pr.In, pr.Out.Header)
 			pr.Out.Host = pr.In.Host
 		},
@@ -223,7 +220,7 @@ func (p *httpLane) proxyFor(route *Route) *httputil.ReverseProxy {
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		},
 	}
-	// Panel backend speaks cleartext http2 for agent streams
+	// Use cleartext HTTP/2 transport for panel backend
 	if key.h2c {
 		protocols := new(http.Protocols)
 		protocols.SetUnencryptedHTTP2(true)
@@ -233,7 +230,7 @@ func (p *httpLane) proxyFor(route *Route) *httputil.ReverseProxy {
 	return proxy
 }
 
-// Evicts cached proxies no current route needs
+// Evicts cached reverse proxies unused by active routes
 func (p *httpLane) pruneProxies() {
 	p.routesMutex.RLock()
 	live := make(map[proxyKey]bool, len(p.routesMap))
@@ -249,16 +246,15 @@ func (p *httpLane) pruneProxies() {
 			continue
 		}
 		delete(p.proxies, key)
-		// Custom transports strand conns unless idles close
+		// Close idle connections on evicted custom transports
 		if t, ok := proxy.Transport.(*http.Transport); ok && t != nil {
 			t.CloseIdleConnections()
 		}
 	}
 }
 
-// Handles WebSocket upgrade requests
+// Proxies WebSocket upgrade connections over raw TCP
 func (p *httpLane) handleWebSocket(w http.ResponseWriter, r *http.Request, route *Route, st *RouteStats) {
-	// Hijack the client connection
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		p.logger.Error("WebSocket: ResponseWriter doesn't support hijacking")
@@ -274,7 +270,6 @@ func (p *httpLane) handleWebSocket(w http.ResponseWriter, r *http.Request, route
 	}
 	defer clientConn.Close()
 
-	// Connect to backend
 	backendAddr := route.BackendAddr()
 	backendConn, err := net.DialTimeout("tcp", backendAddr, 5*time.Second)
 	if err != nil {
@@ -284,14 +279,14 @@ func (p *httpLane) handleWebSocket(w http.ResponseWriter, r *http.Request, route
 	}
 	defer backendConn.Close()
 
-	// Forward the original HTTP upgrade request to backend
+	// Write forwarding headers and replay upgrade request
 	p.stampForwarded(r, r.Header)
 	if err := r.Write(backendConn); err != nil {
 		p.logger.Error("WebSocket: Failed to forward upgrade request: %v", err)
 		return
 	}
 
-	// Flush client bytes buffered ahead of the raw relay
+	// Flush buffered client bytes before starting raw relay
 	if buffered := clientRW.Reader.Buffered(); buffered > 0 {
 		pending, _ := clientRW.Reader.Peek(buffered)
 		if _, err := backendConn.Write(pending); err != nil {
@@ -306,7 +301,7 @@ func (p *httpLane) handleWebSocket(w http.ResponseWriter, r *http.Request, route
 	st.countRelay(clientConn, backendConn)
 }
 
-// Replaces the lane's route table
+// Replaces the HTTP route table
 func (p *httpLane) setRoutes(routes map[string]*Route) {
 	p.routesMutex.Lock()
 	p.routesMap = routes
@@ -314,7 +309,7 @@ func (p *httpLane) setRoutes(routes map[string]*Route) {
 	p.pruneProxies()
 }
 
-// Removes a routing rule
+// Removes an HTTP route by hostname
 func (p *httpLane) remove(hostname string) {
 	p.routesMutex.Lock()
 	_, existed := p.routesMap[hostname]
@@ -326,7 +321,7 @@ func (p *httpLane) remove(hostname string) {
 	}
 }
 
-// True when the lane serves nothing
+// Reports whether any HTTP routes are registered
 func (p *httpLane) empty() bool {
 	p.routesMutex.RLock()
 	defer p.routesMutex.RUnlock()

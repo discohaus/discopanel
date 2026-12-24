@@ -71,7 +71,7 @@
 	let promptDialogOpen = $state(false);
 	let seenPromptKey = $state('');
 
-	// Auto opens the prompt dialog when new input is awaited
+	// Auto-open prompt dialog when new module input arrives
 	$effect(() => {
 		const key = prompts
 			.map((p) => `${p.moduleId}:${p.prompt?.id}`)
@@ -87,11 +87,16 @@
 		}
 	});
 
+	// Normalize per-core Docker CPU usage by host core count
+	function hostCpuShare(percent: number): number {
+		return server.cpuCores > 0 ? percent / server.cpuCores : percent;
+	}
+
 	function modulePrompt(moduleId: string): PendingModulePrompt | undefined {
 		return prompts.find((p) => p.moduleId === moduleId);
 	}
 
-	// Feeds the logs dialog fresh status from polling
+	// Keep logs dialog module synced with polled list
 	let liveSelectedModule = $derived(
 		modules.find((m) => m.id === selectedModule?.id) ?? selectedModule
 	);
@@ -100,7 +105,7 @@
 	// svelte-ignore state_referenced_locally
 	let previousServerId = $state(server.id);
 
-	// Resets everything when server changes
+	// Reset module state when server changes
 	$effect(() => {
 		if (server.id !== previousServerId) {
 			previousServerId = server.id;
@@ -114,7 +119,7 @@
 		}
 	});
 
-	// Loads once when tab first activates
+	// Load modules when tab first opens
 	$effect(() => {
 		if (active && !hasLoaded) {
 			hasLoaded = true;
@@ -123,7 +128,7 @@
 		}
 	});
 
-	// Polls while tab stays active
+	// Poll modules while tab is active
 	$effect(() => {
 		if (!active || !hasLoaded) return;
 		const interval = setInterval(() => loadModules(true), 5000);
@@ -144,13 +149,13 @@
 			);
 			modules = response.modules;
 			onModuleCount?.(modules.length);
-			// Refetches aliases when ids or statuses change
+			// Reload aliases when module IDs or statuses change
 			const key = modules.map((m) => `${m.id}:${m.status}`).join(',');
 			if (key !== aliasKey) {
 				aliasKey = key;
 				modules.forEach((m) => loadAliases(m.id));
 			}
-			// Snapshots refresh every poll, values change while running
+			// Refresh live snapshots for running modules each poll
 			modules.filter((m) => m.status === ModuleStatus.RUNNING).forEach((m) => loadSnapshot(m.id));
 		} catch {
 			if (!silent) notify.error('Failed to load modules');
@@ -162,7 +167,7 @@
 	async function loadTemplates() {
 		try {
 			const response = await rpcClient.module.listModuleTemplates({});
-			// Global templates never attach to a server
+			// Exclude global templates from server module creation
 			templates = response.templates.filter((t) => !t.global);
 		} catch {
 			notify.error('Failed to load module templates');
@@ -177,7 +182,7 @@
 			);
 			aliasValues = { ...aliasValues, [moduleId]: response.aliases };
 		} catch {
-			/* Ignore alias lookup errors */
+			// Ignore alias lookup errors
 		}
 	}
 
@@ -191,7 +196,7 @@
 				snapshots = { ...snapshots, [moduleId]: response.fields };
 			}
 		} catch {
-			/* Ignore snapshot fetch errors */
+			// Ignore snapshot fetch errors
 		}
 	}
 
@@ -294,7 +299,7 @@
 
 	function handleModuleCreated() {
 		loadModules();
-		// Extra refreshes catch fast status transitions
+		// Schedule follow-up refreshes for fast status changes
 		setTimeout(() => loadModules(true), 1000);
 		setTimeout(() => loadModules(true), 3000);
 	}
@@ -461,7 +466,14 @@
 										<Cpu class="size-3" />
 										<span class="tabular">{module.memoryUsage.toFixed(0)} MB</span>
 									</span>
-									<span class="tabular">CPU: {module.cpuPercent.toFixed(1)}%</span>
+									<span
+										class="tabular"
+										title={server.cpuCores > 0
+											? `${module.cpuPercent.toFixed(0)}% total across ${server.cpuCores} cores`
+											: undefined}
+									>
+										CPU: {hostCpuShare(module.cpuPercent).toFixed(1)}%
+									</span>
 								</div>
 							{/if}
 						</div>

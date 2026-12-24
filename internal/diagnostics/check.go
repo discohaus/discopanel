@@ -7,7 +7,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Collects one check's verdict, evidence, and remedy
+// Collects verdict, facts, notes, and remedy for one check
 type check struct {
 	runner *Runner
 	state  *runState
@@ -20,7 +20,7 @@ type check struct {
 	facts    map[string]string
 }
 
-// Severity rank, higher wins when a check reports twice
+// Maps severity to precedence so worse verdicts win
 func rank(s v1.DiagnosticSeverity) int {
 	switch s {
 	case v1.DiagnosticSeverity_DIAGNOSTIC_SEVERITY_PASS:
@@ -37,7 +37,7 @@ func rank(s v1.DiagnosticSeverity) int {
 	return -1
 }
 
-// Records a verdict, weaker verdicts never overwrite stronger
+// Records severity and summary unless a stronger verdict exists
 func (c *check) verdict(s v1.DiagnosticSeverity, format string, args ...any) {
 	if rank(s) < rank(c.severity) {
 		return
@@ -62,7 +62,7 @@ func (c *check) fail(format string, args ...any) {
 	c.verdict(v1.DiagnosticSeverity_DIAGNOSTIC_SEVERITY_FAIL, format, args...)
 }
 
-// Skip only lands when nothing else was decided
+// Marks check skipped only when no verdict is set
 func (c *check) skip(format string, args ...any) {
 	if c.severity != v1.DiagnosticSeverity_DIAGNOSTIC_SEVERITY_UNSPECIFIED {
 		return
@@ -71,7 +71,7 @@ func (c *check) skip(format string, args ...any) {
 	c.summary = fmt.Sprintf(format, args...)
 }
 
-// Sets the remedy and docs link
+// Sets suggested fix and optional documentation URL
 func (c *check) fix(remedy string, docs string) {
 	c.remedy = remedy
 	if docs != "" {
@@ -79,12 +79,12 @@ func (c *check) fix(remedy string, docs string) {
 	}
 }
 
-// Adds one evidence line
+// Appends a detail line to check output
 func (c *check) note(format string, args ...any) {
 	c.detail = append(c.detail, fmt.Sprintf(format, args...))
 }
 
-// Records one key fact
+// Records a key-value fact on the check
 func (c *check) fact(key string, value any) {
 	switch v := value.(type) {
 	case string:
@@ -97,7 +97,7 @@ func (c *check) fact(key string, value any) {
 	}
 }
 
-// Forgets everything, used after a panic
+// Clears collected state after recovering from a panic
 func (c *check) reset() {
 	c.severity = v1.DiagnosticSeverity_DIAGNOSTIC_SEVERITY_UNSPECIFIED
 	c.summary = ""
@@ -107,7 +107,7 @@ func (c *check) reset() {
 	c.facts = map[string]string{}
 }
 
-// Wire form of the collected verdict
+// Converts collected check state to protobuf message
 func (c *check) proto() *v1.DiagnosticCheck {
 	return &v1.DiagnosticCheck{
 		Severity: c.severity,
@@ -119,7 +119,7 @@ func (c *check) proto() *v1.DiagnosticCheck {
 	}
 }
 
-// Trims a list, counting the rest
+// Joins up to limit items and summarizes the remainder
 func abbreviate(items []string, limit int) string {
 	if len(items) <= limit {
 		return strings.Join(items, ", ")
@@ -127,7 +127,7 @@ func abbreviate(items []string, limit int) string {
 	return strings.Join(items[:limit], ", ") + fmt.Sprintf(" and %d more", len(items)-limit)
 }
 
-// Plural helper for summaries
+// Formats count with singular or plural noun
 func plural(n int, singular, pluralForm string) string {
 	if n == 1 {
 		return fmt.Sprintf("%d %s", n, singular)

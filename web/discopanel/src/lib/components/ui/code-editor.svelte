@@ -12,7 +12,7 @@
 		__jsonTemplateLang?: boolean;
 	};
 
-	// Configure the Monaco worker environment
+	// Register global Monaco workers once
 	if (!globalScope.MonacoEnvironment) {
 		globalScope.MonacoEnvironment = {
 			getWorker(_: unknown, label: string) {
@@ -26,7 +26,7 @@
 		};
 	}
 
-	// MONACO PSEUDO JSON-LIKE TEMPLATE AND LINTER, NEEDED FOR GO TEMPLATING
+	// Register custom JSON language supporting Go template syntax
 	if (!globalScope.__jsonTemplateLang) {
 		globalScope.__jsonTemplateLang = true;
 		monaco.languages.register({ id: 'json-template' });
@@ -99,10 +99,9 @@
 	let editor: monaco.editor.IStandaloneCodeEditor | null = null;
 	let resizeObserver: ResizeObserver | null = null;
 
-	// Guards onChange while pushing an external value into editor
+	// Suppress onChange callback while applying external value updates
 	let applyingExternal = false;
 
-	// Create the editor when the container mounts
 	$effect(() => {
 		if (!container) return;
 
@@ -138,7 +137,7 @@
 		};
 	});
 
-	// Push external value changes into the editor
+	// Sync external value updates into editor
 	$effect(() => {
 		const next = value;
 		if (editor && editor.getValue() !== next) {
@@ -148,7 +147,7 @@
 		}
 	});
 
-	// Reflect read-only and language changes without recreating
+	// Update read-only and language options without recreating editor
 	$effect(() => {
 		editor?.updateOptions({ readOnly });
 	});

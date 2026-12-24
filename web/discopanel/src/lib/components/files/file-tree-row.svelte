@@ -128,7 +128,6 @@
 		/>
 	</div>
 
-	<!-- Indent plus chevron -->
 	<div class="flex shrink-0 items-center" style="width: {depth * 16}px"></div>
 	<div class="flex w-4 shrink-0 items-center justify-center">
 		{#if file.isDir}
@@ -148,7 +147,6 @@
 		{/if}
 	</div>
 
-	<!-- Icon plus name -->
 	<div class="flex min-w-0 flex-1 items-center gap-1.5 pl-1">
 		<Icon class="size-4 shrink-0 {file.isDir ? 'text-status-sleep' : 'text-muted-foreground'}" />
 		<span class="truncate font-mono"
@@ -156,14 +154,12 @@
 		>
 	</div>
 
-	<!-- Size column -->
 	<span class="tabular w-20 shrink-0 text-right font-mono text-muted-foreground">
 		{#if !file.isDir}
 			{formatBytes(Number(file.size))}
 		{/if}
 	</span>
 
-	<!-- Modified column -->
 	<span class="tabular hidden w-20 shrink-0 text-right text-muted-foreground sm:inline-block">
 		{formatModified(file.modified)}
 	</span>

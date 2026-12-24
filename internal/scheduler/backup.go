@@ -14,7 +14,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Archives server data, pausing world saves for consistency
+// Archives server files while pausing world saves
 func (s *Scheduler) executeBackupTask(ctx context.Context, server *v1.Server, task *v1.ScheduledTask) (string, error) {
 	config := task.GetBackupConfig()
 
@@ -30,7 +30,7 @@ func (s *Scheduler) executeBackupTask(ctx context.Context, server *v1.Server, ta
 		return "", err
 	}
 
-	// Groups backups per server by data directory name
+	// Store backups under a subdirectory per server
 	destDir := filepath.Join(s.appConfig.Storage.BackupDir, filepath.Base(server.DataPath))
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create backup directory: %w", err)
@@ -77,7 +77,7 @@ func (s *Scheduler) executeBackupTask(ctx context.Context, server *v1.Server, ta
 	return output, nil
 }
 
-// Validates requested paths, empty means the world directory
+// Validates relative backup paths or defaults to world directories
 func resolveBackupPaths(dataPath string, requested []string) (paths []string, missing []string, err error) {
 	cleaned := make([]string, 0, len(requested))
 	for _, p := range requested {
@@ -92,7 +92,7 @@ func resolveBackupPaths(dataPath string, requested []string) (paths []string, mi
 	}
 
 	if len(cleaned) == 0 {
-		// Default archives the world directory and dimension siblings
+		// Back up world and dimension directories by default
 		worldDirs, err := files.FindWorldDirs(dataPath)
 		if err != nil {
 			return nil, nil, fmt.Errorf("no world directory found to back up (configure explicit paths for a custom layout): %w", err)
@@ -120,7 +120,7 @@ func resolveBackupPaths(dataPath string, requested []string) (paths []string, mi
 	return paths, missing, nil
 }
 
-// Pauses and flushes world saves, returns the resume function
+// Disables and flushes world saves and returns resume callback
 func (s *Scheduler) pauseWorldSaves(ctx context.Context, server *v1.Server) func() {
 	if server.Status != v1.ServerStatus_SERVER_STATUS_RUNNING || server.ContainerId == "" {
 		return func() {}
@@ -134,7 +134,7 @@ func (s *Scheduler) pauseWorldSaves(ctx context.Context, server *v1.Server) func
 	if _, err := s.sender.SendCommand(ctx, server.Id, "save-all flush"); err != nil {
 		s.log.Warn("Backup: failed to flush world saves on server %s: %v", server.Name, err)
 	} else {
-		// Gives the server a moment to flush chunks
+		// Wait briefly for chunks to finish flushing
 		select {
 		case <-ctx.Done():
 		case <-time.After(3 * time.Second):
@@ -142,7 +142,7 @@ func (s *Scheduler) pauseWorldSaves(ctx context.Context, server *v1.Server) func
 	}
 
 	return func() {
-		// Fresh context re-enables saves even after cancellation
+		// Use fresh context so saves re-enable even if cancelled
 		resumeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if _, err := s.sender.SendCommand(resumeCtx, server.Id, "save-on"); err != nil {
@@ -151,7 +151,7 @@ func (s *Scheduler) pauseWorldSaves(ctx context.Context, server *v1.Server) func
 	}
 }
 
-// Prunes old backups honoring retention, min, and max caps
+// Deletes old backups exceeding retention days or max count
 func pruneBackups(dir, prefix string, retentionDays, minBackups, maxBackups int) (int, error) {
 	if retentionDays <= 0 && maxBackups <= 0 {
 		return 0, nil
@@ -178,7 +178,7 @@ func pruneBackups(dir, prefix string, retentionDays, minBackups, maxBackups int)
 		backups = append(backups, backupFile{name: entry.Name(), modTime: info.ModTime()})
 	}
 
-	// Newest first
+	// Sort newest backups first
 	sort.Slice(backups, func(i, j int) bool {
 		return backups[i].modTime.After(backups[j].modTime)
 	})
@@ -191,7 +191,7 @@ func pruneBackups(dir, prefix string, retentionDays, minBackups, maxBackups int)
 	}
 	if retentionDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -retentionDays)
-		// Keeps the newest backups regardless of age
+		// Always keep at least minBackups newest archives
 		protected := max(minBackups, 1)
 		for _, b := range backups[min(protected, len(backups)):] {
 			if b.modTime.Before(cutoff) {

@@ -6,7 +6,7 @@ import { rpcClient } from '$lib/api/rpc-client';
 import { serversStore } from '$lib/stores/servers';
 import { activity, notify } from '$lib/stores/activity.svelte';
 
-// Server advertises an update the operator has not ignored
+// True when a server has an undismissed modpack update
 export function modpackUpdatePending(server: Server): boolean {
 	return (
 		!!server.modpackUpdateVersionId &&
@@ -14,12 +14,12 @@ export function modpackUpdatePending(server: Server): boolean {
 	);
 }
 
-// Settings tab anchor holding the modpack version picker
+// Links directly to the server modpack settings section
 export function modpackSettingsHref(serverId: string): string {
 	return resolve(`/servers/${serverId}`) + '?tab=settings#modpack';
 }
 
-// Marks the advertised version ignored until a newer one appears
+// Dismisses the current update until a newer version appears
 export async function dismissModpackUpdate(server: Server): Promise<void> {
 	const res = await rpcClient.server.dismissModpackUpdate({
 		id: server.id,
@@ -30,7 +30,7 @@ export async function dismissModpackUpdate(server: Server): Promise<void> {
 
 const announced = new SvelteSet<string>();
 
-// Announces each new advertised version once per session
+// Notifies once per session for each pending modpack update
 export function watchModpackUpdates(): () => void {
 	return serversStore.subscribe((servers) => {
 		for (const server of servers) {

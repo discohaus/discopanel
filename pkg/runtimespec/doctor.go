@@ -10,11 +10,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Doctor journal on disk is the DoctorState proto as protojson
-
+// Filename storing DoctorState protojson on disk
 const DoctorFileName = "doctor.json"
 
-// Installs key on mod id until file sourced
+// Returns deduplication key using mod ID for installs
 func ActionKey(a *v1.DoctorAction) string {
 	if a.Kind == v1.DoctorActionKind_DOCTOR_ACTION_KIND_INSTALL {
 		return a.Kind.String() + ":" + a.ModId
@@ -32,7 +31,7 @@ func MarkTried(inc *v1.DoctorIncident, key string) {
 	}
 }
 
-// Counts live disables, the budget consumers
+// Counts active non-reverted disable actions in an incident
 func DisabledCount(inc *v1.DoctorIncident) int {
 	n := 0
 	for _, a := range inc.Actions {
@@ -43,7 +42,7 @@ func DisabledCount(inc *v1.DoctorIncident) int {
 	return n
 }
 
-// Time of the incident's newest activity
+// Returns the most recent timestamp in an incident
 func LastActivity(inc *v1.DoctorIncident) *timestamppb.Timestamp {
 	last := inc.OpenedAt
 	for _, a := range inc.Actions {
@@ -54,7 +53,7 @@ func LastActivity(inc *v1.DoctorIncident) *timestamppb.Timestamp {
 	return last
 }
 
-// Files an open incident holds, still on trial
+// Returns files currently disabled by an active doctor incident
 func IncidentHeldFiles(dataPath string) []string {
 	j := LoadDoctor(dataPath)
 	if j.Incident == nil {
@@ -75,7 +74,7 @@ func IncidentHeldFiles(dataPath string) []string {
 	return files
 }
 
-// Files the doctor permanently excluded from provisioning
+// Returns files permanently excluded by the crash doctor
 func DoctorExcludes(dataPath string) []string {
 	return LoadDoctor(dataPath).Excludes
 }
@@ -107,20 +106,19 @@ func SaveDoctor(dataPath string, s *v1.DoctorState) error {
 	return os.WriteFile(DoctorPath(dataPath), data, 0644)
 }
 
-// Findings file holds PerformanceFinding messages as protojson
-
+// Filename storing PerformanceFinding protojson entries on disk
 const FindingsFileName = "findings.json"
 
 func findingsPath(dataPath string) string {
 	return filepath.Join(dataPath, StateDir, FindingsFileName)
 }
 
-// Reads doctor-published findings, empty when absent
+// Reads published performance findings or returns empty slice
 func ReadFindings(dataPath string) []*v1.PerformanceFinding {
 	return readProtoList(findingsPath(dataPath), func() *v1.PerformanceFinding { return &v1.PerformanceFinding{} })
 }
 
-// Publishes the doctor's current findings for one server
+// Writes current performance findings for a server
 func WriteFindings(dataPath string, findings []*v1.PerformanceFinding) error {
 	if err := os.MkdirAll(filepath.Join(dataPath, StateDir), 0755); err != nil {
 		return err

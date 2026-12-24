@@ -36,7 +36,7 @@
 	let hasLoaded = false;
 	let previousServerId = $state(server.id);
 
-	// Registry decides mods vs plugins, never a loader list
+	// Resolve mods or plugins directory from backend registry
 	let modsDirectory = $state('mods');
 	$effect(() => {
 		modsDirectoryFor(server.modLoader).then((dir) => (modsDirectory = dir));

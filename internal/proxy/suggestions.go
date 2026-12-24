@@ -11,26 +11,26 @@ import (
 	"time"
 )
 
-// Detection cache lifetime, addresses move on dhcp
+// Cache TTL for detected LAN IP
 const ipCacheTTL = 5 * time.Minute
 
-// Router addresses move rarely, cache generously
+// Cache TTL for detected public IP
 const publicIPTTL = 30 * time.Minute
 
-// Throttles failed public detection retries
+// Cooldown between failed public IP lookups
 const publicRetryDelay = time.Minute
 
-// Wildcard dns suffix backing the auto base domain
+// Wildcard DNS domain used for automatic hostnames
 const defaultBaseSuffix = "sslip.io"
 
-// Echo services answering with the caller's address
+// External endpoints returning caller public IPv4
 var publicIPEndpoints = []string{
 	"https://api.ipify.org",
 	"https://checkip.amazonaws.com",
 	"https://icanhazip.com",
 }
 
-// Asks internet echo services for the router address
+// Queries external services for the public IPv4 address
 func detectPublicIPv4(ctx context.Context) (string, bool) {
 	client := &http.Client{Timeout: 3 * time.Second}
 	for _, endpoint := range publicIPEndpoints {
@@ -56,7 +56,7 @@ func detectPublicIPv4(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// Turns an address into a provider base name
+// Formats an IPv4 address as a wildcard DNS domain
 func instantBase(suffix, ip string) string {
 	if suffix == "" || ip == "" {
 		return ""
@@ -80,16 +80,16 @@ func detectGatewayIPv4() (string, bool) {
 		if err != nil || raw == 0 {
 			continue
 		}
-		// Route table stores addresses little endian
+		// Kernel route table stores IPv4 addresses little-endian
 		ip := net.IPv4(byte(raw), byte(raw>>8), byte(raw>>16), byte(raw>>24))
 		return ip.String(), true
 	}
 	return "", false
 }
 
-// Finds the address other machines reach this host on
+// Detects the host primary outbound LAN IPv4 address
 func detectOutboundIPv4() (string, bool) {
-	// Route lookup only, no packet leaves the host
+	// UDP dial resolves outbound interface without sending packets
 	if conn, err := net.Dial("udp4", "1.1.1.1:53"); err == nil {
 		defer conn.Close()
 		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.IP.To4() != nil {
@@ -97,7 +97,7 @@ func detectOutboundIPv4() (string, bool) {
 		}
 	}
 
-	// Interface scan covers hosts without a default route
+	// Fall back to interface scan without default route
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return "", false
@@ -116,15 +116,14 @@ func detectOutboundIPv4() (string, bool) {
 	return "", false
 }
 
-// Saved base domain snapshot
+// Returns the configured base domain
 func (m *Manager) BaseURL() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.baseURL
 }
 
-// Saved base domain else a wildcard dns fallback
-// Fallback derives live so address changes never stale
+// Returns configured base domain or live wildcard DNS fallback
 func (m *Manager) EffectiveBaseURL() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -137,14 +136,14 @@ func (m *Manager) EffectiveBaseURL() string {
 	return ""
 }
 
-// Configured override else the cached detected address
+// Returns configured or cached public IPv4 address
 func (m *Manager) publicIPLocked() string {
 	if m.appCfg != nil {
 		if ip := net.ParseIP(m.appCfg.Proxy.PublicIp); ip != nil && ip.To4() != nil {
 			return ip.To4().String()
 		}
 	}
-	// Stale cache kicks a refresh without blocking
+	// Trigger async public IP refresh when cache expires
 	if time.Since(m.publicAt) > publicIPTTL && time.Since(m.publicTried) > publicRetryDelay {
 		m.publicTried = time.Now()
 		go m.refreshPublicIP()
@@ -152,7 +151,7 @@ func (m *Manager) publicIPLocked() string {
 	return m.publicIP
 }
 
-// Echo lookup runs off the lock and fills the cache
+// Refreshes cached public IP asynchronously
 func (m *Manager) refreshPublicIP() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -166,7 +165,7 @@ func (m *Manager) refreshPublicIP() {
 	m.mu.Unlock()
 }
 
-// Cached lan address, detection is cheap and local
+// Returns cached outbound LAN IPv4 address
 func (m *Manager) lanIPLocked() (string, bool) {
 	if m.detectedIP == "" || time.Since(m.detectedAt) > ipCacheTTL {
 		ip, ok := detectOutboundIPv4()
@@ -179,7 +178,7 @@ func (m *Manager) lanIPLocked() (string, bool) {
 	return m.detectedIP, true
 }
 
-// Snapshot of detected lan public and gateway addresses
+// Returns detected LAN, public, and gateway IPv4 addresses
 func (m *Manager) NetworkAddresses() (string, string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -194,14 +193,14 @@ func (m *Manager) NetworkAddresses() (string, string, string) {
 	return lan, public, m.gatewayIP
 }
 
-// Panel hostnames snapshot for reservation claims
+// Returns configured panel hostnames
 func (m *Manager) PanelHostnames() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.panelNames...)
 }
 
-// Alias host source, any panel name works alike
+// Returns the primary configured panel hostname
 func (m *Manager) PanelHostname() string {
 	m.mu.Lock()
 	names := m.panelNames

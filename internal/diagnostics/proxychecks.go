@@ -15,7 +15,7 @@ import (
 // Certificate expiry warning window
 const certWarnWindow = 14 * 24 * time.Hour
 
-// Summarizes the proxy state for the report
+// Checks proxy configuration and records summary facts
 func (r *Runner) checkProxyConfig(ctx context.Context, c *check) {
 	if r.proxy == nil {
 		c.skip("Proxy manager unavailable")
@@ -82,7 +82,7 @@ func (r *Runner) checkProxyConfig(ctx context.Context, c *check) {
 	c.info("Proxy on, %d servers routed by hostname, %d on direct ports", proxied, direct)
 }
 
-// Reads traffic shape counters for edge misconfigurations
+// Checks proxy traffic metrics for reverse proxy issues
 func (r *Runner) checkEdge(ctx context.Context, c *check) {
 	if r.proxy == nil {
 		c.skip("Proxy manager unavailable")
@@ -156,7 +156,7 @@ func orEmpty(s string) string {
 	return s
 }
 
-// Loads each configured certificate and checks expiry
+// Validates configured TLS certificate files and expiration dates
 func (r *Runner) checkTLS(ctx context.Context, c *check) {
 	certs := r.cfg.Proxy.TLS.Certificates
 	if len(certs) == 0 {

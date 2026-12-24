@@ -12,7 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Serves the openapi spec, strips connect noise, patches security
+// Serves OpenAPI spec without Connect headers and patched auth
 func NewOpenAPIHandler(log *logger.Logger, isAuthEnabled func() bool) http.HandlerFunc {
 	var (
 		once         sync.Once
@@ -42,7 +42,6 @@ func NewOpenAPIHandler(log *logger.Logger, isAuthEnabled func() bool) http.Handl
 				return
 			}
 
-			// Clean up generated spec
 			if paths, ok := doc["paths"].(map[string]any); ok {
 				for path, pathItem := range paths {
 					methods, ok := pathItem.(map[string]any)

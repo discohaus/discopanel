@@ -15,10 +15,10 @@ import (
 	"time"
 )
 
-// Carrier grade NAT block from RFC 6598
+// RFC 6598 carrier-grade NAT IP range
 var cgnatBlock = mustCIDR("100.64.0.0/10")
 
-// Private and link local blocks
+// Private and link-local IP CIDR ranges
 var privateBlocks = []*net.IPNet{
 	mustCIDR("10.0.0.0/8"),
 	mustCIDR("172.16.0.0/12"),
@@ -28,7 +28,7 @@ var privateBlocks = []*net.IPNet{
 	mustCIDR("fe80::/10"),
 }
 
-// Published Cloudflare proxy ranges, orange cloud traffic
+// Published Cloudflare proxy IP CIDR ranges
 var cloudflareBlocks = []*net.IPNet{
 	mustCIDR("173.245.48.0/20"),
 	mustCIDR("103.21.244.0/22"),
@@ -71,22 +71,22 @@ func inBlocks(ip net.IP, blocks []*net.IPNet) bool {
 	return false
 }
 
-// Reports whether ip sits in the carrier grade NAT block
+// Reports whether IP is in carrier-grade NAT range
 func isCGNAT(ip net.IP) bool {
 	return ip != nil && cgnatBlock.Contains(ip)
 }
 
-// Reports whether ip is private, loopback, or link local
+// Reports whether IP is private, loopback, or link-local
 func isPrivateIP(ip net.IP) bool {
 	return ip != nil && (ip.IsLoopback() || inBlocks(ip, privateBlocks))
 }
 
-// Reports whether ip belongs to Cloudflare's proxy ranges
+// Reports whether IP belongs to Cloudflare proxy ranges
 func isCloudflare(ip net.IP) bool {
 	return ip != nil && inBlocks(ip, cloudflareBlocks)
 }
 
-// Reports whether host names a loopback address
+// Reports whether host resolves to loopback
 func isLoopbackHost(host string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "localhost" {
@@ -96,7 +96,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Human reason behind a dial or request failure
+// Formats network errors into readable diagnostic messages
 func describeNetErr(err error) string {
 	if err == nil {
 		return ""
@@ -141,7 +141,7 @@ func describeNetErr(err error) string {
 	return msg
 }
 
-// One http probe result
+// Outcome of a single HTTP probe
 type probeResult struct {
 	Status  int
 	Header  http.Header
@@ -150,18 +150,18 @@ type probeResult struct {
 	Err     error
 }
 
-// Body caps for probes, small by default
+// Response body read limits for HTTP probes
 const (
 	probeBodyCap = 64 << 10
 	largeBodyCap = 2 << 20
 )
 
-// Performs one request with the default body cap
+// Sends HTTP probe with default response body limit
 func (r *Runner) probe(ctx context.Context, method, url string, headers map[string]string) probeResult {
 	return r.probeLimit(ctx, method, url, headers, probeBodyCap)
 }
 
-// Performs one request, reads a bounded body, never follows far
+// Sends HTTP probe with custom response body limit
 func (r *Runner) probeLimit(ctx context.Context, method, url string, headers map[string]string, maxBody int64) probeResult {
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
@@ -181,7 +181,7 @@ func (r *Runner) probeLimit(ctx context.Context, method, url string, headers map
 	return probeResult{Status: resp.StatusCode, Header: resp.Header, Body: body, Latency: time.Since(started)}
 }
 
-// User agent every outbound probe presents
+// Returns User-Agent header value for outbound probes
 func (r *Runner) userAgent() string {
 	if r.cfg.Server.UserAgent != "" {
 		return r.cfg.Server.UserAgent
@@ -189,7 +189,7 @@ func (r *Runner) userAgent() string {
 	return "DiscoPanel/" + r.version
 }
 
-// Clock skew hinted by a Date header, zero when absent
+// Computes clock difference from HTTP Date response header
 func headerSkew(h http.Header, now time.Time) time.Duration {
 	if h == nil {
 		return 0
@@ -201,12 +201,12 @@ func headerSkew(h http.Header, now time.Time) time.Duration {
 	return now.Sub(remote)
 }
 
-// Formats a latency for summaries
+// Formats duration as milliseconds string
 func ms(d time.Duration) string {
 	return fmt.Sprintf("%dms", d.Milliseconds())
 }
 
-// Nameservers and search domains from resolv.conf
+// Reads nameservers and search domains from /etc/resolv.conf
 func readResolvConf() (nameservers []string, search []string) {
 	data, err := os.ReadFile("/etc/resolv.conf")
 	if err != nil {
@@ -227,7 +227,7 @@ func readResolvConf() (nameservers []string, search []string) {
 	return nameservers, search
 }
 
-// True when every nameserver is a loopback stub
+// Reports whether all configured nameservers are loopback addresses
 func loopbackOnly(nameservers []string) bool {
 	if len(nameservers) == 0 {
 		return false
@@ -241,14 +241,14 @@ func loopbackOnly(nameservers []string) bool {
 	return true
 }
 
-// Bind probe outcomes
+// Port bind probe result labels
 const (
 	bindFree   = "free"
 	bindInUse  = "in use"
 	bindDenied = "denied"
 )
 
-// Tries to bind a port and reports why it cannot
+// Tests binding a TCP port and classifies failures
 func probeBind(host string, port int) (string, error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, fmt.Sprint(port)))
 	if err == nil {
@@ -258,7 +258,7 @@ func probeBind(host string, port int) (string, error) {
 	return classifyBindErr(err), err
 }
 
-// Maps a bind error onto a probe outcome
+// Classifies TCP listen errors into standard outcomes
 func classifyBindErr(err error) string {
 	lower := strings.ToLower(err.Error())
 	switch {

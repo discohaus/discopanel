@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-// World identity read from a level.dat file
+// World name and version parsed from level.dat
 type LevelInfo struct {
 	LevelName   string
 	VersionName string
@@ -30,7 +30,7 @@ const (
 	tagLongArray = 12
 )
 
-// Reads world name and version testimony from level.dat
+// Reads world name and version from gzipped level.dat
 func ReadLevelDat(path string) (*LevelInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -110,7 +110,7 @@ func (n *nbtReader) skip(count int) {
 	_, n.err = io.CopyN(io.Discard, n.r, int64(count))
 }
 
-// Walks a compound capturing the two fields the panel needs
+// Walks NBT compound extracting LevelName and Version Name
 func (n *nbtReader) walkCompound(path string, info *LevelInfo) {
 	for n.err == nil {
 		tagType := n.byte()
@@ -134,7 +134,7 @@ func (n *nbtReader) walkCompound(path string, info *LevelInfo) {
 }
 
 func (n *nbtReader) walkValue(tagType byte, path string, info *LevelInfo) {
-	// Depth cap keeps a crafted file from blowing the stack
+	// Cap nesting depth to prevent stack overflow
 	n.depth++
 	defer func() { n.depth-- }()
 	if n.depth > 128 {

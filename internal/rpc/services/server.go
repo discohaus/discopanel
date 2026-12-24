@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,19 +47,18 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Compile-time check that ServerService implements the interface
 var _ discopanelv1connect.ServerServiceHandler = (*ServerService)(nil)
 
-// Largest slice read from the tail of latest.log for mclo.gs
+// Max bytes read from latest.log for mclo.gs uploads
 const maxMCLogsBytes = 10 << 20
 
-// Most lines mclo.gs accepts in one upload
+// Max log lines accepted by mclo.gs in one upload
 const maxMCLogsLines = 25000
 
-// Endpoint receiving log uploads, swapped in tests
+// Log upload endpoint URL overridden in tests
 var mcLogsUploadURL = "https://api.mclo.gs/1/log"
 
-// ServerService implements the Server service
+// Manages Minecraft server CRUD, lifecycle, logs, and metrics
 type ServerService struct {
 	store            *storage.Store
 	docker           *docker.Client
@@ -76,11 +77,11 @@ type ServerService struct {
 	uploadManager    *transfer.UploadManager
 	completion       *command.Completion
 
-	// Encoded server icons cached by file identity
+	// Cached base64 server favicons
 	favicons minecraft.FaviconCache
 }
 
-// Normalizes additional ports, proxied ones may route
+// Normalizes additional ports and validates hostname routing rules
 func normalizeAdditionalPorts(ports []*v1.NetworkPort, serverHostnames []string, proxyOn bool) ([]*v1.NetworkPort, error) {
 	var out []*v1.NetworkPort
 	for _, p := range ports {
@@ -102,7 +103,7 @@ func normalizeAdditionalPorts(ports []*v1.NetworkPort, serverHostnames []string,
 			protocol = v1.ModuleProtocol_MODULE_PROTOCOL_TCP
 		case v1.ModuleProtocol_MODULE_PROTOCOL_TCP, v1.ModuleProtocol_MODULE_PROTOCOL_UDP:
 		case v1.ModuleProtocol_MODULE_PROTOCOL_HTTP, v1.ModuleProtocol_MODULE_PROTOCOL_MINECRAFT:
-			// Hostname routed protocols only work through the proxy
+			// Hostname-routed protocols require proxy routing to be enabled
 			if !p.ProxyEnabled {
 				return nil, fmt.Errorf("port %s must enable the proxy to speak %s", p.Name, protometa.Name(protocol))
 			}
@@ -130,7 +131,7 @@ func normalizeAdditionalPorts(ports []*v1.NetworkPort, serverHostnames []string,
 	return out, nil
 }
 
-// Zero host ports ask the registry for one
+// Allocates free host ports for zero-valued additional ports
 func (s *ServerService) allocateAdditionalPorts(ctx context.Context, ports []*v1.NetworkPort) error {
 	taken := make(map[int]bool)
 	for _, p := range ports {
@@ -170,7 +171,7 @@ func networkPortsEqual(a, b []*v1.NetworkPort) bool {
 	return true
 }
 
-// NewServerService creates a new server service
+// Creates a new server service
 func NewServerService(store *storage.Store, docker *docker.Client, sender *command.Sender, config *config.Config, proxy *proxy.Manager, lifecycleManager *lifecycle.Manager, authManager *auth.Manager, enforcer *rbac.Enforcer, logStreamer *logger.LogStreamer, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, uploadManager *transfer.UploadManager, completion *command.Completion, rec *metrics.Recorder, log *logger.Logger) *ServerService {
 	return &ServerService{
 		store:            store,
@@ -192,12 +193,12 @@ func NewServerService(store *storage.Store, docker *docker.Client, sender *comma
 	}
 }
 
-// Detaches request work from cancellation, values ride along
+// Detaches context from cancellation while keeping context values
 func detach(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }
 
-// Loads a server or returns the canonical not found error
+// Loads a server or returns a Connect not found error
 func getServer(ctx context.Context, store *storage.Store, id string) (*v1.Server, error) {
 	server, err := store.GetServer(ctx, id)
 	if err != nil {
@@ -206,7 +207,7 @@ func getServer(ctx context.Context, store *storage.Store, id string) (*v1.Server
 	return server, nil
 }
 
-// Runs one lifecycle op in the background with a deadline
+// Runs a server lifecycle action asynchronously with a timeout
 func (s *ServerService) runLifecycleAsync(ctx context.Context, server *v1.Server, timeout time.Duration, verb string, fn func(context.Context, string) error) {
 	go func() {
 		bgCtx, cancel := context.WithTimeout(detach(ctx), timeout)
@@ -217,7 +218,7 @@ func (s *ServerService) runLifecycleAsync(ctx context.Context, server *v1.Server
 	}()
 }
 
-// Loads properties or falls back to defaults on error
+// Loads server properties or returns defaults on error
 func (s *ServerService) serverPropertiesOrDefault(ctx context.Context, serverID string) *v1.ServerProperties {
 	serverConfig, err := s.store.GetServerProperties(ctx, serverID)
 	if err != nil {
@@ -227,7 +228,7 @@ func (s *ServerService) serverPropertiesOrDefault(ctx context.Context, serverID 
 	return serverConfig
 }
 
-// Renders the registry port snapshot for client hints
+// Converts used network ports into proto hints for clients
 func usedPortsProto(ctx context.Context, pm *proxy.Manager) ([]*v1.UsedPort, error) {
 	used, err := pm.UsedNetworkPorts(ctx)
 	if err != nil {
@@ -240,12 +241,12 @@ func usedPortsProto(ctx context.Context, pm *proxy.Manager) ([]*v1.UsedPort, err
 	return out, nil
 }
 
-// Serves server-icon.png from disk, cached by file identity
+// Reads and caches server-icon.png as a data URI
 func (s *ServerService) serverFavicon(server *v1.Server) string {
 	return s.favicons.Get(server.Id, server.DataPath)
 }
 
-// Copies cached runtime stats onto transient server fields
+// Copies cached collector metrics onto server response fields
 func (s *ServerService) applyMetrics(server *v1.Server) {
 	if s.metricsCollector == nil {
 		return
@@ -282,7 +283,7 @@ func (s *ServerService) applyMetrics(server *v1.Server) {
 	server.ClassCount = int32(m.ClassCount)
 }
 
-// Lists the servers the caller holds a read grant on
+// Lists servers the caller has permission to read
 func (s *ServerService) ListServers(ctx context.Context, req *connect.Request[v1.ListServersRequest]) (*connect.Response[v1.ListServersResponse], error) {
 	servers, err := s.store.ListServers(ctx)
 	if err != nil {
@@ -299,24 +300,21 @@ func (s *ServerService) ListServers(ctx context.Context, req *connect.Request[v1
 		s.log.Error("Failed to hydrate proxy ports: %v", err)
 	}
 
-	// Update status from Docker and apply cached metrics
 	for _, server := range servers {
-		// Icon comes from disk, cheap enough for light polls
+		// Load cached favicon even for lightweight polling calls
 		server.Favicon = s.serverFavicon(server)
 
-		// Stored status only unless the caller wants live stats
+		// Skip live Docker status and metrics unless FullStats requested
 		if server.ContainerId != "" && req.Msg.FullStats {
 			status, err := s.docker.GetContainerStatus(ctx, server.ContainerId)
 			if err == nil {
 				server.Status = status
 			}
 
-			// Apply cached metrics from the background collector
 			s.applyMetrics(server)
 		}
 	}
 
-	// Convert to proto
 	protoServers := make([]*v1.Server, len(servers))
 	for i, server := range servers {
 		protoServers[i] = server.Redact()
@@ -327,7 +325,7 @@ func (s *ServerService) ListServers(ctx context.Context, req *connect.Request[v1
 	}), nil
 }
 
-// Keeps only servers the caller's roles may read
+// Filters servers to those the caller can read
 func (s *ServerService) readableServers(ctx context.Context, servers []*v1.Server) ([]*v1.Server, error) {
 	user := auth.GetUserFromContext(ctx)
 	if user == nil {
@@ -355,7 +353,7 @@ func (s *ServerService) readableServers(ctx context.Context, servers []*v1.Serve
 	return readable, nil
 }
 
-// GetServer gets a specific server
+// Returns a server with live Docker status and cached metrics
 func (s *ServerService) GetServer(ctx context.Context, req *connect.Request[v1.GetServerRequest]) (*connect.Response[v1.GetServerResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -366,7 +364,6 @@ func (s *ServerService) GetServer(ctx context.Context, req *connect.Request[v1.G
 		s.log.Error("Failed to hydrate proxy port: %v", err)
 	}
 
-	// Update status from Docker
 	if server.ContainerId != "" {
 		status, err := s.docker.GetContainerStatus(ctx, server.ContainerId)
 		if err == nil {
@@ -374,7 +371,6 @@ func (s *ServerService) GetServer(ctx context.Context, req *connect.Request[v1.G
 		}
 	}
 
-	// Apply cached metrics from the background collector
 	s.applyMetrics(server)
 	server.Favicon = s.serverFavicon(server)
 
@@ -386,10 +382,8 @@ func (s *ServerService) GetServer(ctx context.Context, req *connect.Request[v1.G
 func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v1.CreateServerRequest]) (*connect.Response[v1.CreateServerResponse], error) {
 	msg := req.Msg
 
-	// Convert mod loader from proto
 	modLoader := msg.ModLoader
 
-	// If modpack is selected, load it and derive settings
 	var modpack *v1.IndexedModpack
 	if msg.ModpackId != "" {
 		var err error
@@ -398,30 +392,26 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid modpack"))
 		}
 
-		// Override mod loader based on the pack platform
 		loader, ok := modpackPlatformLoader(ctx, s.store, modpack)
 		if !ok {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported modpack indexer %q", modpack.Indexer))
 		}
 		modLoader = loader
 
-		// Get MC version from modpack if not explicitly set
 		if msg.McVersion == "" && len(modpack.GameVersions) > 0 {
 			msg.McVersion = minecraft.FindMostRecentMinecraftVersion(modpack.GameVersions)
 		}
 
-		// Set minimum memory for modpacks
+		// Enforce minimum 4GB memory for modpack servers
 		if msg.Memory < 4096 {
 			msg.Memory = 4096
 		}
 	}
 
-	// Validate request
 	if msg.Name == "" || msg.McVersion == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("name and MC version are required"))
 	}
 
-	// Handle proxy configuration
 	proxyHostnames, err := proxy.NormalizeHostnames(msg.ProxyHostnames)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -430,12 +420,11 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 	port := int(msg.Port)
 
 	if len(proxyHostnames) > 0 {
-		// Routing needs the proxy on
+		// Reject hostname routing while proxy is disabled
 		if !s.proxy.Enabled() {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("proxy is disabled"))
 		}
 
-		// Validate listener selection
 		if proxyListenerID != "" {
 			listener, err := s.store.GetProxyListener(ctx, proxyListenerID)
 			if err != nil || !listener.Enabled {
@@ -443,13 +432,11 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 			}
 			port = int(listener.Port)
 		} else {
-			// No listener specified, get the default one
 			listeners, err := s.store.ListProxyListeners(ctx)
 			if err != nil || len(listeners) == 0 {
 				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("no proxy listeners configured"))
 			}
 
-			// Find default or first enabled listener
 			var defaultListener *v1.ProxyListener
 			for _, l := range listeners {
 				if l.IsDefault && l.Enabled {
@@ -472,19 +459,18 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 			port = int(defaultListener.Port)
 		}
 	} else {
-		// For non-proxy servers, must have a unique port
 		if port == 0 {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("port is required for non-proxy servers"))
 		}
 	}
 
-	// Only an explicit valid tag pins, java version drives otherwise
+	// Only pin explicit valid tags otherwise derive from Java version
 	dockerImage := msg.DockerImage
 	if !docker.IsValidRuntimeTag(dockerImage) {
 		dockerImage = ""
 	}
 
-	// Mojang metadata decides the Java major, never a guess
+	// Resolve required Java major version from Mojang version metadata
 	javaVersion, err := docker.RequiredJavaMajor(msg.McVersion)
 	if err != nil {
 		if errors.Is(err, minecraft.ErrVersionUnknown) {
@@ -501,14 +487,9 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	if err := validateBindSources(ctx, s.authManager, s.config.Storage.DataDir, msg.DockerOverrides.GetVolumes()); err != nil {
-		return nil, err
-	}
-
-	// Create server object
 	serverUUID := uuid.New().String()
 
-	// Registry checkout guards every port until the row persists
+	// Reserve server ports and hostnames until saved to DB
 	proxyOn := s.proxy.Enabled()
 	netOwner := proxy.NetOwner{Kind: proxy.OwnerServer, ID: serverUUID}
 	var netReqs []proxy.NetRequest
@@ -524,6 +505,12 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 	defer netClaim.Release()
 	serverDataDir := fmt.Sprintf("%s_%s", files.SanitizePathName(msg.Name), serverUUID)
 	serverDataPath := filepath.Join(s.config.Storage.DataDir, "servers", serverDataDir)
+	if err := validateServerDockerOverrides(ctx, s.authManager, msg.DockerOverrides, nil); err != nil {
+		return nil, err
+	}
+	if err := validateBindSources(ctx, s.authManager, serverDataPath, msg.DockerOverrides.GetVolumes(), nil); err != nil {
+		return nil, err
+	}
 
 	server := &v1.Server{
 		Id:              serverUUID,
@@ -548,7 +535,6 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		DockerOverrides: msg.DockerOverrides,
 	}
 
-	// Set defaults
 	if server.MaxPlayers == 0 {
 		server.MaxPlayers = 20
 	}
@@ -563,7 +549,7 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	// When using proxy, set the ports correctly
+	// Proxied servers always use default Minecraft container port
 	if len(server.ProxyHostnames) > 0 && proxyListenerID != "" {
 		server.Port = int32(storage.MinecraftDefaultPort)
 		if err := s.store.HydrateProxyPorts(ctx, server); err != nil {
@@ -571,13 +557,12 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Create data directory
 	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
 		s.log.Error("Failed to create data directory: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to create server directory"))
 	}
 
-	// Imported world lands before the row so failures stay clean
+	// Import world before inserting DB row so failures stay clean
 	importedLevelName := ""
 	if msg.WorldUploadSessionId != "" {
 		levelName, err := s.importUploadedWorld(server, msg.WorldUploadSessionId)
@@ -588,7 +573,6 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		importedLevelName = levelName
 	}
 
-	// Save to database
 	if err := s.store.CreateServer(ctx, server); err != nil {
 		s.log.Error("Failed to create server: %v", err)
 		os.RemoveAll(server.DataPath)
@@ -597,23 +581,21 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 	netClaim.Confirm()
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_SERVER_CREATE, nil, "created the server")
 
-	// Reconcile starts any auto created listener sockets
+	// Sync proxy routes and start auto-managed listener sockets
 	syncRoutes(ctx, s.proxy, s.log, "after server create")
 
-	// Get the server config
 	serverConfig := s.serverPropertiesOrDefault(ctx, server.Id)
 	if importedLevelName != "" {
 		serverConfig.Level = &importedLevelName
 	}
 
-	// Reflects heap sizing into read-only properties
+	// Sync heap sizing into read-only server properties
 	runtimespec.SyncPropertiesMemory(serverConfig, server)
 
 	if err := s.store.UpdateServerProperties(ctx, serverConfig); err != nil {
 		s.log.Error("Failed to update server config with memory settings: %v", err)
 	}
 
-	// Configure modpack if selected
 	if modpack != nil {
 		if err := s.applyModpackSelection(ctx, server, serverConfig, modpack, msg.ModpackVersionId); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, err)
@@ -623,7 +605,7 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Provisioning and container creation happen on first start.
+	// Provisioning and container creation happen on first start
 	if msg.StartImmediately {
 		server.Status = v1.ServerStatus_SERVER_STATUS_PROVISIONING
 		if err := s.store.UpdateServer(ctx, server); err != nil {
@@ -643,7 +625,7 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 	}), nil
 }
 
-// UpdateServer updates a server
+// Updates server settings and recreates container when required
 func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v1.UpdateServerRequest]) (*connect.Response[v1.UpdateServerResponse], error) {
 	msg := req.Msg
 
@@ -652,14 +634,12 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		return nil, err
 	}
 
-	// Check if container recreation is needed
 	needsRecreation := false
 	originalMemory := server.Memory
 	originalModLoader := server.ModLoader
 	originalMCVersion := server.McVersion
 	originalDockerImage := server.DockerImage
 
-	// Update fields
 	if msg.Name != "" {
 		server.Name = msg.Name
 	}
@@ -691,7 +671,7 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 			server.Memory = msg.Memory
 		}
 
-		// Zero heap values rescale to defaults in normalize
+		// Reset zeroed heap limits to normalized defaults
 		server.MemoryMin = msg.MemoryMin
 		server.MemoryMax = msg.MemoryMax
 		if err := runtimespec.NormalizeServerMemory(server); err != nil {
@@ -707,7 +687,7 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 	}
 	if msg.ModLoader != v1.ModLoader_MOD_LOADER_UNSPECIFIED && msg.ModLoader != originalModLoader {
 		server.ModLoader = msg.ModLoader
-		// Leaving the pack platforms drops the pack link
+		// Clear modpack link when switching away from pack loaders
 		if minecraft.PackSourceFor(msg.ModLoader) == optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED {
 			server.ModpackId = ""
 			clearModpackState(server)
@@ -732,7 +712,6 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		server.Detached = *msg.Detached
 	}
 
-	// Handle additional ports update
 	if len(msg.AdditionalPorts) > 0 {
 		if err := s.allocateAdditionalPorts(ctx, msg.AdditionalPorts); err != nil {
 			return nil, connect.NewError(connect.CodeResourceExhausted, err)
@@ -750,16 +729,11 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		needsRecreation = true
 	}
 
-	// Handle docker overrides update
 	if msg.DockerOverrides != nil {
-		// Check that labels do not start with "discopanel."
-		for key := range msg.DockerOverrides.Labels {
-			if strings.HasPrefix(key, "discopanel.") {
-				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("docker label keys cannot start with 'discopanel.', namespace reserved for internal management"))
-			}
+		if err := validateServerDockerOverrides(ctx, s.authManager, msg.DockerOverrides, server.DockerOverrides); err != nil {
+			return nil, err
 		}
-
-		if err := validateBindSources(ctx, s.authManager, s.config.Storage.DataDir, msg.DockerOverrides.GetVolumes()); err != nil {
+		if err := validateBindSources(ctx, s.authManager, server.DataPath, msg.DockerOverrides.GetVolumes(), server.DockerOverrides.GetVolumes()); err != nil {
 			return nil, err
 		}
 
@@ -769,7 +743,6 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Handle modpack version update
 	if msg.ModpackId != "" {
 		serverConfig := s.serverPropertiesOrDefault(ctx, server.Id)
 
@@ -787,7 +760,7 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Registry checkout guards the merged network state until persist
+	// Reserve updated ports and hostnames until saved to DB
 	proxyOn := s.proxy.Enabled()
 	var netReqs []proxy.NetRequest
 	if len(server.ProxyHostnames) > 0 {
@@ -804,14 +777,13 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 	}
 	defer netClaim.Release()
 
-	// Save server updates first
 	if err := s.store.UpdateServer(ctx, server); err != nil {
 		s.log.Error("Failed to update server: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to update server"))
 	}
 	netClaim.Confirm()
 
-	// Reconcile keeps routes matching the saved shape
+	// Sync proxy routes with updated server ports and hostnames
 	syncRoutes(ctx, s.proxy, s.log, "after server update")
 
 	if needsRecreation {
@@ -827,7 +799,7 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 	}), nil
 }
 
-// Points server loader and properties at the selected modpack
+// Configures server mod loader and properties for selected modpack
 func (s *ServerService) applyModpackSelection(ctx context.Context, server *v1.Server, serverConfig *v1.ServerProperties, modpack *v1.IndexedModpack, versionID string) error {
 	loader, ok := modpackPlatformLoader(ctx, s.store, modpack)
 	if !ok {
@@ -839,7 +811,7 @@ func (s *ServerService) applyModpackSelection(ctx context.Context, server *v1.Se
 		clearModpackState(server)
 	}
 
-	// Stale identities from earlier selections must not linger
+	// Clear previous modpack fields before applying new selection
 	clearPackSelection(serverConfig)
 
 	pinned := versionID != "" && versionID != "latest"
@@ -873,13 +845,13 @@ func (s *ServerService) applyModpackSelection(ctx context.Context, server *v1.Se
 		return fmt.Errorf("unsupported modpack indexer %q", modpack.Indexer)
 	}
 
-	// Pack art becomes the server icon like an upload would
+	// Apply modpack logo as server icon unless user uploaded one
 	s.adoptModpackIcon(ctx, server, modpack)
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MODPACK_SELECT, metrics.Attrs{"modpack": modpack.Name}, "selected modpack %s", modpack.Name)
 	return nil
 }
 
-// Forgets installed and advertised versions when the pack changes
+// Resets tracked modpack version and update notification fields
 func clearModpackState(server *v1.Server) {
 	server.ModpackVersionId = ""
 	server.ModpackUpdateVersionId = ""
@@ -888,7 +860,7 @@ func clearModpackState(server *v1.Server) {
 	server.ModpackUpdateDismissedId = ""
 }
 
-// Hides the advertised modpack update until a newer one appears
+// Dismisses the advertised modpack update notification for a server
 func (s *ServerService) DismissModpackUpdate(ctx context.Context, req *connect.Request[v1.DismissModpackUpdateRequest]) (*connect.Response[v1.DismissModpackUpdateResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -911,7 +883,7 @@ func (s *ServerService) DismissModpackUpdate(ctx context.Context, req *connect.R
 	return connect.NewResponse(&v1.DismissModpackUpdateResponse{Server: server.Redact()}), nil
 }
 
-// Clears pack identity properties from earlier selections
+// Clears CurseForge and Modrinth pack selection properties
 func clearPackSelection(cfg *v1.ServerProperties) {
 	cfg.CfPageUrl = nil
 	cfg.CfSlug = nil
@@ -921,7 +893,7 @@ func clearPackSelection(cfg *v1.ServerProperties) {
 	cfg.ModrinthVersion = nil
 }
 
-// Stages an uploaded pack archive into the data dir
+// Copies a manually uploaded modpack archive into server data dir
 func (s *ServerService) stageManualModpack(ctx context.Context, server *v1.Server, modpack *v1.IndexedModpack) (string, error) {
 	packFiles, err := s.store.GetIndexedModpackFiles(ctx, modpack.Id)
 	if err != nil || len(packFiles) == 0 {
@@ -932,7 +904,7 @@ func (s *ServerService) stageManualModpack(ctx context.Context, server *v1.Serve
 	if ext == "" {
 		ext = ".zip"
 	}
-	// Unique names keep pack change detection honest
+	// Include modpack ID in filename so changes trigger reprovisioning
 	staged := fmt.Sprintf("modpack-%s%s", modpack.Id, ext)
 	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
 		return "", fmt.Errorf("failed to create server data dir: %w", err)
@@ -943,7 +915,7 @@ func (s *ServerService) stageManualModpack(ctx context.Context, server *v1.Serve
 	return "/data/" + staged, nil
 }
 
-// Rebuilds the container after config changes, restarts if running
+// Recreates container after config changes or removes stopped container
 func (s *ServerService) recreateAfterConfigChange(ctx context.Context, server *v1.Server) {
 	if server.ContainerId == "" {
 		return
@@ -957,7 +929,7 @@ func (s *ServerService) recreateAfterConfigChange(ctx context.Context, server *v
 		}
 	}
 
-	// Running servers come back through the full lifecycle
+	// Recreate running servers through the full lifecycle manager
 	if wasRunning {
 		s.runLifecycleAsync(ctx, server, 2*time.Hour, "recreate", s.lifecycle.Recreate)
 		return
@@ -974,7 +946,7 @@ func (s *ServerService) recreateAfterConfigChange(ctx context.Context, server *v
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_CONTAINER_REMOVE, nil, "removed the container so new settings apply on next start")
 }
 
-// Adopts modpack art as the server icon, uploads win
+// Uses modpack logo as server icon unless custom icon uploaded
 func (s *ServerService) adoptModpackIcon(ctx context.Context, server *v1.Server, modpack *v1.IndexedModpack) {
 	if server.IconSource == v1.IconSource_ICON_SOURCE_UPLOAD || modpack.LogoUrl == "" {
 		return
@@ -984,18 +956,14 @@ func (s *ServerService) adoptModpackIcon(ctx context.Context, server *v1.Server,
 		s.log.Warn("Modpack icon fetch failed for %s: %v", server.Name, err)
 		return
 	}
-	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
-		s.log.Error("Failed to create server data dir: %v", err)
-		return
-	}
-	if err := os.WriteFile(filepath.Join(server.DataPath, "server-icon.png"), iconPNG, 0644); err != nil {
+	if err := files.WriteFileUnder(server.DataPath, "server-icon.png", iconPNG, 0644); err != nil {
 		s.log.Error("Failed to write modpack icon: %v", err)
 		return
 	}
 	server.IconSource = v1.IconSource_ICON_SOURCE_MODPACK
 }
 
-// UploadServerIcon converts an uploaded image into server-icon.png
+// Converts an uploaded image into server-icon.png and refreshes routes
 func (s *ServerService) UploadServerIcon(ctx context.Context, req *connect.Request[v1.UploadServerIconRequest]) (*connect.Response[v1.UploadServerIconResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -1013,12 +981,7 @@ func (s *ServerService) UploadServerIcon(ctx context.Context, req *connect.Reque
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
-		s.log.Error("Failed to create server data dir: %v", err)
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to save icon"))
-	}
-	iconPath := filepath.Join(server.DataPath, "server-icon.png")
-	if err := os.WriteFile(iconPath, iconPNG, 0644); err != nil {
+	if err := files.WriteFileUnder(server.DataPath, "server-icon.png", iconPNG, 0644); err != nil {
 		s.log.Error("Failed to write server icon: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to save icon"))
 	}
@@ -1029,7 +992,7 @@ func (s *ServerService) UploadServerIcon(ctx context.Context, req *connect.Reque
 	}
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_ICON_UPLOAD, nil, "uploaded a server icon")
 
-	// Sleeping and offline status replies pick up the icon
+	// Refresh proxy routes so synthetic status reflects new icon
 	if err := s.proxy.SyncServerRoutes(ctx, server); err != nil {
 		s.log.Warn("Route refresh after icon upload failed: %v", err)
 	}
@@ -1040,14 +1003,14 @@ func (s *ServerService) UploadServerIcon(ctx context.Context, req *connect.Reque
 	}), nil
 }
 
-// DeleteServer deletes a server
+// Deletes a server, its modules, container, data, and routes
 func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v1.DeleteServerRequest]) (*connect.Response[v1.DeleteServerResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
 		return nil, err
 	}
 
-	// Delete every module row with its container and token
+	// Remove attached modules along with their containers and tokens
 	if s.moduleManager != nil {
 		modules, err := s.store.ListServerModules(ctx, server.Id)
 		if err == nil {
@@ -1059,7 +1022,6 @@ func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Stop and remove container
 	if server.ContainerId != "" {
 		if _, err := s.docker.StopContainer(ctx, server.ContainerId, 30); err != nil {
 			s.log.Error("Failed to stop container: %v", err)
@@ -1069,18 +1031,16 @@ func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Delete from database
 	if err := s.store.DeleteServer(ctx, req.Msg.Id); err != nil {
 		s.log.Error("Failed to delete server: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to delete server"))
 	}
 
-	// Delete data directory
 	if err := os.RemoveAll(server.DataPath); err != nil {
 		s.log.Error("Failed to delete server data: %v", err)
 	}
 
-	// Reconcile drops the server's routes and counters
+	// Remove deleted server routes and stats from proxy
 	syncRoutes(ctx, s.proxy, s.log, "after server delete")
 	if s.proxy != nil {
 		s.proxy.DropOwnerStats(server.Id)
@@ -1089,16 +1049,16 @@ func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v
 	return connect.NewResponse(&v1.DeleteServerResponse{}), nil
 }
 
-// StartServer starts a server (provisioning + container start run async)
+// Starts a server asynchronously including provisioning and container creation
 func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1.StartServerRequest]) (*connect.Response[v1.StartServerResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
 		return nil, err
 	}
 
-	// Claim decides before any status stamp
+	// Acquire startup lock before marking server as provisioning
 	if err := s.lifecycle.BeginStart(server.Id); err != nil {
-		// Running start absorbs the repeat click
+		// Treat duplicate start clicks as idempotent while starting
 		if s.lifecycle.IsStarting(server.Id) {
 			return connect.NewResponse(&v1.StartServerResponse{
 				Status: v1.ServerStatus_SERVER_STATUS_PROVISIONING,
@@ -1118,7 +1078,7 @@ func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1
 	}), nil
 }
 
-// StopServer stops a server (graceful stop runs async)
+// Gracefully stops a server asynchronously
 func (s *ServerService) StopServer(ctx context.Context, req *connect.Request[v1.StopServerRequest]) (*connect.Response[v1.StopServerResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -1145,7 +1105,7 @@ func (s *ServerService) StopServer(ctx context.Context, req *connect.Request[v1.
 	}), nil
 }
 
-// RestartServer restarts a server (runs async)
+// Restarts a server asynchronously
 func (s *ServerService) RestartServer(ctx context.Context, req *connect.Request[v1.RestartServerRequest]) (*connect.Response[v1.RestartServerResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -1173,7 +1133,7 @@ func (s *ServerService) RecreateServer(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-// SendCommand sends a command to a server
+// Sends a console command to a running server
 func (s *ServerService) SendCommand(ctx context.Context, req *connect.Request[v1.SendCommandRequest]) (*connect.Response[v1.SendCommandResponse], error) {
 	silent := false
 	if req.Msg.Silent != nil {
@@ -1251,8 +1211,7 @@ func (s *ServerService) UploadToMCLogs(ctx context.Context, req *connect.Request
 		return nil, err
 	}
 
-	logPath := filepath.Join(server.DataPath, "logs", "latest.log")
-	content, size, err := readFileTail(logPath, maxMCLogsBytes)
+	content, size, err := readFileTailUnder(server.DataPath, filepath.Join("logs", "latest.log"), maxMCLogsBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("log file not found"))
 	}
@@ -1265,10 +1224,9 @@ func (s *ServerService) UploadToMCLogs(ctx context.Context, req *connect.Request
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("log file is empty"))
 	}
 
-	// Keeps the upload inside the mclo.gs line limit
+	// Truncate to stay within the mclo.gs line limit
 	content = lastLines(content, maxMCLogsLines)
 
-	// Build mclo.gs request
 	payload, _ := json.Marshal(map[string]string{
 		"content": string(content),
 		"source":  fmt.Sprintf("DiscoPanel-%s", server.Name),
@@ -1310,9 +1268,8 @@ func (s *ServerService) UploadToMCLogs(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-// GetServerLogs gets server logs
+// Returns recent structured console logs for a server
 func (s *ServerService) GetServerLogs(ctx context.Context, req *connect.Request[v1.GetServerLogsRequest]) (*connect.Response[v1.GetServerLogsResponse], error) {
-	// Parse tail parameter
 	tail := int(req.Msg.Tail)
 	if tail <= 0 {
 		tail = 100
@@ -1323,10 +1280,9 @@ func (s *ServerService) GetServerLogs(ctx context.Context, req *connect.Request[
 		return nil, err
 	}
 
-	// Get structured log entries from the log streamer if available
 	var protoLogs []*v1.LogEntry
 	if s.logStreamer != nil {
-		// Attaches a follow when no stream exists yet
+		// Attach log stream automatically if not already following
 		if server.ContainerId != "" {
 			if err := s.logStreamer.StartStreaming(server.Id, server.ContainerId); err != nil {
 				s.log.Warn("Failed to start log streaming for server %s: %v", server.Id, err)
@@ -1341,14 +1297,13 @@ func (s *ServerService) GetServerLogs(ctx context.Context, req *connect.Request[
 	}), nil
 }
 
-// ClearServerLogs clears server logs
+// Clears buffered console logs for a server
 func (s *ServerService) ClearServerLogs(ctx context.Context, req *connect.Request[v1.ClearServerLogsRequest]) (*connect.Response[v1.ClearServerLogsResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
 		return nil, err
 	}
 
-	// Clear structured log entries if log streamer is available
 	if s.logStreamer != nil {
 		s.logStreamer.ClearLogs(server.Id)
 	}
@@ -1356,9 +1311,9 @@ func (s *ServerService) ClearServerLogs(ctx context.Context, req *connect.Reques
 	return connect.NewResponse(&v1.ClearServerLogsResponse{}), nil
 }
 
-// GetNextAvailablePort gets the next available port
+// Finds the next unused server port with free RCON port
 func (s *ServerService) GetNextAvailablePort(ctx context.Context, req *connect.Request[v1.GetNextAvailablePortRequest]) (*connect.Response[v1.GetNextAvailablePortResponse], error) {
-	// Registry scan keeps the candidate and rcon shadow free
+	// Ensure both game port and RCON offset port are unused
 	nextPort, err := s.proxy.FindFreePort(ctx, proxy.FreePortOpts{
 		Protocol:   v1.ModuleProtocol_MODULE_PROTOCOL_TCP,
 		Start:      s.config.Proxy.PortRangeMin,
@@ -1369,7 +1324,7 @@ func (s *ServerService) GetNextAvailablePort(ctx context.Context, req *connect.R
 		return nil, connect.NewError(connect.CodeResourceExhausted, err)
 	}
 
-	// Registry snapshot backs the client side hints
+	// Fetch used ports snapshot for UI port hints
 	usedPorts, err := usedPortsProto(ctx, s.proxy)
 	if err != nil {
 		return nil, err
@@ -1415,7 +1370,7 @@ func (s *ServerService) GetHostMemory(ctx context.Context, req *connect.Request[
 	}), nil
 }
 
-// Ranges longer than this are served bucketed
+// Ranges longer than this return bucketed averages
 const rawHistoryWindow = 6 * time.Hour
 
 // Returns stored metrics samples for one server's charts
@@ -1457,7 +1412,7 @@ func (s *ServerService) GetServerMetricsHistory(ctx context.Context, req *connec
 	}), nil
 }
 
-// Serves findings the doctor module published, panel adds nothing
+// Returns stored performance findings published by the doctor module
 func (s *ServerService) GetServerPerformanceReport(ctx context.Context, req *connect.Request[v1.GetServerPerformanceReportRequest]) (*connect.Response[v1.GetServerPerformanceReportResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -1492,7 +1447,7 @@ func (s *ServerService) GetServerPerformanceReport(ctx context.Context, req *con
 	}), nil
 }
 
-// Hides or restores one finding, scoped to its current content
+// Dismisses or restores a performance finding for its current hash
 func (s *ServerService) DismissPerformanceFinding(ctx context.Context, req *connect.Request[v1.DismissPerformanceFindingRequest]) (*connect.Response[v1.DismissPerformanceFindingResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -1533,4 +1488,110 @@ func (s *ServerService) GetServerActions(ctx context.Context, req *connect.Reque
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to load actions: %w", err))
 	}
 	return connect.NewResponse(&v1.GetServerActionsResponse{Actions: rows}), nil
+}
+
+// Validates Docker overrides and gates privileged fields behind admin
+func validateServerDockerOverrides(ctx context.Context, am *auth.Manager, next, prev *v1.DockerOverrides) error {
+	if err := validateOverrideLabels(next); err != nil {
+		return err
+	}
+	if err := validateLogDriver(next.GetLogDriver()); err != nil {
+		return err
+	}
+	if err := validateHostOverrides(ctx, am, next, prev); err != nil {
+		return err
+	}
+	if err := requireAdminChange(ctx, am, next.GetLogDriver() != prev.GetLogDriver(), "log_driver override"); err != nil {
+		return err
+	}
+	if err := requireAdminChange(ctx, am, !maps.Equal(next.GetLabels(), prev.GetLabels()), "docker labels override"); err != nil {
+		return err
+	}
+	if err := requireAdminChange(ctx, am, rootEnvOverridesChanged(next.GetEnvironment(), prev.GetEnvironment()), "root UID or GID environment override"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Rejects unknown non-empty container log drivers
+func validateLogDriver(driver string) error {
+	if driver == "" || docker.IsValidLogDriver(driver) {
+		return nil
+	}
+	return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported log driver %q", driver))
+}
+
+// Reports whether root UID or GID env entries changed
+func rootEnvOverridesChanged(next, prev map[string]string) bool {
+	return !maps.Equal(rootEnvOverrides(next), rootEnvOverrides(prev))
+}
+
+// Collects UID and GID env entries targeting root
+func rootEnvOverrides(env map[string]string) map[string]string {
+	var out map[string]string
+	for k, v := range env {
+		key := strings.TrimSpace(k)
+		if !strings.EqualFold(key, "UID") && !strings.EqualFold(key, "GID") {
+			continue
+		}
+		if isRootEnvValue(v) {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// Reports whether an env value disables non-root privilege drop
+func isRootEnvValue(raw string) bool {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return false
+	}
+	for _, part := range strings.Split(val, ":") {
+		p := strings.TrimSpace(part)
+		if strings.EqualFold(p, "root") {
+			return true
+		}
+		if n, err := strconv.Atoi(p); err == nil && n <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Reads up to maxBytes from EOF inside baseDir safely
+func readFileTailUnder(baseDir, rel string, maxBytes int64) ([]byte, int64, error) {
+	file, info, err := files.OpenFileUnder(baseDir, rel)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer file.Close()
+
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("file is not regular")
+	}
+
+	readSize := info.Size()
+	var offset int64
+	if readSize > maxBytes {
+		offset = readSize - maxBytes
+		readSize = maxBytes
+	}
+	buf := make([]byte, readSize)
+	n, err := file.ReadAt(buf, offset)
+	if err != nil && err != io.EOF {
+		return nil, 0, err
+	}
+	content := buf[:n]
+
+	// Drop partial leading line when seeking past file start
+	if offset > 0 {
+		if i := bytes.IndexByte(content, '\n'); i >= 0 {
+			content = content[i+1:]
+		}
+	}
+	return content, info.Size(), nil
 }

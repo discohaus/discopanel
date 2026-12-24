@@ -19,7 +19,7 @@ const manifestURL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.
 
 var httpClient = &http.Client{Timeout: 10 * time.Minute}
 
-// One manifest row naming a release or snapshot
+// Single version entry in Mojang's version manifest
 type manifestEntry struct {
 	ID          string    `json:"id"`
 	Type        string    `json:"type"`
@@ -36,14 +36,14 @@ type manifest struct {
 	Versions []manifestEntry `json:"versions"`
 }
 
-// One downloadable artifact with its checksum
+// Downloadable Mojang artifact URL and SHA-1 checksum
 type download struct {
 	URL  string `json:"url"`
 	SHA1 string `json:"sha1"`
 	Size int64  `json:"size"`
 }
 
-// One client library with its platform rules
+// Client library artifact and OS rules
 type library struct {
 	Name      string `json:"name"`
 	Downloads struct {
@@ -61,7 +61,7 @@ type library struct {
 	} `json:"rules"`
 }
 
-// Per version metadata document
+// Mojang per-version metadata JSON
 type versionMeta struct {
 	ID          string `json:"id"`
 	JavaVersion struct {
@@ -81,14 +81,14 @@ type versionMeta struct {
 	} `json:"arguments"`
 }
 
-// Identity block every modern jar carries at its root
+// Version and protocol metadata from jar version.json
 type jarVersion struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Protocol int32  `json:"protocol_version"`
 }
 
-// Decodes one JSON document from a URL
+// Fetches and decodes JSON from a URL
 func fetchJSON(url string, v any) error {
 	resp, err := httpClient.Get(url)
 	if err != nil {
@@ -109,7 +109,7 @@ func fetchManifest() (*manifest, error) {
 	return &m, nil
 }
 
-// Manifest row for one version id
+// Looks up a manifest entry by version ID
 func (m *manifest) find(id string) (manifestEntry, bool) {
 	for _, v := range m.Versions {
 		if v.ID == id {
@@ -119,7 +119,7 @@ func (m *manifest) find(id string) (manifestEntry, bool) {
 	return manifestEntry{}, false
 }
 
-// Releases from one version onward, oldest first
+// Returns releases from the given version onward oldest first
 func (m *manifest) releasesSince(since string) ([]manifestEntry, error) {
 	start, ok := m.find(since)
 	if !ok {
@@ -135,7 +135,7 @@ func (m *manifest) releasesSince(since string) ([]manifestEntry, error) {
 	return out, nil
 }
 
-// Version metadata, cached beside the jar
+// Fetches and caches per-version metadata JSON
 func fetchMeta(cache string, entry manifestEntry) (*versionMeta, error) {
 	path := filepath.Join(cache, entry.ID, "version.json")
 	var meta versionMeta
@@ -152,7 +152,7 @@ func fetchMeta(cache string, entry manifestEntry) (*versionMeta, error) {
 	return &meta, os.WriteFile(path, raw, 0o644)
 }
 
-// Downloads one artifact unless the cached copy already matches
+// Downloads artifact if missing or SHA-1 checksum differs
 func downloadFile(d download, path string) error {
 	if raw, err := os.ReadFile(path); err == nil && sha1Hex(raw) == d.SHA1 {
 		return nil
@@ -193,7 +193,7 @@ func sha1Hex(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Reads a remote zip through range requests
+// io.ReaderAt backed by HTTP byte-range requests
 type rangeReader struct {
 	url  string
 	size int64
@@ -227,7 +227,7 @@ func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// Identity of a server jar without downloading it whole
+// Reads version.json from a remote jar via range requests
 func remoteJarVersion(d download) (*jarVersion, error) {
 	zr, err := zip.NewReader(&rangeReader{url: d.URL, size: d.Size}, d.Size)
 	if err != nil {
@@ -236,7 +236,7 @@ func remoteJarVersion(d download) (*jarVersion, error) {
 	return readJarVersion(zr)
 }
 
-// Identity of a server jar on disk
+// Reads version.json from a local jar file
 func localJarVersion(path string) (*jarVersion, error) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
@@ -268,7 +268,7 @@ func readJarVersion(zr *zip.Reader) (*jarVersion, error) {
 	return nil, fmt.Errorf("jar has no version.json, versions before 1.14 are not supported")
 }
 
-// Jar identity cached per version so range reads happen once
+// Caches jar version.json locally to avoid repeat range reads
 func cachedJarVersion(cache string, meta *versionMeta) (*jarVersion, error) {
 	path := filepath.Join(cache, meta.ID, "jar-version.json")
 	var v jarVersion

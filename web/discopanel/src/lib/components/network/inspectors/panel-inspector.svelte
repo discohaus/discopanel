@@ -11,12 +11,12 @@
 		onBack
 	}: {
 		port: number;
-		// Hosts the panel answers on, configured else detected
+		// Configured or detected hostnames serving the panel
 		hosts: string[];
 		onBack: () => void;
 	} = $props();
 
-	// Browser host fills in when detection has nothing
+	// Fall back to browser hostname when none detected
 	let names = $derived(hosts.length > 0 ? hosts : [panelHost()]);
 
 	let addresses = $derived(names.map((host) => webUrl(host, port)));

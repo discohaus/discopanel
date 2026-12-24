@@ -26,7 +26,7 @@
 	let open = $state(false);
 
 	async function loadAliases() {
-		if (aliases.length > 0) return; // Already loaded
+		if (aliases.length > 0) return;
 		loading = true;
 		try {
 			const response = await rpcClient.module.getAvailableAliases({
@@ -96,7 +96,6 @@
 		}
 	}
 
-	// Group aliases by category
 	let groupedAliases = $derived.by(() => {
 		const groups = new SvelteMap<AliasCategory, AliasInfo[]>();
 		for (const alias of aliases) {

@@ -14,29 +14,29 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 )
 
-// One mod a jar declares or provides
+// Mod identifier declared or provided by a jar
 type ModInfo struct {
 	ID       string
 	Version  string
-	Declared bool   // Top-level declaration, nested and provides are false
-	Dialect  string // Metadata dialect that declared it
+	Declared bool   // true for top-level declared mods
+	Dialect  string // manifest dialect that declared it
 }
 
-// One dependency or incompatibility declared by a mod
+// Dependency or conflict declared in a mod manifest
 type ModDep struct {
-	Owner     string // Declaring mod id
+	Owner     string // declaring mod ID
 	ID        string
-	Range     string // Raw version range in loader syntax
+	Range     string // raw version range in loader syntax
 	Mandatory bool
-	Breaks    bool   // Declared incompatibility, presence is the violation
-	Side      string // Lowercase side the dep applies to, empty means both
-	Dialect   string // Metadata dialect, fabric quilt forge or neoforge
+	Breaks    bool   // true for incompatible mod declarations
+	Side      string // target side or empty for both
+	Dialect   string // manifest dialect name
 }
 
 type ModJarMeta struct {
 	FileName   string
-	Mods       []ModInfo // Top-level and nested declared mods
-	Deps       []ModDep  // Top-level mods' dependency declarations
+	Mods       []ModInfo // top-level and nested declared mods
+	Deps       []ModDep  // top-level mod dependency declarations
 	ClientOnly bool
 }
 
@@ -49,12 +49,12 @@ func (m *ModJarMeta) HasModID(id string) bool {
 	return false
 }
 
-// FML forbids hyphens, Connector registers fabric ids folded
+// Normalizes hyphens to underscores for FML compatibility
 func foldModID(id string) string {
 	return strings.ReplaceAll(id, "-", "_")
 }
 
-// True when a reported id names one of these mods
+// Reports whether jar provides the given mod ID
 func (m *ModJarMeta) HasReportedModID(id string) bool {
 	if m.HasModID(id) {
 		return true
@@ -68,7 +68,7 @@ func (m *ModJarMeta) HasReportedModID(id string) bool {
 	return false
 }
 
-// True when any declared mod satisfies a needed id
+// Reports whether jar satisfies any required mod ID
 func (m *ModJarMeta) ProvidesAny(needed map[string]bool) bool {
 	for id := range needed {
 		if m.HasReportedModID(id) {
@@ -78,7 +78,7 @@ func (m *ModJarMeta) ProvidesAny(needed map[string]bool) bool {
 	return false
 }
 
-// Server-relevant mandatory dep ids
+// Collects mandatory non-client dependency IDs across jars
 func requiredModIDs(metas []ModJarMeta) map[string]bool {
 	required := map[string]bool{}
 	for i := range metas {
@@ -92,7 +92,7 @@ func requiredModIDs(metas []ModJarMeta) map[string]bool {
 	return required
 }
 
-// Client-only jars safe to drop, jars other mods need stay
+// Returns client-only jars not required by any kept mod
 func ClientOnlySweep(metas []ModJarMeta, forceIncludes []string) []ModJarMeta {
 	keep := make([]ModJarMeta, 0, len(metas))
 	var drop []ModJarMeta
@@ -103,7 +103,7 @@ func ClientOnlySweep(metas []ModJarMeta, forceIncludes []string) []ModJarMeta {
 			drop = append(drop, m)
 		}
 	}
-	// Kept jars pull their deps back until stable
+	// Pull back dropped jars required by kept mods
 	for {
 		required := requiredModIDs(keep)
 		var next []ModJarMeta
@@ -123,7 +123,7 @@ func ClientOnlySweep(metas []ModJarMeta, forceIncludes []string) []ModJarMeta {
 	}
 }
 
-// Returns a mod id's declared version, empty unknown
+// Returns declared version for a mod ID or empty
 func (m *ModJarMeta) VersionOf(id string) string {
 	for i := range m.Mods {
 		if m.Mods[i].ID == id {
@@ -207,10 +207,10 @@ type quiltModJSON struct {
 	} `json:"minecraft"`
 }
 
-// Nested jars can nest again, mod metadata rarely goes deeper
+// Maximum recursion depth when scanning nested jars
 const maxJarNesting = 3
 
-// Parses one jar outside the mods dir cache
+// Reads mod metadata from a single jar file
 func ReadModJar(jarPath string) (*ModJarMeta, error) {
 	return readModJarMeta(jarPath)
 }
@@ -222,7 +222,7 @@ func readModJarMeta(jarPath string) (meta *ModJarMeta, err error) {
 	}
 	defer r.Close()
 
-	defer func() { // Turns parser panics on hostile jars into skips
+	defer func() { // Recover from parser panics on malformed jars
 		if rec := recover(); rec != nil {
 			meta, err = nil, fmt.Errorf("parse %s: %v", filepath.Base(jarPath), rec)
 		}
@@ -233,7 +233,7 @@ func readModJarMeta(jarPath string) (meta *ModJarMeta, err error) {
 	return meta, nil
 }
 
-// Walks one jar's metadata files, recursing into bundled jars
+// Reads jar manifests and recursively scans bundled jars
 func parseJarEntries(meta *ModJarMeta, r *zip.Reader, depth int, topLevel bool) {
 	var nested []string
 	var mcmodData []byte
@@ -281,13 +281,13 @@ func parseJarEntries(meta *ModJarMeta, r *zip.Reader, depth int, topLevel bool) 
 				}
 			}
 		}
-		// Service jars nest mods without jarjar metadata
+		// Scan jarjar directory entries even without metadata.json
 		if strings.HasPrefix(f.Name, "META-INF/jarjar/") && strings.HasSuffix(strings.ToLower(f.Name), ".jar") {
 			nested = append(nested, f.Name)
 		}
 	}
 
-	// Legacy metadata only speaks when no toml is present
+	// Fall back to mcmod.info when mods.toml is absent
 	if mcmodData != nil && !hasModsToml {
 		applyMcmodInfo(meta, mcmodData, topLevel)
 	}
@@ -297,7 +297,7 @@ func parseJarEntries(meta *ModJarMeta, r *zip.Reader, depth int, topLevel bool) 
 	if depth <= 0 {
 		return
 	}
-	// Metadata lists and directory scans name the same jars
+	// Deduplicate nested jar paths from metadata and directory scan
 	seen := map[string]bool{}
 	for _, path := range nested {
 		if seen[path] {
@@ -314,7 +314,7 @@ type jarJarMetadata struct {
 	} `json:"jars"`
 }
 
-// Bundled mods count as provided, their deps ship satisfied
+// Scans a bundled jar for provided mod IDs
 func parseNestedJar(meta *ModJarMeta, r *zip.Reader, path string, depth int) {
 	for _, f := range r.File {
 		if f.Name != path {
@@ -360,7 +360,7 @@ func applyFabric(meta *ModJarMeta, fm *fabricModJSON, topLevel bool) {
 	}
 }
 
-// Fabric ranges are strings or any-of arrays, keep them raw
+// Joins Fabric string or array version ranges with OR
 func joinRanges(v any) string {
 	switch r := v.(type) {
 	case string:
@@ -407,7 +407,7 @@ func applyQuilt(meta *ModJarMeta, qm *quiltModJSON, topLevel bool) {
 	}
 }
 
-// Quilt entries are bare id strings or objects
+// Extracts mod ID from a Quilt string or object
 func quiltEntryID(v any) string {
 	switch e := v.(type) {
 	case string:
@@ -481,7 +481,7 @@ func applyModsToml(meta *ModJarMeta, data []byte, topLevel bool, dialect string)
 			if dep.ModID == "minecraft" && strings.EqualFold(dep.Side, "CLIENT") {
 				meta.ClientOnly = true
 			}
-			// Forge speaks mandatory, NeoForge speaks type
+			// Forge uses mandatory boolean while NeoForge uses type
 			mandatory := dep.Mandatory != nil && *dep.Mandatory
 			if dep.Mandatory == nil {
 				mandatory = dep.Type == "" || strings.EqualFold(dep.Type, "required")
@@ -499,7 +499,7 @@ func applyModsToml(meta *ModJarMeta, data []byte, topLevel bool, dialect string)
 	}
 }
 
-// One mod entry in a 1.12 era mcmod.info file
+// Mod entry parsed from a legacy mcmod.info file
 type mcmodInfoEntry struct {
 	ModID                    string   `json:"modid"`
 	Version                  string   `json:"version"`
@@ -507,7 +507,7 @@ type mcmodInfoEntry struct {
 	UseDependencyInformation bool     `json:"useDependencyInformation"`
 }
 
-// Accepts the bare array and the wrapped modList forms
+// Parses array or wrapped modList mcmod.info formats
 func parseMcmodInfo(data []byte) []mcmodInfoEntry {
 	var list []mcmodInfoEntry
 	if json.Unmarshal(data, &list) == nil {
@@ -522,7 +522,7 @@ func parseMcmodInfo(data []byte) []mcmodInfoEntry {
 	return nil
 }
 
-// Ids lowercase like legacy forge treats them
+// Applies legacy mcmod.info entries with lowercased mod IDs
 func applyMcmodInfo(meta *ModJarMeta, data []byte, topLevel bool) {
 	for _, m := range parseMcmodInfo(data) {
 		id := strings.ToLower(strings.TrimSpace(m.ModID))
@@ -545,13 +545,13 @@ func applyMcmodInfo(meta *ModJarMeta, data []byte, topLevel bool) {
 	}
 }
 
-// Entries look like modid or modid@[1.0,)
+// Splits a legacy modid@range dependency string
 func splitMcmodDep(s string) (string, string) {
 	id, rng, _ := strings.Cut(strings.TrimSpace(s), "@")
 	return strings.ToLower(strings.TrimSpace(id)), strings.TrimSpace(rng)
 }
 
-// Gradle stamps real versions into the manifest, toml keeps placeholders
+// Replaces unresolved template version placeholders with manifest version
 func resolveVersionPlaceholders(meta *ModJarMeta, manifestVersion string) {
 	for i := range meta.Mods {
 		if strings.Contains(meta.Mods[i].Version, "${") {
@@ -575,7 +575,7 @@ func implementationVersion(f *zip.File) string {
 
 const maxManifestBytes = 1 << 20
 
-// Bundled jars carry whole libraries, cap stays generous
+// Maximum bytes read for a single nested jar
 const maxNestedJarBytes = 64 << 20
 
 func readJarFile(f *zip.File) ([]byte, error) {
@@ -612,7 +612,7 @@ func DisableModJar(modsDir, fileName string) error {
 	return os.Rename(filepath.Join(modsDir, fileName), filepath.Join(disabledDir, fileName))
 }
 
-// Moves a previously disabled jar back into the mods dir
+// Moves a disabled jar back into the mods directory
 func EnableModJar(modsDir, fileName string) error {
 	return os.Rename(filepath.Join(modsDir+"_disabled", fileName), filepath.Join(modsDir, fileName))
 }

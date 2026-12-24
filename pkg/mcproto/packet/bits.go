@@ -1,6 +1,6 @@
 package packet
 
-// Packs values across long boundaries, pre 1.16 style
+// Packs bit values across 64-bit boundaries for pre-1.16
 func PackSpanning(values []uint32, bits int) []uint64 {
 	if bits <= 0 || len(values) == 0 {
 		return nil
@@ -19,7 +19,7 @@ func PackSpanning(values []uint32, bits int) []uint64 {
 	return out
 }
 
-// Packs values without spanning, 1.16 plus style
+// Packs bit values without crossing 64-bit boundaries
 func PackPadded(values []uint32, bits int) []uint64 {
 	if bits <= 0 || len(values) == 0 {
 		return nil
@@ -35,7 +35,7 @@ func PackPadded(values []uint32, bits int) []uint64 {
 	return out
 }
 
-// Smallest bit width covering one palette size
+// Minimum bit width needed for palette size
 func BitsFor(paletteSize, min int) int {
 	bits := 0
 	for 1<<bits < paletteSize {

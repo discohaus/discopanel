@@ -11,21 +11,21 @@ import (
 	"time"
 )
 
-// Max age before untouched cache entries get pruned
+// Max age before unused cache entries get pruned
 const casMaxAge = 45 * 24 * time.Hour
 
-// Cache root shared by every server
+// Shared cache directory for all servers
 func (p *Provisioner) cacheRoot() string {
 	return filepath.Join(p.cfg.Storage.DataDir, "cache")
 }
 
-// Entry path shards by hash prefix to keep directories small
+// Shards cache paths by two-char hash prefix
 func casPath(root, algo, sum string) string {
 	sum = strings.ToLower(sum)
 	return filepath.Join(root, "cas", algo, sum[:2], sum)
 }
 
-// Rejects unkeyed and weak checksums as cache identity
+// Reports whether checksum is strong enough for caching
 func casCacheable(sum *checksum) bool {
 	if sum == nil || sum.value == "" || len(sum.value) < 8 {
 		return false
@@ -37,7 +37,7 @@ func casCacheable(sum *checksum) bool {
 	return false
 }
 
-// Materializes cached artifact at dest, false on miss
+// Copies verified cached file to dest or returns false
 func (p *Provisioner) casGet(dest string, sum *checksum) bool {
 	if !casCacheable(sum) {
 		return false
@@ -60,7 +60,7 @@ func (p *Provisioner) casGet(dest string, sum *checksum) bool {
 	return true
 }
 
-// Recomputes the hash of a file against its claimed checksum
+// Verifies a file matches its expected checksum
 func verifyChecksum(path string, sum *checksum) bool {
 	hasher := newHasher(sum.algo)
 	if hasher == nil {
@@ -77,7 +77,7 @@ func verifyChecksum(path string, sum *checksum) bool {
 	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), sum.value)
 }
 
-// Admits a checksum verified file, best effort
+// Stores a verified file in cache best effort
 func (p *Provisioner) casPut(src string, sum *checksum) {
 	if !casCacheable(sum) {
 		return
@@ -91,7 +91,7 @@ func (p *Provisioner) casPut(src string, sum *checksum) {
 	}
 }
 
-// Places src at dst atomically, reflinks when supported
+// Atomically copies or reflinks src to dst
 func cloneOrCopy(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
@@ -124,7 +124,7 @@ func cloneOrCopy(src, dst string) error {
 // Limits cache pruning to once an hour per process
 var pruneGate atomic.Int64
 
-// Drops cache artifacts and library trees nobody used lately
+// Removes cached artifacts and libraries unused past max age
 func (p *Provisioner) pruneCaches() {
 	now := time.Now()
 	last := pruneGate.Load()
@@ -155,7 +155,7 @@ func (p *Provisioner) pruneCaches() {
 	}()
 }
 
-// Deepest first so emptied parents fall too
+// Walk deepest first so empty parent dirs get removed
 func removeEmptyDirs(root string) {
 	var dirs []string
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

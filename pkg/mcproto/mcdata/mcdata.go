@@ -1,4 +1,4 @@
-// Package mcdata embeds wire tables generated from official server jars
+// Embeds protocol wire tables generated from official server jars
 package mcdata
 
 import (
@@ -13,25 +13,25 @@ import (
 //go:embed data
 var files embed.FS
 
-// One synced registry with entries in vanilla wire order
+// Synced registry entries in vanilla wire order
 type Registry struct {
 	Name    string   `json:"name"`
 	Entries []string `json:"entries"`
 }
 
-// One tag with member ids in the registry wire space
+// Registry tag with member IDs in wire order
 type Tag struct {
 	Name string  `json:"name"`
 	IDs  []int32 `json:"ids"`
 }
 
-// Tags for one registry in vanilla wire order
+// Tags for a single registry in wire order
 type TagRegistry struct {
 	Name string `json:"name"`
 	Tags []Tag  `json:"tags"`
 }
 
-// Wire facts for one protocol number
+// Wire protocol data for one protocol version
 type Protocol struct {
 	Protocol         int32                                  `json:"protocol"`
 	Versions         []string                               `json:"versions"`
@@ -50,7 +50,7 @@ var (
 	ordered    []*Protocol
 )
 
-// Embedded files load once at package init
+// Load embedded protocol data at package init
 func init() {
 	entries, err := fs.ReadDir(files, "data")
 	if err != nil {
@@ -73,7 +73,7 @@ func init() {
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Protocol < ordered[j].Protocol })
 }
 
-// Decodes and validates one protocol document
+// Decodes and validates a protocol JSON file
 func Parse(raw []byte) (*Protocol, error) {
 	var p Protocol
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -108,17 +108,17 @@ func register(p *Protocol) {
 	ordered = append(ordered, p)
 }
 
-// Every embedded protocol, oldest first
+// Returns all embedded protocols sorted oldest first
 func All() []*Protocol {
 	return ordered
 }
 
-// Facts for one protocol number, nil when not embedded
+// Returns protocol data or nil if not embedded
 func Lookup(protocol int32) *Protocol {
 	return byProtocol[protocol]
 }
 
-// Highest embedded protocol number
+// Returns the highest embedded protocol number
 func Newest() int32 {
 	if len(ordered) == 0 {
 		return 0
@@ -126,7 +126,7 @@ func Newest() int32 {
 	return ordered[len(ordered)-1].Protocol
 }
 
-// Lowest embedded protocol number
+// Returns the lowest embedded protocol number
 func Oldest() int32 {
 	if len(ordered) == 0 {
 		return 0
@@ -134,30 +134,30 @@ func Oldest() int32 {
 	return ordered[0].Protocol
 }
 
-// Protocol number for one release name
+// Returns the protocol number for a release version
 func ProtocolForVersion(version string) (int32, bool) {
 	p, ok := byVersion[strings.TrimSpace(version)]
 	return p, ok
 }
 
-// Reports whether the jar shipped a packet report
+// Reports whether protocol includes generated packet IDs
 func (p *Protocol) HasPackets() bool {
 	return len(p.Packets) != 0
 }
 
-// Packet id for one state, direction, and resource name
+// Looks up a packet ID by state and name
 func (p *Protocol) PacketID(state, direction, name string) (int32, bool) {
 	id, ok := p.Packets[state][direction][qualify(name)]
 	return id, ok
 }
 
-// Block state id for one hub palette spelling
+// Looks up a block state ID by block string
 func (p *Protocol) StateID(block string) (int32, bool) {
 	id, ok := p.BlockStates[block]
 	return id, ok
 }
 
-// Wire id of one entry inside one synced registry
+// Looks up an entry ID within a synced registry
 func (p *Protocol) EntryID(registry, entry string) (int32, bool) {
 	registry, entry = qualify(registry), qualify(entry)
 	for _, reg := range p.Registries {
@@ -173,7 +173,7 @@ func (p *Protocol) EntryID(registry, entry string) (int32, bool) {
 	return 0, false
 }
 
-// Adds the vanilla namespace to bare names
+// Prepends minecraft namespace to unqualified names
 func qualify(name string) string {
 	if strings.Contains(name, ":") {
 		return name

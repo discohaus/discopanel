@@ -1,4 +1,4 @@
-// Pack pipeline, archive content decides installs not source
+// Modpack install pipeline driven by detected archive format
 package provisioner
 
 import (
@@ -19,6 +19,7 @@ import (
 
 	"github.com/discohaus/discopanel/internal/docker"
 	"github.com/discohaus/discopanel/internal/metrics"
+	pkgfiles "github.com/discohaus/discopanel/pkg/files"
 	"github.com/discohaus/discopanel/pkg/minecraft"
 	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
@@ -26,13 +27,13 @@ import (
 	"github.com/discohaus/discopanel/pkg/runtimespec"
 )
 
-// Bounds concurrent modpack file downloads
+// Maximum concurrent modpack file downloads
 const packDownloadConcurrency = 8
 
-// Extracted pack has nothing runnable
+// Returned when an extracted pack has no launch target
 var errNoLaunchTarget = errors.New("could not determine how to launch this server pack: no known server jar, args file, or bundled installer found")
 
-// One downloadable pack archive candidate
+// Single downloadable modpack archive candidate
 type packPayload struct {
 	label string
 	fetch func(ctx context.Context) (string, error)
@@ -41,14 +42,14 @@ type packPayload struct {
 // Resolves a desired pack into ordered archive candidates
 type payloadResolver func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack) ([]packPayload, error)
 
-// Acquisition strategies keyed by pack source
+// Payload resolvers keyed by modpack source
 var packPayloadResolvers = map[optionsv1.PackSource]payloadResolver{
 	optionsv1.PackSource_PACK_SOURCE_ZIP:        resolveZipPayload,
 	optionsv1.PackSource_PACK_SOURCE_CURSEFORGE: resolveCurseForgePayloads,
 	optionsv1.PackSource_PACK_SOURCE_MODRINTH:   resolveModrinthPayloads,
 }
 
-// Loader facts a pack testifies about itself
+// Loader and Minecraft version metadata extracted from a pack
 type packEvidence struct {
 	loaderID      string
 	loader        v1.ModLoader
@@ -56,7 +57,7 @@ type packEvidence struct {
 	mcVersion     string
 }
 
-// Evidence from a manifest loader id like forge-47.2.0
+// Parses loader evidence from an ID like forge-47.2.0
 func loaderIDEvidence(loaderID, mcVersion string) packEvidence {
 	ev := packEvidence{loaderID: loaderID, mcVersion: mcVersion}
 	if loader, version, ok := minecraft.CutPackLoaderID(loaderID); ok {
@@ -65,13 +66,13 @@ func loaderIDEvidence(loaderID, mcVersion string) packEvidence {
 	return ev
 }
 
-// Evidence from a loader name and version pin, prefixes stripped
+// Builds loader evidence from loader name and version
 func loaderEvidence(name, version, mcVersion string) packEvidence {
 	name = strings.ToLower(name)
 	return loaderIDEvidence(name+"-"+cleanLoaderVersion(version, mcVersion, name), mcVersion)
 }
 
-// Splits an mc prefix off pins like 1.20.1-47.2.0
+// Splits Minecraft version prefix from strings like 1.20.1-47.2.0
 func splitMCPrefix(version string) (string, string) {
 	if mc, rest, ok := strings.Cut(version, "-"); ok && minecraft.IsReleaseVersion(mc) {
 		return mc, rest
@@ -79,15 +80,15 @@ func splitMCPrefix(version string) (string, string) {
 	return "", version
 }
 
-// Install options threaded through pack format handlers
+// Options passed through modpack format handlers
 type packInstallOpts struct {
 	force    bool
 	depth    int          // Nested pack reference depth
 	excludes []string     // Extra excludes injected by wrapping formats
-	files    *packFileSet // Claims every file the pack ships
+	files    *packFileSet // Tracks files written by this pack install
 }
 
-// Data dir relative paths one pack install shipped
+// Thread-safe set of relative paths installed by a pack
 type packFileSet struct {
 	root  string
 	mu    sync.Mutex
@@ -98,7 +99,7 @@ func newPackFileSet(root string) *packFileSet {
 	return &packFileSet{root: root, paths: make(map[string]struct{})}
 }
 
-// Claims one absolute data dir path, nil safe
+// Records an absolute file path relative to root
 func (s *packFileSet) claim(abs string) {
 	if s == nil {
 		return
@@ -112,7 +113,7 @@ func (s *packFileSet) claim(abs string) {
 	s.mu.Unlock()
 }
 
-// Sorted claimed paths
+// Returns sorted list of tracked relative paths
 func (s *packFileSet) list() []string {
 	if s == nil {
 		return nil
@@ -127,13 +128,13 @@ func (s *packFileSet) list() []string {
 	return out
 }
 
-// Root files the panel owns, pack sweeps never touch them
+// Panel-managed root files excluded from stale pack sweeps
 var panelOwnedFiles = map[string]bool{
 	"server.properties": true, "eula.txt": true, "ops.json": true, "whitelist.json": true,
 	"banned-players.json": true, "banned-ips.json": true, "usercache.json": true, "server-icon.png": true,
 }
 
-// Dir prefixes a sweep never enters, state dir and worlds
+// Returns directory prefixes protected from stale file cleanup
 func protectedPackPrefixes(dataPath string) []string {
 	prefixes := []string{runtimespec.StateDir + "/"}
 	entries, err := os.ReadDir(dataPath)
@@ -160,7 +161,7 @@ func protectedPackPath(rel string, prefixes []string) bool {
 	return false
 }
 
-// Removes previous pack files the new install left unclaimed
+// Removes files shipped by previous pack absent in current
 func (p *Provisioner) sweepStalePackFiles(ctx context.Context, server *v1.Server, previous, current []string) {
 	if len(previous) == 0 {
 		return
@@ -178,7 +179,7 @@ func (p *Provisioner) sweepStalePackFiles(ctx context.Context, server *v1.Server
 		if os.Remove(joinData(server.DataPath, rel)) == nil {
 			removed++
 		}
-		// Disabled twins live in a sibling dir
+		// Also remove matching disabled copy in sibling directory
 		if dir := path.Dir(rel); dir != "." {
 			if os.Remove(joinData(server.DataPath, path.Join(dir+"_disabled", path.Base(rel)))) == nil {
 				removed++
@@ -192,7 +193,7 @@ func (p *Provisioner) sweepStalePackFiles(ctx context.Context, server *v1.Server
 		metrics.Attrs{"removed": strconv.Itoa(removed)}, "removed %d files the previous pack version shipped", removed)
 }
 
-// Disables jars outranked by a pack jar's mod id
+// Disables older duplicate mod jars superseded by pack jars
 func (p *Provisioner) sweepSupersededMods(ctx context.Context, server *v1.Server, claimed []string) {
 	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
 	if modsDir == "" || len(claimed) == 0 {
@@ -225,7 +226,7 @@ func (p *Provisioner) sweepSupersededMods(ctx context.Context, server *v1.Server
 	}
 }
 
-// Installs the first usable archive the source offers
+// Fetches and installs the first usable archive candidate
 func (p *Provisioner) installPack(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
 	resolve, ok := packPayloadResolvers[desired.source]
 	if !ok {
@@ -244,7 +245,7 @@ func (p *Provisioner) installPack(ctx context.Context, server *v1.Server, cfg *v
 	for i, payload := range payloads {
 		archive, err := payload.fetch(ctx)
 		if err != nil {
-			// Unfetchable candidates fall through to the next
+			// Try next candidate when download fails
 			if i+1 < len(payloads) && ctx.Err() == nil {
 				p.progress(server, "could not fetch %s (%v), trying %s...", payload.label, err, payloads[i+1].label)
 				lastErr = err
@@ -266,8 +267,7 @@ func (p *Provisioner) installPack(ctx context.Context, server *v1.Server, cfg *v
 	return nil, lastErr
 }
 
-// Installs one archive, sniffed format picks the path
-// Sniff order must stay mirrored in InspectPackArchive
+// Installs pack archive using format order mirrored in InspectPackArchive
 func (p *Provisioner) installPackArchive(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, zipPath string, opts packInstallOpts) (*Result, error) {
 	reader, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -275,7 +275,7 @@ func (p *Provisioner) installPackArchive(ctx context.Context, server *v1.Server,
 	}
 	defer reader.Close()
 
-	// FTB stubs point at the api holding real server files
+	// FTB installer scripts reference real files on FTB API
 	if packID, versionID, ok := ftbInstallerRef(&reader.Reader); ok {
 		p.progress(server, "pack is an FTB installer stub, using the FTB api...")
 		return p.installFTBPack(ctx, server, cfg, packID, versionID, opts)
@@ -320,7 +320,7 @@ func (p *Provisioner) installPackArchive(ctx context.Context, server *v1.Server,
 		return p.installPackRuntime(ctx, server, cfg, technicEvidence(server.DataPath))
 	}
 
-	// No manifest means ready made server pack, unpack wholesale
+	// Fall back to extracting archive directly as server pack
 	p.progress(server, "extracting server pack...")
 	if err := p.extractServerPack(reader, server.DataPath, !opts.force, p.packRuleExcludes(server, cfg, opts), opts.files); err != nil {
 		return nil, err
@@ -328,12 +328,12 @@ func (p *Provisioner) installPackArchive(ctx context.Context, server *v1.Server,
 	return p.installPackRuntime(ctx, server, cfg, packEvidence{})
 }
 
-// User excludes merged with format injected excludes
+// Combines user exclude rules with format-specific excludes
 func (p *Provisioner) packRuleExcludes(server *v1.Server, cfg *v1.ServerProperties, opts packInstallOpts) []string {
 	return append(p.packExcludes(server, cfg), opts.excludes...)
 }
 
-// Staged archive in the data dir, any format
+// Resolves a local modpack archive in the data directory
 func resolveZipPayload(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack) ([]packPayload, error) {
 	rel := strings.TrimPrefix(filepath.ToSlash(desired.id), "/data/")
 	zipPath := joinData(server.DataPath, rel)
@@ -346,14 +346,14 @@ func resolveZipPayload(p *Provisioner, ctx context.Context, server *v1.Server, c
 	}}, nil
 }
 
-// Provisions the runtime, declared loader first then disk evidence
+// Installs pack loader using manifest metadata or disk detection
 func (p *Provisioner) installPackRuntime(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, ev packEvidence) (*Result, error) {
-	// Pack MC evidence beats the configured guess from here on
+	// Adopt Minecraft version declared by the pack
 	if err := p.adoptMCVersion(ctx, server, ev.mcVersion); err != nil {
 		return nil, err
 	}
 
-	// Declared loader installs natively when supported
+	// Install declared loader when a native installer exists
 	if ev.loader != v1.ModLoader_MOD_LOADER_UNSPECIFIED {
 		if _, ok := packLoaderInstallers[ev.loader]; ok {
 			return p.installLoaderForPack(ctx, server, cfg, ev.loader, ev.loaderVersion)
@@ -361,13 +361,13 @@ func (p *Provisioner) installPackRuntime(ctx context.Context, server *v1.Server,
 		p.progress(server, "pack declares loader %s with no native installer, checking shipped server files...", ev.loaderID)
 	}
 
-	// Explicit custom launch settings beat disk guessing
+	// Prefer explicit custom launch settings over auto-detection
 	if strVal(cfg.CustomServer) != "" || strVal(cfg.CustomJarExec) != "" {
 		p.progress(server, "using the configured custom launch settings...")
 		return p.installCustom(ctx, server, cfg)
 	}
 
-	// Pack may ship its runtime ready to launch
+	// Use runnable server files shipped inside the pack
 	if spec := detectPackLaunch(server.DataPath, server.ModLoader); spec != nil {
 		if err := p.adoptServerPackVersion(ctx, server, spec); err != nil {
 			return nil, err
@@ -375,7 +375,7 @@ func (p *Provisioner) installPackRuntime(ctx context.Context, server *v1.Server,
 		return p.finishLaunch(server, spec, server.ModLoader, ev.loaderVersion, server.McVersion)
 	}
 
-	// Bundled installer jars produce the runtime on demand
+	// Run bundled installer jar if shipped in pack
 	if installer := bundledInstaller(server.DataPath); installer != "" {
 		p.progress(server, "running bundled installer %s...", installer)
 		cmd := []string{"java", "-jar", installer, "--installServer"}
@@ -390,7 +390,7 @@ func (p *Provisioner) installPackRuntime(ctx context.Context, server *v1.Server,
 		}
 	}
 
-	// Start scripts and vars files often pin a loader
+	// Check start scripts and variable files for loader pins
 	if sev := scriptPackEvidence(server.DataPath, server.McVersion); sev.loader != v1.ModLoader_MOD_LOADER_UNSPECIFIED {
 		if _, ok := packLoaderInstallers[sev.loader]; ok {
 			if err := p.adoptMCVersion(ctx, server, sev.mcVersion); err != nil {
@@ -401,7 +401,7 @@ func (p *Provisioner) installPackRuntime(ctx context.Context, server *v1.Server,
 		}
 	}
 
-	// Mod jars themselves testify a loader family last
+	// Infer loader family from installed mod jars as fallback
 	if ev.loaderID == "" {
 		loader := minecraft.InferModsLoader(minecraft.GetModsPath(server.DataPath, server.ModLoader))
 		if _, ok := packLoaderInstallers[loader]; ok {
@@ -416,9 +416,9 @@ func (p *Provisioner) installPackRuntime(ctx context.Context, server *v1.Server,
 	return nil, errNoLaunchTarget
 }
 
-// Finds a launchable server the data dir already ships
+// Detects an existing runnable server inside the data directory
 func detectPackLaunch(dataPath string, loader v1.ModLoader) *v1.LaunchSpec {
-	// A jar named after the declared loader outranks bundled trees
+	// Prefer a root jar matching the configured loader
 	if jar := rootLoaderJar(dataPath, protometa.Name(loader)); jar != "" {
 		return jarLaunch(jar)
 	}
@@ -442,7 +442,7 @@ func detectPackLaunch(dataPath string, loader v1.ModLoader) *v1.LaunchSpec {
 	return nil
 }
 
-// Launch entry the registry markers of one loader point at
+// Resolves launch spec from loader marker paths
 func markerLaunch(dataPath string, markers []string) *v1.LaunchSpec {
 	for _, marker := range markers {
 		if strings.HasSuffix(marker, ".jar") {
@@ -451,7 +451,7 @@ func markerLaunch(dataPath string, markers []string) *v1.LaunchSpec {
 			}
 			continue
 		}
-		// Library markers hold artifact/version/unix_args.txt
+		// Library markers point to artifact/version/unix_args.txt files
 		if spec := argsFileLaunch(dataPath, filepath.Join(filepath.FromSlash(marker), "*"), ""); spec != nil {
 			return spec
 		}
@@ -459,12 +459,12 @@ func markerLaunch(dataPath string, markers []string) *v1.LaunchSpec {
 	return nil
 }
 
-// Launch spec for a jar relative to the data dir
+// Builds a JAR launch spec for a relative path
 func jarLaunch(jar string) *v1.LaunchSpec {
 	return &v1.LaunchSpec{Kind: v1.LaunchKind_LAUNCH_KIND_JAR, Jar: jar}
 }
 
-// Lone non installer root jar is the server
+// Returns single non-installer jar in data directory root
 func loneRootJar(dataPath string) string {
 	entries, err := os.ReadDir(dataPath)
 	if err != nil {
@@ -479,7 +479,7 @@ func loneRootJar(dataPath string) string {
 		if strings.Contains(strings.ToLower(name), "installer") {
 			continue
 		}
-		// Two candidates is ambiguous, never guess
+		// Return empty when multiple candidate jars exist
 		if jar != "" {
 			return ""
 		}
@@ -488,7 +488,7 @@ func loneRootJar(dataPath string) string {
 	return jar
 }
 
-// First bundled installer jar at the data dir root
+// Finds first installer jar in data directory root
 func bundledInstaller(dataPath string) string {
 	matches, _ := filepath.Glob(filepath.Join(dataPath, "*installer*.jar"))
 	if len(matches) == 0 {
@@ -497,7 +497,7 @@ func bundledInstaller(dataPath string) string {
 	return filepath.Base(matches[0])
 }
 
-// Union of user excludes and doctor holds, lowercased
+// Combines user exclude patterns and doctor-held files
 func (p *Provisioner) packExcludes(server *v1.Server, cfg *v1.ServerProperties) []string {
 	out := minecraft.SplitPatterns(strVal(cfg.CfExcludeMods))
 	out = append(out, minecraft.SplitPatterns(strVal(cfg.ModrinthExcludeFiles))...)
@@ -507,28 +507,41 @@ func (p *Provisioner) packExcludes(server *v1.Server, cfg *v1.ServerProperties) 
 	return out
 }
 
-// Union of user force include patterns, lowercased
+// Combines CurseForge and Modrinth force-include patterns
 func packForceIncludes(cfg *v1.ServerProperties) []string {
 	out := minecraft.SplitPatterns(strVal(cfg.CfForceIncludeMods))
 	return append(out, minecraft.SplitPatterns(strVal(cfg.ModrinthForceIncludeFiles))...)
 }
 
-// Deterministic scratch path, extension follows the upstream name
+// Builds scratch path keeping upstream archive extension
 func stagedArchivePath(dataPath, upstreamName string) string {
-	ext := strings.ToLower(path.Ext(upstreamName))
-	if ext == "" || len(ext) > 8 {
+	ext := strings.ToLower(path.Ext(path.Base(strings.ReplaceAll(upstreamName, "\\", "/"))))
+	if !isSafeArchiveExt(ext) {
 		ext = ".zip"
 	}
-	return filepath.Join(installerDir(dataPath), "modpack"+ext)
+	return joinData(dataPath, path.Join(".discopanel", "installers", "modpack"+ext))
 }
 
-// Extracts server pack zip, strips single wrapping dir
+// Reports whether ext is a short alphanumeric file extension
+func isSafeArchiveExt(ext string) bool {
+	if len(ext) < 2 || len(ext) > 8 || ext[0] != '.' {
+		return false
+	}
+	for _, r := range ext[1:] {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// Extracts server pack zip stripping any single wrapper directory
 func (p *Provisioner) extractServerPack(reader *zip.ReadCloser, dataPath string, skipExisting bool, excludes []string, files *packFileSet) error {
 	prefix := commonZipRoot(&reader.Reader)
 	return p.extractZipPrefix(reader, prefix, dataPath, skipExisting, excludes, files)
 }
 
-// Returns "dir/" when all entries share one wrapping dir
+// Returns wrapper directory prefix if all entries share one
 func commonZipRoot(reader *zip.Reader) string {
 	contentDirs := map[string]bool{
 		"mods": true, "config": true, "overrides": true, "world": true,
@@ -543,7 +556,7 @@ func commonZipRoot(reader *zip.Reader) string {
 		}
 		idx := strings.Index(name, "/")
 		if idx < 0 {
-			return "" // File at the root
+			return "" // Root file means no wrapper directory
 		}
 		dir := name[:idx]
 		if root == "" {
@@ -558,13 +571,25 @@ func commonZipRoot(reader *zip.Reader) string {
 	return root + "/"
 }
 
-// Extracts entries under prefix from an open zip into destDir
+// Extracts zip entries under prefix into destDir
 func (p *Provisioner) extractZipPrefix(reader *zip.ReadCloser, prefix, destDir string, skipExisting bool, excludes []string, files *packFileSet) error {
 	return p.extractZipFiltered(reader, prefix, destDir, skipExisting, excludes, nil, files)
 }
 
-// Extracts entries under prefix, skip gates each, files claims shipped
+// Extracts filtered zip entries under prefix and records paths
 func (p *Provisioner) extractZipFiltered(reader *zip.ReadCloser, prefix, destDir string, skipExisting bool, excludes []string, skip func(rel string) bool, files *packFileSet) error {
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return err
+	}
+	jail, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer jail.Close()
+
+	entriesExtracted := 0
+	var totalBytes int64
+
 	for _, f := range reader.File {
 		if !strings.HasPrefix(f.Name, prefix) || f.Name == prefix {
 			continue
@@ -573,49 +598,82 @@ func (p *Provisioner) extractZipFiltered(reader *zip.ReadCloser, prefix, destDir
 		if skip != nil && skip(rel) {
 			continue
 		}
-		if !f.FileInfo().IsDir() && minecraft.MatchesPatterns(path.Base(f.Name), excludes) {
+		isDir := f.FileInfo().IsDir()
+		if !isDir && !f.Mode().IsRegular() {
+			continue
+		}
+		if !isDir && minecraft.MatchesPatterns(path.Base(f.Name), excludes) {
 			continue
 		}
 		target := joinData(destDir, rel)
+		if err := refusedPath(target); err != nil {
+			return err
+		}
+		relTarget, err := filepath.Rel(destDir, target)
+		if err != nil || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("illegal file path in archive: %s", f.Name)
+		}
 
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0755); err != nil {
-				return err
+		entriesExtracted++
+		if entriesExtracted > pkgfiles.MaxExtractFiles {
+			return fmt.Errorf("archive exceeds maximum entry count (%d)", pkgfiles.MaxExtractFiles)
+		}
+
+		if isDir {
+			if relTarget != "." {
+				if err := jail.MkdirAll(relTarget, 0755); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		files.claim(target)
-		if skipExisting && fileExists(target) {
-			continue
+		if skipExisting {
+			if _, err := jail.Stat(relTarget); err == nil {
+				continue
+			}
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-			return err
+		if parent := filepath.Dir(relTarget); parent != "." {
+			if err := jail.MkdirAll(parent, 0755); err != nil {
+				return err
+			}
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(target)
+		out, err := jail.OpenFile(relTarget, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
 			rc.Close()
 			return err
 		}
-		_, err = io.Copy(out, rc)
+		remaining := pkgfiles.MaxExtractBytes - totalBytes
+		written, copyErr := io.Copy(out, io.LimitReader(rc, remaining+1))
 		rc.Close()
-		out.Close()
-		if err != nil {
-			return err
+		closeErr := out.Close()
+		totalBytes += written
+		if copyErr != nil {
+			_ = jail.Remove(relTarget)
+			return copyErr
+		}
+		if totalBytes > pkgfiles.MaxExtractBytes {
+			_ = jail.Remove(relTarget)
+			return fmt.Errorf("archive exceeds maximum extracted size (%d bytes)", pkgfiles.MaxExtractBytes)
+		}
+		if closeErr != nil {
+			_ = jail.Remove(relTarget)
+			return closeErr
 		}
 	}
 	return nil
 }
 
-// Adopts launch spec MC evidence over the user guess
+// Updates server MC version from detected server pack
 func (p *Provisioner) adoptServerPackVersion(ctx context.Context, server *v1.Server, spec *v1.LaunchSpec) error {
 	return p.adoptMCVersion(ctx, server, serverPackMCVersion(server.DataPath, spec))
 }
 
-// Persists an evidenced MC version onto the server
+// Updates server MC and Java versions from pack metadata
 func (p *Provisioner) adoptMCVersion(ctx context.Context, server *v1.Server, evidence string) error {
 	if evidence == "" || evidence == server.McVersion {
 		return nil
@@ -641,7 +699,7 @@ func (p *Provisioner) adoptMCVersion(ctx context.Context, server *v1.Server, evi
 	return nil
 }
 
-// Local MC version evidence inside an extracted server pack
+// Detects Minecraft version from extracted server pack files
 func serverPackMCVersion(dataPath string, spec *v1.LaunchSpec) string {
 	switch spec.Kind {
 	case v1.LaunchKind_LAUNCH_KIND_JAR:
@@ -696,7 +754,7 @@ func forgeArgsMCVersion(argsFile string) string {
 	return mc
 }
 
-// Pack format names inspection reports
+// Known modpack format identifiers
 const (
 	PackFormatFTB           = "ftb"
 	PackFormatCurseForge    = "curseforge"
@@ -709,7 +767,7 @@ const (
 	PackFormatServerPack    = "server-pack"
 )
 
-// Identity facts sniffed from a pack archive
+// Metadata detected by inspecting a pack archive
 type PackInspection struct {
 	Format        string
 	Name          string
@@ -722,7 +780,7 @@ type PackInspection struct {
 	LoaderVersion string
 }
 
-// Builds an inspection from a format name and evidence
+// Builds PackInspection from format name and loader evidence
 func evidenceInspection(format, name, version string, ev packEvidence) *PackInspection {
 	return &PackInspection{
 		Format:        format,
@@ -735,8 +793,7 @@ func evidenceInspection(format, name, version string, ev packEvidence) *PackInsp
 	}
 }
 
-// Sniffs a pack archive without installing anything
-// Mirrors the installPackArchive sniff order
+// Inspects pack archive format matching installPackArchive detection order
 func InspectPackArchive(archivePath string) (*PackInspection, error) {
 	reader, err := zip.OpenReader(archivePath)
 	if err != nil {
@@ -804,7 +861,7 @@ func InspectPackArchive(archivePath string) (*PackInspection, error) {
 	return insp, nil
 }
 
-// Script and vars files that may pin loader versions
+// Start script filenames inspected for loader version pins
 var packScriptNames = map[string]bool{
 	"startserver.sh": true, "startserver.bat": true,
 	"serverstart.sh": true, "serverstart.bat": true,
@@ -813,7 +870,7 @@ var packScriptNames = map[string]bool{
 	"settings.cfg":  true, "settings.bat": true, "settings.sh": true,
 }
 
-// Returns the value assigned to a shell style variable
+// Extracts literal value of a shell variable assignment
 func scriptVar(s, key string) string {
 	for from := 0; ; {
 		i := strings.Index(s[from:], key+"=")
@@ -822,18 +879,17 @@ func scriptVar(s, key string) string {
 		}
 		i += from
 		from = i + len(key) + 1
-		// Longer variable names also contain the key
+		// Ensure key is not a suffix of another identifier
 		if i > 0 && isShellWordChar(s[i-1]) {
 			continue
 		}
 		rest := s[from:]
-		// Quoted assignments open with a quote
 		rest = strings.TrimLeft(rest, "\"'")
 		if end := strings.IndexAny(rest, " \t\r\n\"'"); end >= 0 {
 			rest = rest[:end]
 		}
 		val := strings.TrimSpace(rest)
-		// Unexpanded references carry no literal value
+		// Ignore empty or unexpanded shell variable references
 		if val == "" || strings.HasPrefix(val, "$") {
 			continue
 		}
@@ -841,12 +897,12 @@ func scriptVar(s, key string) string {
 	}
 }
 
-// Reports whether a byte can appear in a variable name
+// Reports whether byte is valid in shell variable names
 func isShellWordChar(c byte) bool {
 	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-// Loader pins named inside one script's content
+// Parses loader and MC version pins from script text
 func scriptEvidence(content, mcHint string) packEvidence {
 	for _, name := range minecraft.PackLoaderNames() {
 		if v := scriptVar(content, strings.ToUpper(name)+"_VERSION"); v != "" {
@@ -854,18 +910,18 @@ func scriptEvidence(content, mcHint string) packEvidence {
 			return loaderEvidence(name, v, mc)
 		}
 	}
-	// ServerPackCreator vars carry loader name and versions
+	// Handle ServerPackCreator variables.txt format
 	if ml := scriptVar(content, "MODLOADER"); ml != "" {
 		return loaderEvidence(ml, scriptVar(content, "MODLOADER_VERSION"), scriptVar(content, "MINECRAFT_VERSION"))
 	}
-	// Legacy FTB settings name forge and mc directly
+	// Handle legacy FTB settings.cfg variables
 	if v := scriptVar(content, "FORGEVER"); v != "" {
 		return loaderEvidence("forge", v, scriptVar(content, "MCVER"))
 	}
 	return packEvidence{}
 }
 
-// Reads data dir scripts for loader pins
+// Scans root start scripts for loader version pins
 func scriptPackEvidence(dataPath, mcHint string) packEvidence {
 	entries, err := os.ReadDir(dataPath)
 	if err != nil {
@@ -889,7 +945,7 @@ func scriptPackEvidence(dataPath, mcHint string) packEvidence {
 	return packEvidence{}
 }
 
-// Reads start scripts inside a zip for loader pins
+// Scans zip start scripts for loader version pins
 func zipScriptEvidence(reader *zip.Reader, mcHint string) packEvidence {
 	for _, f := range reader.File {
 		if !packScriptNames[strings.ToLower(path.Base(f.Name))] || f.UncompressedSize64 > 1<<20 {
@@ -906,7 +962,7 @@ func zipScriptEvidence(reader *zip.Reader, mcHint string) packEvidence {
 	return packEvidence{}
 }
 
-// Reads MC evidence from forge library paths in a zip
+// Extracts MC version from Forge unix_args.txt paths in zip
 func zipForgeArgsMC(reader *zip.Reader) string {
 	for _, f := range reader.File {
 		name := filepath.ToSlash(f.Name)

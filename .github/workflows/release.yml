@@ -343,6 +343,12 @@ jobs:
           VERSION: ${{ needs.classify.outputs.version }}
           STABLE: ${{ needs.classify.outputs.stable }}
         run: |
+          # Hand written notes replace the commit list.
+          if [ -f "docs/release-notes/${VERSION}.md" ]; then
+            cp "docs/release-notes/${VERSION}.md" RELEASE_NOTES.md
+            exit 0
+          fi
+
           # Stable release notes start at the previous stable tag.
           EXCLUDE=()
           [ "$STABLE" = "true" ] && EXCLUDE=(--exclude 'v*-*')

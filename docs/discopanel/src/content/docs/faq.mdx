@@ -37,7 +37,7 @@ Stop DiscoPanel, replace the binary with the new one from the [releases page](ht
 <details>
   <summary>How do I upgrade from v2 to v3?</summary>
 
-Swap the binary or image and start it - the database migrates itself, with an automatic backup kept next to it. Come from v2.0.15 (boot that once first if you're older), and expect each server's first start to take longer while it reinstalls on the v3 runtime. Details in [Upgrading from v2](/getting-started/upgrade-v2/).
+Stop your servers, then swap the binary or image and start it - the database migrates itself, with an automatic backup kept next to it. Any v2 version works. Docker users must change the image to `ghcr.io/discohaus/discopanel`, since v3 is not published as `nickheyer/discopanel`. Expect each server's first start to take longer while it reinstalls on the v3 runtime. Details in [Upgrading from v2](/getting-started/upgrade-v2/).
 
 </details>
 
@@ -86,7 +86,7 @@ Go to https://console.curseforge.com/#/api-keys
 <details>
   <summary>Why can't I change my RAM allocation in the server JVM config?</summary>
 
-Set the **Memory** field in the server's overview section instead. That number is the total the server's container gets, and DiscoPanel sizes the Java heap from it automatically - leaving headroom, because Java always needs some memory beyond the heap. If the heap were set to the full amount, the container would run out of memory and the server would crash.
+Set the **Memory** field in the server's **Settings** tab instead. That number is the total the server's container gets, and DiscoPanel sizes the Java heap from it automatically - leaving headroom, because Java always needs some memory beyond the heap. If the heap were set to the full amount, the container would run out of memory and the server would crash.
 
 </details>
 
@@ -100,7 +100,7 @@ In Settings > Logs.
 <details>
   <summary>I'm using Simple Voice Chat or Square/Dynmap and I want to expose that port. How do I do that?</summary>
 
-This is best done using the 'Additional Ports' section of the overview tab of the server you want to adjust. At current there is no reverse proxy built into DiscoPanel for these, but Simple Voice Chat does have its own implementation that you should check out.
+Add it under **Additional ports** in the Network section of the server's **Settings** tab. On a server that uses the proxy, each port also has a **Route through proxy** option.
 
 </details>
 

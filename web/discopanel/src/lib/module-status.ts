@@ -8,7 +8,6 @@ export interface ModuleStatusMeta {
 	transitional: boolean;
 }
 
-// Local UI tone and transition flag per status
 const STATUS_UI: Record<ModuleStatus, { tone: StatusTone; transitional: boolean }> = {
 	[ModuleStatus.UNSPECIFIED]: { tone: 'idle', transitional: false },
 	[ModuleStatus.STOPPED]: { tone: 'idle', transitional: false },

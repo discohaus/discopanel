@@ -5,7 +5,7 @@ import type { ModLoader } from '$lib/proto/discopanel/v1/storage_pb';
 
 let cache: Promise<ModLoaderInfo[]> | null = null;
 
-// Registry-backed loader facts, fetched once per session
+// Fetches and caches mod loader metadata once per session
 export function loadModLoaders(): Promise<ModLoaderInfo[]> {
 	cache ??= rpcClient.minecraft.getModLoaders({}).then((r) => r.modloaders);
 	return cache;
@@ -22,7 +22,7 @@ export const loaderDisplayName = derived(
 	(infos) => (loader: ModLoader) => infos.find((l) => l.loader === loader)?.displayName ?? ''
 );
 
-// Directory jars install into, empty when the loader has none
+// Returns the mods directory for a loader if supported
 export async function modsDirectoryFor(loader: ModLoader): Promise<string> {
 	const loaders = await loadModLoaders();
 	return loaders.find((l) => l.loader === loader)?.modsDirectory ?? '';

@@ -15,10 +15,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers/modrinth"
 )
 
-// Registry every runtime and module image comes from
+// GHCR v2 endpoint for registry connectivity probe
 const ghcrProbeURL = "https://ghcr.io/v2/"
 
-// Host part of a url, the url itself when it has none
+// Extracts host from URL or returns original string
 func hostOf(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
@@ -27,7 +27,7 @@ func hostOf(rawURL string) string {
 	return u.Host
 }
 
-// Hostname without a port, for resolver probes
+// Strips port number from host string
 func bareHost(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		return h
@@ -35,7 +35,7 @@ func bareHost(host string) string {
 	return host
 }
 
-// How upstream data reaches the panel, for summaries
+// Returns display text describing direct or indexed upstream routing
 func upstreamRoute() string {
 	if !hub.IndexEnabled() {
 		return "directly"
@@ -43,7 +43,7 @@ func upstreamRoute() string {
 	return "through the index"
 }
 
-// Remedy for a host the panel cannot reach
+// Returns fix advice for unreachable upstream or index hosts
 func unreachableFix(base string) string {
 	if !hub.IndexEnabled() {
 		return fmt.Sprintf("The panel host cannot reach %s. Check network.dns and network.internet, then any firewall or proxy in between.", hostOf(base))
@@ -51,7 +51,7 @@ func unreachableFix(base string) string {
 	return fmt.Sprintf("The panel host cannot reach the index at %s. Check upstream.index, network.dns and network.internet, or set index.enabled: false to contact every upstream at its own host.", hostOf(base))
 }
 
-// Confirms the upstream index answers, runs only when upstreams route through it
+// Checks health endpoint of the Discohaus upstream index
 func (r *Runner) checkIndex(ctx context.Context, c *check) {
 	base := hub.IndexBase()
 	c.fact("url", base)
@@ -84,12 +84,12 @@ func (r *Runner) checkIndex(ctx context.Context, c *check) {
 	}
 }
 
-// True when a 503 came from the index rather than the upstream behind it
+// Reports whether 503 status indicates an unavailable index
 func indexDown(status int) bool {
 	return hub.IndexEnabled() && status == http.StatusServiceUnavailable
 }
 
-// Validates the configured CurseForge key against the API, or the route to it through the index
+// Checks CurseForge API connectivity and configured API key
 func (r *Runner) checkCurseForge(ctx context.Context, c *check) {
 	key := ""
 	if global, _, err := r.store.GetGlobalSettings(ctx); err == nil && global != nil && global.CfApiKey != nil {
@@ -150,9 +150,9 @@ func (r *Runner) checkCurseForge(ctx context.Context, c *check) {
 	}
 }
 
-// Confirms the Modrinth API answers
+// Checks Modrinth API reachability and loader endpoint
 func (r *Runner) checkModrinth(ctx context.Context, c *check) {
-	// The origin root redirects to the docs, which the index correctly refuses.
+	// Probe loader tag endpoint since root redirects to docs
 	base := modrinth.BaseURL()
 	endpoint := base + "/tag/loader"
 	c.fact("url", endpoint)
@@ -195,7 +195,7 @@ func (r *Runner) checkModrinth(ctx context.Context, c *check) {
 	}
 }
 
-// Confirms the Mojang version manifest is downloadable
+// Checks reachability of the Mojang version manifest
 func (r *Runner) checkMojang(ctx context.Context, c *check) {
 	base := hub.MojangMeta()
 	manifest := base + "/mc/game/version_manifest_v2.json"
@@ -222,7 +222,7 @@ func (r *Runner) checkMojang(ctx context.Context, c *check) {
 	}
 }
 
-// Confirms the panel host itself can reach ghcr
+// Checks panel host connectivity to ghcr.io
 func (r *Runner) checkGHCR(ctx context.Context, c *check) {
 	res := r.probe(ctx, http.MethodGet, ghcrProbeURL, nil)
 	if res.Err != nil {
@@ -232,7 +232,7 @@ func (r *Runner) checkGHCR(ctx context.Context, c *check) {
 	}
 	c.fact("status", res.Status)
 	c.fact("latency", ms(res.Latency))
-	// Anonymous v2 probes answer 401 with a token challenge
+	// Anonymous v2 requests normally return 401 token challenge
 	if res.Status == http.StatusOK || res.Status == http.StatusUnauthorized {
 		c.pass("ghcr.io reachable from the panel host (%s)", ms(res.Latency))
 		return
@@ -240,7 +240,7 @@ func (r *Runner) checkGHCR(ctx context.Context, c *check) {
 	c.warn("ghcr.io answered HTTP %d", res.Status)
 }
 
-// Confirms the support service answers: bundle uploads, heartbeats, and the reachability relay all go there
+// Checks connectivity to the Discohaus support server
 func (r *Runner) checkSupportServer(ctx context.Context, c *check) {
 	base := hub.SupportBase()
 	c.fact("url", base)

@@ -46,17 +46,17 @@
 	let deleteTarget = $state<Module | null>(null);
 	let deleteOpen = $state(false);
 
-	// Feeds the logs dialog fresh status from polling
+	// Keep logs dialog synced with polled module status
 	let liveSelectedModule = $derived(
 		modules.find((m) => m.id === selectedModule?.id) ?? selectedModule
 	);
 
-	// Panel-owned globals lead the grid
+	// Sort global modules before server-attached modules
 	let sortedModules = $derived(
 		[...modules].sort((a, b) => Number(Boolean(a.serverId)) - Number(Boolean(b.serverId)))
 	);
 
-	// Required template settings a system module still lacks
+	// Returns blocking config validation errors for a system module
 	function setupIssues(module: Module): string[] {
 		const template = templates[module.templateId];
 		if (module.serverId || !template) return [];
@@ -73,9 +73,9 @@
 		return issues;
 	}
 
-	// Auto start is the persisted enable bit for system modules
+	// System modules use autoStart as their enabled flag
 	async function handleToggleSystem(module: Module, enabled: boolean) {
-		// Deny gate would refuse the save, open the fields
+		// Open config dialog when required settings are missing
 		if (enabled && setupIssues(module).length > 0) {
 			notify.info(`${module.name} needs its configuration filled in first`);
 			openEditDialog(module, 'configuration');
@@ -113,14 +113,12 @@
 		});
 	});
 
-	// Polls while the page stays visible
 	$effect(() => {
 		if (!pageVisible) return;
 		const interval = setInterval(() => loadModules(true), 5000);
 		return () => clearInterval(interval);
 	});
 
-	// Refreshes once the page turns visible again
 	function handleVisibilityChange() {
 		pageVisible = document.visibilityState === 'visible';
 		if (pageVisible) loadModules(true);
@@ -129,13 +127,13 @@
 	async function loadModules(silent = false) {
 		try {
 			if (!silent) loading = true;
-			// Empty request fetches modules across all servers
+			// Omitting serverId fetches modules across all servers
 			const response = await rpcClient.module.listModules(
 				{ fullStats: true },
 				silent ? silentCallOptions : undefined
 			);
 			modules = response.modules;
-			// Refetches aliases when ids or statuses change
+			// Refresh aliases only when module IDs or statuses change
 			const key = modules.map((m) => `${m.id}:${m.status}`).join(',');
 			if (key !== aliasKey) {
 				aliasKey = key;
@@ -148,13 +146,13 @@
 		}
 	}
 
-	// Templates carry the config fields system modules are gated on
+	// Load templates to validate required system module settings
 	async function loadTemplates() {
 		try {
 			const response = await rpcClient.module.listModuleTemplates({}, silentCallOptions);
 			templates = Object.fromEntries(response.templates.map((t) => [t.id, t]));
 		} catch {
-			/* Cards fall back to plain enable and disable */
+			// Allow plain toggling if template loading fails
 		}
 	}
 
@@ -166,7 +164,7 @@
 			);
 			aliasValues = { ...aliasValues, [module.id]: response.aliases };
 		} catch {
-			/* Ignore alias lookup errors */
+			// Ignore alias lookup errors
 		}
 	}
 

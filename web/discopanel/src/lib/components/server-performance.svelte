@@ -60,7 +60,7 @@
 		problems.filter((f) => f.severity === PerformanceSeverity.CRITICAL).length
 	);
 
-	// Live status always co-decides, findings alone can go stale
+	// Combine live status with findings to avoid stale health
 	const health = $derived.by(() => {
 		if (criticals > 0) {
 			return {
@@ -139,7 +139,7 @@
 		}
 	}
 
-	// Jumps to the console actions channel at the incident start
+	// Open console actions tab at incident start time
 	function viewLogs(finding: PerformanceFinding) {
 		detailsOpen = false;
 		const target = resolve(

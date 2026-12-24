@@ -11,6 +11,7 @@
 	import PropertyField from '$lib/components/properties/property-field.svelte';
 	import { PropertiesForm, categorySlug } from '$lib/components/properties/properties-form.svelte';
 	import { EmptyState } from '$lib/components/app';
+	import { guardUnsavedChanges } from '$lib/utils/unsaved-guard.svelte';
 
 	interface Props {
 		categories: PropertyCategory[];
@@ -21,6 +22,7 @@
 	let { categories, onSave, saving = false }: Props = $props();
 
 	const form = new PropertiesForm(false);
+	guardUnsavedChanges(() => form.dirty);
 
 	let activeCategory = $state<string>('');
 	let highlighted = $state<string | null>(null);
@@ -28,7 +30,7 @@
 	let searching = $derived(searchQuery.trim().length > 0);
 	let categoryNav = $state<HTMLElement | null>(null);
 
-	// Reprocess whenever the parent hands new categories down
+	// Reprocess when parent updates categories
 	let previousCategories = $state<PropertyCategory[] | undefined>(undefined);
 	$effect(() => {
 		if (categories && categories !== previousCategories) {
@@ -57,7 +59,7 @@
 		);
 	}
 
-	// Search flattens across categories, otherwise show the active one
+	// Flatten all categories during search
 	let visibleGroups = $derived.by(() => {
 		if (searching) {
 			const q = searchQuery.trim().toLowerCase();

@@ -6,7 +6,7 @@ import (
 	"os"
 )
 
-// Reads at most maxBytes from file end, returns full size
+// Reads up to maxBytes from EOF and returns file size
 func readFileTail(path string, maxBytes int64) ([]byte, int64, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -32,7 +32,7 @@ func readFileTail(path string, maxBytes int64) ([]byte, int64, error) {
 	}
 	content := buf[:n]
 
-	// Drops partial first line after mid file start
+	// Drop partial leading line when seeking past file start
 	if offset > 0 {
 		if i := bytes.IndexByte(content, '\n'); i >= 0 {
 			content = content[i+1:]
@@ -41,13 +41,13 @@ func readFileTail(path string, maxBytes int64) ([]byte, int64, error) {
 	return content, info.Size(), nil
 }
 
-// Returns suffix holding the last n newline separated lines
+// Returns slice containing the last n newline-separated lines
 func lastLines(content []byte, n int) []byte {
 	if n <= 0 {
 		return content
 	}
 	end := len(content)
-	// A trailing newline ends the last line, not another
+	// Ignore trailing newline when counting lines from the end
 	if end > 0 && content[end-1] == '\n' {
 		end--
 	}

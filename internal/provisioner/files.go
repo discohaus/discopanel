@@ -12,18 +12,20 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
-
+	"io"
+	"io/fs"
+	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "golang.org/x/image/webp"
 
 	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/netguard"
+	"github.com/discohaus/discopanel/pkg/files"
 	"github.com/discohaus/discopanel/pkg/hub"
-	"github.com/discohaus/discopanel/pkg/indexers"
 	"github.com/discohaus/discopanel/pkg/minecraft"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/discohaus/discopanel/pkg/protometa"
@@ -55,6 +57,13 @@ func (p *Provisioner) applyConfigFiles(ctx context.Context, server *v1.Server, c
 
 // Merges annotated fields and custom pairs into server.properties
 func (p *Provisioner) writeServerProperties(server *v1.Server, cfg *v1.ServerProperties, mcVersion string) error {
+	// Refuse escaping symlinks before reading or writing server properties
+	if _, err := files.ResolveUnder(server.DataPath, "server.properties"); err != nil {
+		return err
+	}
+	if _, err := files.ResolveUnder(server.DataPath, "server.properties.tmp"); err != nil {
+		return err
+	}
 	props := minecraft.PropertiesFile{}
 
 	m := cfg.ProtoReflect()
@@ -67,27 +76,27 @@ func (p *Provisioner) writeServerProperties(server *v1.Server, cfg *v1.ServerPro
 		}
 	}
 
-	// Enforces RCON defaults since panel features depend on it
+	// Enable RCON by default for panel commands
 	if _, ok := props["enable-rcon"]; !ok {
 		props["enable-rcon"] = "true"
 	}
 	if _, ok := props["rcon.port"]; !ok {
 		props["rcon.port"] = "25575"
 	}
-	// Proxied containers bind the port the proxy dials
+	// Set server port to match container binding
 	props["server-port"] = strconv.Itoa(storage.InContainerPort(server))
 
-	// Proxied servers admit transfer joins unless explicitly disabled
+	// Enable transfer joins for proxied servers by default
 	if _, ok := props["accepts-transfers"]; !ok && len(server.ProxyHostnames) > 0 && server.ProxyListenerId != "" {
 		props["accepts-transfers"] = "true"
 	}
 
-	// Waking from autopause trips the watchdog, disable it
+	// Disable watchdog when autopause is enabled
 	if _, ok := props["max-tick-time"]; !ok && boolVal(cfg.EnableAutopause) {
 		props["max-tick-time"] = "-1"
 	}
 
-	// Sets management server defaults, loopback only, secret persists
+	// Configure loopback-only management server with persistent secret
 	agentEnabled := cfg == nil || cfg.EnableAgent == nil || *cfg.EnableAgent
 	if minecraft.SupportsManagementProtocol(mcVersion) {
 		if agentEnabled {
@@ -105,19 +114,19 @@ func (p *Provisioner) writeServerProperties(server *v1.Server, cfg *v1.ServerPro
 			props["management-server-allowed-origins"] = "http://127.0.0.1"
 			props["management-server-secret"] = secret
 		} else {
-			// The merge preserves old keys, disabling must be explicit
+			// Explicitly disable management server when agent is off
 			props["management-server-enabled"] = "false"
 		}
 	}
 
-	// Extra raw pairs
+	// Apply custom raw server.properties overrides
 	for _, line := range strings.Split(strVal(cfg.CustomServerProperties), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if k, v, ok := strings.Cut(line, "="); ok {
-			// The managed port never yields to a raw pair
+			// Prevent custom overrides from changing managed server-port
 			if k = strings.TrimSpace(k); k != "server-port" {
 				props[k] = strings.TrimSpace(v)
 			}
@@ -133,7 +142,7 @@ func (p *Provisioner) writeServerProperties(server *v1.Server, cfg *v1.ServerPro
 	return minecraft.SavePropertiesFile(server.DataPath, props)
 }
 
-// Picks a management port that avoids game and RCON binds
+// Picks unused management port avoiding game and RCON ports
 func pickManagementPort(props minecraft.PropertiesFile) int {
 	taken := map[string]bool{
 		props["server-port"]: true,
@@ -148,7 +157,7 @@ func pickManagementPort(props minecraft.PropertiesFile) int {
 	return 25590
 }
 
-// Matches Mojang's allowed secret characters
+// Allowed characters for Mojang management server secrets
 const managementSecretAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 // Generates the 40-character bearer secret for management server
@@ -177,10 +186,10 @@ func escapeUnicodeProperties(s string) string {
 	return b.String()
 }
 
-// Writes eula.txt, Ensure gates acceptance before install
+// Writes accepted eula.txt after Ensure verifies EULA acceptance
 func (p *Provisioner) writeEULA(server *v1.Server) error {
 	content := "# Accepted via DiscoPanel\neula=true\n"
-	return os.WriteFile(filepath.Join(server.DataPath, "eula.txt"), []byte(content), 0644)
+	return files.WriteFileUnder(server.DataPath, "eula.txt", []byte(content), 0644)
 }
 
 // Downloads and converts the configured icon to 64x64 PNG
@@ -189,45 +198,73 @@ func (p *Provisioner) writeServerIcon(ctx context.Context, server *v1.Server, cf
 	if iconURL == "" {
 		return nil
 	}
-	iconPath := filepath.Join(server.DataPath, "server-icon.png")
-	if fileExists(iconPath) && !boolVal(cfg.OverrideIcon) {
-		return nil
+	if !boolVal(cfg.OverrideIcon) {
+		if f, _, err := files.OpenFileUnder(server.DataPath, "server-icon.png"); err == nil {
+			f.Close()
+			return nil
+		}
 	}
 
 	iconPNG, err := FetchServerIcon(ctx, p.cfg.Server.UserAgent, iconURL)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(iconPath, iconPNG, 0644)
+	return files.WriteFileUnder(server.DataPath, "server-icon.png", iconPNG, 0644)
 }
 
-// Largest icon source accepted, uploaded or downloaded
+// Maximum allowed source icon size in bytes
 const MaxIconBytes = 4 << 20
 
-// Most source pixels decoded for an icon, 16 megapixels
+// Maximum decoded pixel count for server icons
 const MaxIconPixels = 16 << 20
 
-// Downloads any common image into 64x64 PNG bytes
+// Guarded HTTP client for fetching server icons
+var iconClient = &http.Client{
+	Timeout:   15 * time.Second,
+	Transport: netguard.NewTransport(false),
+}
+
+// Downloads and converts an image to 64x64 PNG
 func FetchServerIcon(ctx context.Context, userAgent, iconURL string) ([]byte, error) {
-	host := "icon"
-	if u, err := url.Parse(iconURL); err == nil && u.Host != "" {
-		host = u.Host
+	u, err := url.Parse(strings.TrimSpace(iconURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("icon URL must use http or https")
 	}
-	// Oversized icons fail inside the fetch before any buffering
-	body, err := indexers.NewHTTPClient(host, userAgent, nil).DoBytesLimit(ctx, iconURL, MaxIconBytes)
-	var tooLarge *indexers.IndexerError
-	if errors.As(err, &tooLarge) && tooLarge.Kind == indexers.ErrTooLarge {
-		return nil, fmt.Errorf("icon is larger than %d MB", MaxIconBytes>>20)
-	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
+	}
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+
+	resp, err := iconClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("icon download failed with status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > MaxIconBytes {
+		return nil, fmt.Errorf("icon is larger than %d MB", MaxIconBytes>>20)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxIconBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > MaxIconBytes {
+		return nil, fmt.Errorf("icon is larger than %d MB", MaxIconBytes>>20)
 	}
 	return ConvertServerIcon(body)
 }
 
-// Decodes any common image into 64x64 PNG bytes
+// Decodes and resizes an image to 64x64 PNG
 func ConvertServerIcon(data []byte) ([]byte, error) {
-	// Header dimensions gate the decode so tiny files cannot balloon
+	// Check image dimensions before decode to block image bombs
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("unsupported icon image: %w", err)
@@ -265,7 +302,7 @@ func scaleTo64(src image.Image) image.Image {
 	return dst
 }
 
-// A single ops.json or whitelist.json record
+// Single ops.json or whitelist.json player entry
 type playerEntry struct {
 	UUID                string `json:"uuid"`
 	Name                string `json:"name"`
@@ -276,18 +313,29 @@ type playerEntry struct {
 // Resolves names to UUIDs and merges into list file
 func (p *Provisioner) writePlayerListFile(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, filename, list string, isOps bool, overwrite bool) error {
 	names := splitList(list)
-	path := filepath.Join(server.DataPath, filename)
 	if len(names) == 0 && !overwrite {
 		return nil
 	}
 
 	entries := []playerEntry{}
 	if !overwrite {
-		if data, err := os.ReadFile(path); err == nil {
-			// Corrupt lists must not silently drop existing entries
+		f, info, err := files.OpenFileUnder(server.DataPath, filename)
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				f.Close()
+				return fmt.Errorf("existing %s is not a regular file", filename)
+			}
+			data, rerr := io.ReadAll(io.LimitReader(f, 10<<20))
+			f.Close()
+			if rerr != nil {
+				return rerr
+			}
+			// Fail instead of overwriting corrupt player list JSON
 			if err := json.Unmarshal(data, &entries); err != nil {
 				return fmt.Errorf("existing %s is not valid JSON, fix or remove it: %w", filename, err)
 			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 	}
 
@@ -324,7 +372,7 @@ func (p *Provisioner) writePlayerListFile(ctx context.Context, server *v1.Server
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return files.WriteFileUnder(server.DataPath, filename, data, 0644)
 }
 
 func isUUID(s string) bool {
@@ -367,7 +415,7 @@ func (p *Provisioner) resolvePlayerUUID(ctx context.Context, name string, online
 	return fmt.Sprintf("%s-%s-%s-%s-%s", id[0:8], id[8:12], id[12:16], id[16:20], id[20:32]), nil
 }
 
-// Derives the offline-mode v3 UUID from OfflinePlayer prefix and name
+// Computes offline-mode v3 UUID from player username
 func offlineUUID(name string) string {
 	sum := md5.Sum([]byte("OfflinePlayer:" + name))
 	sum[6] = (sum[6] & 0x0f) | 0x30 // Version 3

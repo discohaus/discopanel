@@ -7,7 +7,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers/modrinth"
 )
 
-// Resolves a mod file url, CDN guess covers withheld urls
+// Resolves CurseForge file download URL with CDN fallback
 func (p *Provisioner) resolveModFileURL(ctx context.Context, client *fuego.Client, modID int, file *fuego.File) (string, error) {
 	return client.ResolveDownloadURL(ctx, modID, file)
 }
@@ -24,7 +24,7 @@ func primaryFile(version *modrinth.Version) *modrinth.File {
 	return nil
 }
 
-// Strongest available Modrinth hash for verification
+// Returns strongest available checksum from Modrinth hashes
 func mrChecksum(h modrinth.Hashes) *checksum {
 	if h.SHA512 != "" {
 		return &checksum{algo: "sha512", value: h.SHA512}
@@ -35,7 +35,7 @@ func mrChecksum(h modrinth.Hashes) *checksum {
 	return nil
 }
 
-// Strongest available mrpack hash for verification
+// Returns strongest available checksum from mrpack hashes
 func mrpackChecksum(hashes map[string]string) *checksum {
 	if v := hashes["sha512"]; v != "" {
 		return &checksum{algo: "sha512", value: v}

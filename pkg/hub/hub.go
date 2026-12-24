@@ -1,6 +1,4 @@
-// Package hub is the panel's one door to the discohaus hub: the support
-// service, the upstream index, the install id every hub request carries,
-// and the tenant token a hosted panel presents on its heartbeat.
+// Configures discohaus hub endpoints, auth, and HTTP transport
 package hub
 
 import (
@@ -13,35 +11,34 @@ import (
 	"time"
 )
 
-// Header every request to a hub host carries
+// Header carrying the install ID on hub requests
 const InstallIDHeader = "x-discohaus-install"
 
-// Authorization scheme a hosted panel presents on its heartbeat
+// Authorization scheme used for hosted panel heartbeats
 const TenantAuthScheme = "Tenant"
 
-// Where the hub lives when nothing overrides it
+// Default hub service base URLs
 const (
 	DefaultSupportBase = "https://support.discohaus.app"
 	DefaultIndexBase   = "https://index.discohaus.app"
 )
 
-// Every hub request shares this budget
+// Default timeout for hub RPC requests
 const requestTimeout = 20 * time.Second
 
-// Returned when a request to a hub host is attempted before Configure ran
+// Returned when calling hub hosts before Configure runs
 var ErrNotConfigured = errors.New("hub: install id not configured")
 
-// Where the hub is and who this panel is
+// Process-wide hub endpoints and credentials
 type Settings struct {
 	SupportBase string
 	IndexBase   string
-	// Route the upstreams through the index instead of their own hosts
+	// Route upstream requests through the index proxy
 	IndexEnabled bool
 	InstallID    string
 	TenantToken  string
 }
 
-// Parsed settings the accessors read
 type state struct {
 	support     *url.URL
 	index       *url.URL
@@ -56,7 +53,7 @@ func init() {
 	current.Store(mustState(Settings{SupportBase: DefaultSupportBase, IndexBase: DefaultIndexBase}))
 }
 
-// Parses a base, refusing anything that is not an http origin
+// Parses and validates an HTTP origin URL
 func parseBase(name, raw string) (*url.URL, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
@@ -106,7 +103,7 @@ func mustState(s Settings) *state {
 	return st
 }
 
-// Installs the process wide hub settings, validating every base
+// Validates and stores process-wide hub settings
 func Configure(s Settings) error {
 	st, err := newState(s)
 	if err != nil {
@@ -116,42 +113,41 @@ func Configure(s Settings) error {
 	return nil
 }
 
-// Support service origin, no trailing slash
+// Returns the configured support service base URL
 func SupportBase() string {
 	return current.Load().support.String()
 }
 
-// Upstream index origin, no trailing slash
+// Returns the configured upstream index base URL
 func IndexBase() string {
 	return current.Load().index.String()
 }
 
-// True when upstreams are routed through the index
+// Reports whether upstream requests route through the index
 func IndexEnabled() bool {
 	return current.Load().indexOn
 }
 
-// This install's id, empty until Configure ran with one
+// Returns the configured install ID
 func InstallID() string {
 	return current.Load().installID
 }
 
-// True on a discohaus managed panel, one holding a tenant token
+// Reports whether this panel has a hosted tenant token
 func Hosted() bool {
 	return current.Load().tenantToken != ""
 }
 
-// Host of the support service
+// Returns the support service hostname
 func SupportHost() string {
 	return current.Load().support.Host
 }
 
-// Host of the upstream index
+// Returns the upstream index hostname
 func IndexHost() string {
 	return current.Load().index.Host
 }
 
-// True when the url points at the support service or the index
 func (st *state) isHubHost(u *url.URL) bool {
 	if u == nil {
 		return false
@@ -160,18 +156,16 @@ func (st *state) isHubHost(u *url.URL) bool {
 	return host == strings.ToLower(st.support.Host) || host == strings.ToLower(st.index.Host)
 }
 
-// True when the url points at the support service or the index
+// Reports whether u targets a configured hub host
 func IsHubURL(u *url.URL) bool {
 	return current.Load().isHubHost(u)
 }
 
-// Adds the install id to every request bound for a hub host
 type transport struct {
 	base http.RoundTripper
 }
 
-// Wraps a transport so hub hosts receive the install id header
-// A nil base uses http.DefaultTransport
+// Wraps a transport to attach hub install ID headers
 func Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -192,10 +186,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(out)
 }
 
-// An http client whose requests to hub hosts carry the install id
+// Creates an HTTP client with hub install ID transport
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: Transport(nil)}
 }
 
-// Client every hub rpc goes through
+// Shared HTTP client for hub RPC calls
 var rpcClient = NewHTTPClient(requestTimeout)

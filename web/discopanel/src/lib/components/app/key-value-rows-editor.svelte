@@ -27,7 +27,7 @@
 		valuePlaceholder?: string;
 		entryLabel?: string;
 		disabled?: boolean;
-		// Fires with the key on key edits only
+		// Passes changed key only when a key is edited
 		onrowchange?: (changedKey?: string) => void;
 	} = $props();
 

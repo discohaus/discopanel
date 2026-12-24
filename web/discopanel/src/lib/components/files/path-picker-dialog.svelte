@@ -63,7 +63,7 @@
 	let activeRoot = $derived(resolvedRoots.find((r) => r.id === activeRootId));
 	let visibleRows = $derived(flattenTree(entries, { expanded, dirsOnly: mode === 'dir' }));
 
-	// Open alone triggers the reload, roots read untracked
+	// Reload only when opened without tracking roots
 	$effect(() => {
 		if (!open) return;
 		untrack(() => {
@@ -71,7 +71,6 @@
 		});
 	});
 
-	// Resolves roots and loads the first one
 	async function initialize() {
 		loading = true;
 		resolvedRoots = [];
@@ -157,12 +156,12 @@
 		}
 	}
 
-	// Runtime browse anchor for absolute path roots
+	// Base directory for absolute path roots
 	function base(): string {
 		return absBase || activeRoot?.resolvedPath || '/';
 	}
 
-	// Indent depth relative to the active root
+	// Tree indent depth relative to active root
 	function displayDepth(node: FileInfo): number {
 		if (activeRoot?.backend === 'server') return fileDepth(node);
 		const b = base();
@@ -170,7 +169,7 @@
 		return fileDepth(node) - baseDepth;
 	}
 
-	// Field value for one picked node path
+	// Format picked path for the target input field
 	function emitFor(path: string): string {
 		const root = activeRoot;
 		if (!root) return path;

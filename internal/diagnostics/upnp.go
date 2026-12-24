@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// SSDP multicast target and gateway device types
+// SSDP discovery constants and HTTP timeout
 const (
 	ssdpAddr        = "239.255.255.250:1900"
 	ssdpSearchIGD   = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
@@ -21,7 +21,7 @@ const (
 	upnpHTTPTimeout = 2 * time.Second
 )
 
-// Device description subset naming WAN connection services
+// Subset of UPnP XML description for WAN services
 type upnpRoot struct {
 	Device upnpDevice `xml:"device"`
 }
@@ -36,7 +36,7 @@ type upnpService struct {
 	ControlURL  string `xml:"controlURL"`
 }
 
-// Asks the router for its WAN address through UPnP IGD
+// Queries router external WAN IP via UPnP IGD
 func upnpExternalIP(ctx context.Context) (string, error) {
 	location, err := ssdpDiscover(ctx)
 	if err != nil {
@@ -63,7 +63,7 @@ func upnpExternalIP(ctx context.Context) (string, error) {
 	return soapExternalIP(ctx, client, control, serviceType)
 }
 
-// Multicasts an M-SEARCH and returns the first LOCATION
+// Sends SSDP M-SEARCH and returns first gateway description URL
 func ssdpDiscover(ctx context.Context) (string, error) {
 	conn, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
@@ -99,7 +99,7 @@ func ssdpDiscover(ctx context.Context) (string, error) {
 	}
 }
 
-// LOCATION header from one SSDP response
+// Extracts LOCATION header from an SSDP response
 func ssdpLocation(resp string) string {
 	for _, line := range strings.Split(resp, "\n") {
 		k, v, ok := strings.Cut(line, ":")
@@ -111,7 +111,7 @@ func ssdpLocation(resp string) string {
 	return ""
 }
 
-// Control url of the WAN IP or PPP connection service
+// Resolves WAN service SOAP control URL from UPnP XML
 func wanControlURL(location string, body []byte) (string, string, error) {
 	var root upnpRoot
 	if err := xml.Unmarshal(body, &root); err != nil {
@@ -132,7 +132,7 @@ func wanControlURL(location string, body []byte) (string, string, error) {
 	return base.ResolveReference(ref).String(), svc.ServiceType, nil
 }
 
-// Depth first search for a WAN connection service
+// Searches UPnP device tree for WAN connection service
 func findWANService(d upnpDevice) *upnpService {
 	for i := range d.Services {
 		t := d.Services[i].ServiceType
@@ -148,7 +148,7 @@ func findWANService(d upnpDevice) *upnpService {
 	return nil
 }
 
-// Calls GetExternalIPAddress on the WAN service
+// Calls UPnP GetExternalIPAddress SOAP action
 func soapExternalIP(ctx context.Context, client *http.Client, control, serviceType string) (string, error) {
 	body := `<?xml version="1.0"?>` +
 		`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">` +
@@ -175,7 +175,7 @@ func soapExternalIP(ctx context.Context, client *http.Client, control, serviceTy
 	return ip, nil
 }
 
-// Pulls NewExternalIPAddress out of a soap reply
+// Extracts NewExternalIPAddress value from SOAP XML response
 func extractExternalIP(raw []byte) string {
 	s := string(raw)
 	start := strings.Index(s, "<NewExternalIPAddress>")

@@ -1,4 +1,4 @@
-// Command mcprotogen derives hub wire tables from official Minecraft jars
+// Generates hub protocol tables from official Minecraft jars
 package main
 
 import (
@@ -57,14 +57,14 @@ func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, time.Now().Format("15:04:05")+" "+format+"\n", args...)
 }
 
-// One manifest release with its resolved protocol number
+// Manifest release paired with its resolved protocol number
 type resolved struct {
 	entry    manifestEntry
 	meta     *versionMeta
 	protocol int32
 }
 
-// Generates one table file per protocol for the requested versions
+// Generates JSON protocol table files for requested versions
 func runGen(args []string) error {
 	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
 	since := fs.String("since", "", "every release from this version onward")
@@ -157,7 +157,7 @@ func runGen(args []string) error {
 	return nil
 }
 
-// Appends names not already present, keeping existing order
+// Appends missing version names while preserving existing order
 func mergeVersions(have, add []string) []string {
 	out := append([]string{}, have...)
 	for _, name := range add {
@@ -175,7 +175,7 @@ func mergeVersions(have, add []string) []string {
 	return out
 }
 
-// Builds one protocol document from a jar and a live vanilla server
+// Builds protocol data from datagen reports and live capture
 func generate(ctx context.Context, javaBin, cache string, r resolved) (*mcdata.Protocol, error) {
 	major, err := javaMajor(javaBin)
 	if err != nil {

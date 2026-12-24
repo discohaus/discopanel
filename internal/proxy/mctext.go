@@ -10,7 +10,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/minecraft"
 )
 
-// Paint pools for every mood the proxy speaks in
+// Color gradient palettes for Minecraft status and kick text
 var (
 	inkGhost = []minecraft.RGB{minecraft.Hex("#8e8ea6"), minecraft.Hex("#d8d8e8")}
 	inkDream = []minecraft.RGB{minecraft.Hex("#7fb8ff"), minecraft.Hex("#c77dff")}
@@ -23,7 +23,7 @@ var (
 	}
 )
 
-// Solo swatches shared across the screens
+// Shared RGB colors for proxy screens
 var (
 	inkGray  = minecraft.Hex("#aaaaaa")
 	inkMuted = minecraft.Hex("#8e8ea6")
@@ -31,10 +31,10 @@ var (
 	inkWhite = minecraft.Hex("#ffffff")
 )
 
-// Zero uuid carried by hover sample entries
+// Placeholder UUID used in status hover lines
 const sampleUUID = "00000000-0000-0000-0000-000000000000"
 
-// Splash lines for addresses nothing lives at
+// Random subtitles shown for unknown hostnames
 var emptySplashes = []string{
 	"empty as a looted chest",
 	"\"hmm\" - upset villager",
@@ -42,7 +42,7 @@ var emptySplashes = []string{
 	"echo... echo... echo...",
 }
 
-// Splash lines while a woken server loads
+// Random subtitles shown while starting a server
 var wakeChores = []string{
 	"herding the chickens",
 	"untangling the redstone",
@@ -52,12 +52,12 @@ var wakeChores = []string{
 	"convincing the endermen to chill",
 }
 
-// Picks one random line from a pool
+// Picks a random string from a slice
 func pick(pool []string) string {
 	return pool[rand.IntN(len(pool))]
 }
 
-// Rotates brand colors a step every refresh
+// Rotates brand gradient colors on each status refresh
 func discoSpin() []minecraft.RGB {
 	step := int(time.Now().UnixMilli()/400) % len(inkParty)
 	out := make([]minecraft.RGB, 0, len(inkParty)+1)
@@ -66,7 +66,7 @@ func discoSpin() []minecraft.RGB {
 	return append(out, inkParty[step])
 }
 
-// Paints the wordmark, mono disco then green panel
+// Renders the DiscoPanel brand text spans
 func brandSpans() []minecraft.Span {
 	return []minecraft.Span{
 		minecraft.Fade("disco", minecraft.Hex("#f8f8ff"), minecraft.Hex("#d9d9e8")),
@@ -74,7 +74,7 @@ func brandSpans() []minecraft.Span {
 	}
 }
 
-// Builds a sparkle divider with rotating colors
+// Renders a colored divider line for kick screens
 func sparkleRow() []minecraft.Span {
 	spin := discoSpin()
 	return []minecraft.Span{
@@ -84,12 +84,12 @@ func sparkleRow() []minecraft.Span {
 	}
 }
 
-// Paints a bold gradient headline for kicks
+// Renders a bold gradient title span
 func headline(text string, stops []minecraft.RGB) minecraft.Span {
 	return minecraft.Span{Text: text, Stops: stops, Bold: true}
 }
 
-// Frames kick lines between sparkle rows
+// Wraps disconnect message lines with dividers
 func poster(spans ...minecraft.Span) minecraft.Text {
 	t := minecraft.Text{}
 	t = append(t, sparkleRow()...)
@@ -99,7 +99,7 @@ func poster(spans ...minecraft.Span) minecraft.Text {
 	return append(t, sparkleRow()...)
 }
 
-// Prebuilt synthetic status answer for one ping
+// Synthetic status ping response payload
 type synthStatus struct {
 	desc       any
 	version    string
@@ -109,7 +109,7 @@ type synthStatus struct {
 	sample     []string
 }
 
-// Status card for addresses nothing lives at
+// Builds status response for unmatched hostnames
 func statusUnknownHost(hostname string, protocol int) synthStatus {
 	line := minecraft.Text{
 		minecraft.Fade("✧ ", discoSpin()...),
@@ -133,7 +133,7 @@ func statusUnknownHost(hostname string, protocol int) synthStatus {
 	}
 }
 
-// Status card for a paused sleeping server
+// Builds status response for a sleeping server
 func statusSleeping(motd string, maxPlayers int, favicon string) synthStatus {
 	return synthStatus{
 		desc:       motd,
@@ -147,7 +147,7 @@ func statusSleeping(motd string, maxPlayers int, favicon string) synthStatus {
 	}
 }
 
-// Status card for a stopped server
+// Builds status response for an offline server
 func statusOffline(route Route) synthStatus {
 	sample := []string{
 		"§7this server is offline",
@@ -168,7 +168,7 @@ func statusOffline(route Route) synthStatus {
 	}
 }
 
-// Status card for a booting server
+// Builds status response for a starting server
 func statusStarting(route Route) synthStatus {
 	return synthStatus{
 		desc:       route.Motd,
@@ -182,7 +182,7 @@ func statusStarting(route Route) synthStatus {
 	}
 }
 
-// Kick screen for addresses nothing lives at
+// Builds disconnect screen for unmatched hostnames
 func kickUnknownHost(hostname string) minecraft.Text {
 	spans := []minecraft.Span{
 		headline("you found an empty server", inkGhost),
@@ -200,7 +200,7 @@ func kickUnknownHost(hostname string) minecraft.Text {
 	return poster(spans...)
 }
 
-// Kick screen when a sleeping server stays asleep
+// Builds disconnect screen when waking a server fails
 func kickWakeFailed() minecraft.Text {
 	return poster(
 		headline("the server is waking up", inkDream),
@@ -209,7 +209,7 @@ func kickWakeFailed() minecraft.Text {
 	)
 }
 
-// Kick screen for a server left switched off
+// Builds disconnect screen for an offline server
 func kickOffline() minecraft.Text {
 	spans := []minecraft.Span{
 		headline("this server is offline", inkGhost),
@@ -220,7 +220,7 @@ func kickOffline() minecraft.Text {
 	return poster(spans...)
 }
 
-// Kick screen after a login boots the server
+// Builds disconnect screen after triggering server startup
 func kickStarted() minecraft.Text {
 	return poster(
 		headline("the server is starting now", inkSpark),
@@ -231,7 +231,7 @@ func kickStarted() minecraft.Text {
 	)
 }
 
-// Kick screen when the cold start fails
+// Builds disconnect screen when server startup fails
 func kickStartFailed() minecraft.Text {
 	spans := []minecraft.Span{
 		headline("the server couldn't start", inkAlarm),
@@ -243,7 +243,7 @@ func kickStartFailed() minecraft.Text {
 	return poster(spans...)
 }
 
-// Kick screen while the container still boots
+// Builds disconnect screen while server is starting
 func kickStillStarting() minecraft.Text {
 	return poster(
 		headline("the server is still starting", inkEmber),
@@ -252,7 +252,7 @@ func kickStillStarting() minecraft.Text {
 	)
 }
 
-// Kick screen for a route missing its backend
+// Builds disconnect screen when backend is unreachable
 func kickUnreachable() minecraft.Text {
 	return poster(
 		headline("this server isn't reachable right now", inkAlarm),
@@ -261,7 +261,7 @@ func kickUnreachable() minecraft.Text {
 	)
 }
 
-// Kick screen when identity checks fall through
+// Builds disconnect screen when Mojang authentication fails
 func kickAuthFailed() minecraft.Text {
 	return poster(
 		headline("we couldn't verify your account", inkAlarm),
@@ -270,8 +270,7 @@ func kickAuthFailed() minecraft.Text {
 	)
 }
 
-// Kick screen naming the versions the lobby speaks
-// Newer clients hear the newest version the panel knows
+// Builds disconnect screen listing supported lobby Minecraft versions
 func kickHubVersion(protocol int32) minecraft.Text {
 	newest := family.NewestProtocol()
 	if protocol > newest {
@@ -294,7 +293,7 @@ func kickHubVersion(protocol int32) minecraft.Text {
 	)
 }
 
-// Kick screen when the lobby is at capacity
+// Builds disconnect screen when the lobby is full
 func kickHubFull() minecraft.Text {
 	return poster(
 		headline("the lobby is full right now", inkEmber),
@@ -303,7 +302,7 @@ func kickHubFull() minecraft.Text {
 	)
 }
 
-// Kick screen when the world speaks another version
+// Builds disconnect screen for Minecraft version mismatch
 func kickVersionMismatch(version string) minecraft.Text {
 	return poster(
 		headline("this world runs minecraft "+version, inkEmber),
@@ -312,7 +311,7 @@ func kickVersionMismatch(version string) minecraft.Text {
 	)
 }
 
-// Kick screen while the backend ignores our dial
+// Builds disconnect screen when backend refuses connections
 func kickNotAccepting() minecraft.Text {
 	return poster(
 		headline("the server isn't accepting connections yet", inkEmber),

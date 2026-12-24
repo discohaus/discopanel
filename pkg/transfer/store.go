@@ -1,4 +1,4 @@
-// Package transfer manages chunked upload and download sessions
+// Manages chunked upload and temporary download transfer sessions
 package transfer
 
 import (
@@ -18,7 +18,7 @@ var (
 	ErrFileTooLarge     = errors.New("file exceeds maximum allowed size")
 )
 
-// Constraint for sessions the store can expire
+// Interface for transfer sessions that expire after a deadline
 type expirable interface {
 	expiry() time.Time
 }
@@ -108,7 +108,7 @@ func (s *store[S]) cleanupExpired() {
 	}
 }
 
-// Stops the loop and releases every session
+// Stops cleanup loop and releases all active sessions
 func (s *store[S]) stop() {
 	close(s.stopCh)
 	s.mu.Lock()

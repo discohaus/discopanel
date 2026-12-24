@@ -1,4 +1,4 @@
-// Package session runs minecraft login state machines
+// Runs Minecraft server login encryption and authentication
 package session
 
 import (
@@ -15,7 +15,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/packet"
 )
 
-// Login state packet ids, stable across versions
+// Login state packet IDs
 const (
 	loginDisconnectID      = 0x00
 	encryptionRequestID    = 0x01
@@ -27,19 +27,19 @@ const (
 	maxEncryptionFrameSize = 4096
 )
 
-// Last protocol using short prefixed crypto arrays
+// Last protocol using 16-bit prefixed encryption byte arrays
 const shortArrayProtocolMax = 5
 
-// Protocols accepting salt signatures over verify tokens
+// Protocols allowing salt signatures instead of verify tokens
 const (
 	saltSignatureProtocolMin = 759
 	saltSignatureProtocolMax = 760
 )
 
-// First protocol carrying the authenticate flag
+// First protocol sending the encryption authenticate flag
 const authenticateFlagProtocol = 766
 
-// Shared keypair and settings for lobby logins
+// Shared RSA keypair and auth settings for logins
 type ServerAuth struct {
 	Key         *rsa.PrivateKey
 	PublicDER   []byte
@@ -47,7 +47,7 @@ type ServerAuth struct {
 	SessionBase string
 }
 
-// Generates the keypair vanilla sized at 1024 bits
+// Generates a 1024-bit RSA keypair matching vanilla
 func NewServerAuth(online bool) (*ServerAuth, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
@@ -60,7 +60,7 @@ func NewServerAuth(online bool) (*ServerAuth, error) {
 	return &ServerAuth{Key: key, PublicDER: der, Online: online}, nil
 }
 
-// Streams and identity settled by one login
+// Authenticated player identity and encrypted connection streams
 type AuthResult struct {
 	Name    string
 	Profile *mojang.Profile
@@ -69,7 +69,7 @@ type AuthResult struct {
 	W       io.Writer
 }
 
-// Runs the server side encryption dance and session check
+// Performs encryption handshake and Mojang session verification
 func (a *ServerAuth) Authenticate(ctx context.Context, r io.Reader, w io.Writer, protocol int32, ls *mcproto.LoginStart) (*AuthResult, error) {
 	if !a.Online {
 		return &AuthResult{Name: ls.Name, R: r, W: w}, nil
@@ -101,14 +101,14 @@ func (a *ServerAuth) Authenticate(ctx context.Context, r io.Reader, w io.Writer,
 	hash := mojang.Digest("", secret, a.PublicDER)
 	profile, err := mojang.HasJoined(ctx, a.SessionBase, ls.Name, hash)
 	if err != nil {
-		// Kick rides the fresh cipher the client expects
+		// Return encrypted streams so caller can send disconnect
 		return &AuthResult{Name: ls.Name, Secret: secret, R: cr, W: cw}, err
 	}
 
 	return &AuthResult{Name: profile.Name, Profile: profile, Secret: secret, R: cr, W: cw}, nil
 }
 
-// Builds the encryption request for one protocol
+// Writes version-appropriate encryption request packet
 func (a *ServerAuth) writeEncryptionRequest(w io.Writer, protocol int32, token []byte) error {
 	var body bytes.Buffer
 	if err := mcproto.WriteVarInt(&body, encryptionRequestID); err != nil {
@@ -135,7 +135,7 @@ func (a *ServerAuth) writeEncryptionRequest(w io.Writer, protocol int32, token [
 	return packet.WriteFrame(w, body.Bytes())
 }
 
-// Reads the response and recovers the shared secret
+// Reads encryption response and decrypts shared secret
 func (a *ServerAuth) readEncryptionResponse(r io.Reader, protocol int32, token []byte) ([]byte, error) {
 	frame, err := packet.ReadFrame(r)
 	if err != nil {
@@ -174,7 +174,7 @@ func (a *ServerAuth) readEncryptionResponse(r io.Reader, protocol int32, token [
 				return nil, err
 			}
 		}
-		// Salt signature identity still proven by session check
+		// Session check still verifies identity for salt signatures
 	} else {
 		if encToken, err = readBytes(buf); err != nil {
 			return nil, err

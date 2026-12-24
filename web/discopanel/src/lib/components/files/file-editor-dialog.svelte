@@ -20,7 +20,7 @@
 	import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
 	import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 
-	// Registers global monaco workers once
+	// Register global Monaco workers once
 	if (!self.MonacoEnvironment) {
 		self.MonacoEnvironment = {
 			getWorker(_, label: string) {
@@ -65,7 +65,6 @@
 	let resizeObserver = $state<ResizeObserver | null>(null);
 	let contentLoaded = $state(false);
 
-	// Loads file content when dialog opens
 	$effect(() => {
 		if (open && file && !file.isDir && file.path !== loadedFilePath) {
 			loadedFilePath = file.path;
@@ -73,7 +72,6 @@
 		}
 	});
 
-	// Resets state when dialog closes
 	$effect(() => {
 		if (!open) {
 			content = '';
@@ -94,14 +92,12 @@
 		}
 	});
 
-	// Creates editor once content arrives
 	$effect(() => {
 		if (open && editorContainer && contentLoaded && !editor && !loading) {
 			createEditor();
 		}
 	});
 
-	// Disposes editor on unmount
 	$effect(() => {
 		return () => {
 			if (editor) {
@@ -151,7 +147,6 @@
 		}
 	}
 
-	// Prompts for dirty buffers before closing
 	function requestClose() {
 		if (isDirty) {
 			showDiscardConfirm = true;
@@ -163,7 +158,7 @@
 	function createEditor() {
 		if (!editorContainer) return;
 
-		// Files over 100KB get reduced features
+		// Disable heavy editor features for files over 100KB
 		isLargeFile = content.length > 100000;
 
 		editor = monaco.editor.create(editorContainer, {
@@ -195,18 +190,16 @@
 			quickSuggestions: !isLargeFile
 		});
 
-		// Relayouts manually for performance
+		// Resize editor via ResizeObserver instead of automaticLayout
 		resizeObserver = new ResizeObserver(() => {
 			editor?.layout();
 		});
 		resizeObserver.observe(editorContainer);
 
-		// Binds save shortcut
 		editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
 			handleSave();
 		});
 
-		// Syncs buffer into state
 		editor.onDidChangeModelContent(() => {
 			if (editor) {
 				content = editor.getValue();

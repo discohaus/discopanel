@@ -17,14 +17,14 @@
 	let open = $state(false);
 	let now = $state(Date.now());
 
-	// Relative times tick only while events exist
+	// Refresh relative timestamps only while events exist
 	$effect(() => {
 		if (!current) return;
 		const timer = setInterval(() => (now = Date.now()), 5000);
 		return () => clearInterval(timer);
 	});
 
-	// Opening history counts as seeing every error
+	// Mark errors as seen when opening history
 	$effect(() => {
 		if (open) activity.markSeen();
 	});

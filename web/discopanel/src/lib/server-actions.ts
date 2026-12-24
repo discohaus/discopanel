@@ -35,6 +35,6 @@ export async function runServerAction(
 		notify.success(`${ACTION_VERBS[action]} ${server.name}...`);
 		await refetch();
 	} catch {
-		// Interceptor already toasts the failure
+		// RPC interceptor already shows the error
 	}
 }

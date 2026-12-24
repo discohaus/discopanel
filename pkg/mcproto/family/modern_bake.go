@@ -15,16 +15,16 @@ const (
 	modernSections = 24
 )
 
-// Light sections pad the world by two
+// Light sections include one extra above and below world
 const modernLightSections = modernSections + 2
 
-// Heightmap entries fit this world in nine bits
+// Bits per heightmap entry for 384-block world height
 const modernHeightBits = 9
 
-// First group storing sign lines as plain nbt text
+// First protocol storing sign text as raw NBT strings
 const modernSNBTFloor = 770
 
-// Bakes framed modern chunk packets for the hub
+// Encodes chunk packets for all chunks in the grid
 func bakeModern(grid *Grid, protocol int32) ([][]byte, error) {
 	ids := ModernIDsFor(protocol)
 	if ids == nil {
@@ -55,7 +55,7 @@ func bakeModern(grid *Grid, protocol int32) ([][]byte, error) {
 	return frames, nil
 }
 
-// Bakes one chunk with light and block entities
+// Encodes a 1.18+ chunk packet with light and entities
 func bakeModernChunk(grid *Grid, protocol int32, ids *ModernIDs, cx, cz int) ([]byte, error) {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, mcproto.VarInt(ids.ChunkData))
@@ -103,7 +103,7 @@ func bakeModernChunk(grid *Grid, protocol int32, ids *ModernIDs, cx, cz int) ([]
 	return body.Bytes(), nil
 }
 
-// Shallow legacy worlds and their vertical lift
+// Pre-1.18 256-block world layout constants
 const (
 	legacyYOffset       = 64
 	legacySections      = 16
@@ -111,7 +111,7 @@ const (
 	legacyLightMask     = uint64(1)<<legacyLightSections - 1
 )
 
-// Bakes one shallow chunk and its light frame
+// Encodes separate chunk and light packets for pre-1.18
 func bakeLegacyChunk(grid *Grid, protocol int32, ids *ModernIDs, cx, cz int) ([]byte, []byte, error) {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, mcproto.VarInt(ids.ChunkData))
@@ -131,7 +131,7 @@ func bakeLegacyChunk(grid *Grid, protocol int32, ids *ModernIDs, cx, cz int) ([]
 		return nil, nil, err
 	}
 
-	// One plains biome cell for the whole column
+	// Fill all 1024 biome cells with plains
 	mcproto.WriteVarInt(&body, 1024)
 	for range 1024 {
 		mcproto.WriteVarInt(&body, 0)
@@ -198,7 +198,7 @@ func bakeLegacyChunk(grid *Grid, protocol int32, ids *ModernIDs, cx, cz int) ([]
 	return body.Bytes(), light.Bytes(), nil
 }
 
-// Writes one block only section for shallow worlds
+// Encodes a pre-1.18 block-only chunk section
 func writeLegacySection(w *bytes.Buffer, grid *Grid, protocol int32, cx, cz, yBase int) error {
 	var states [4096]int32
 	var palette []int32
@@ -256,7 +256,7 @@ func writeLegacySection(w *bytes.Buffer, grid *Grid, protocol int32, cx, cz, yBa
 	return nil
 }
 
-// Heightmap values for every column in one chunk
+// Computes highest block heights for one chunk column
 func columnHeights(grid *Grid, cx, cz int) [256]uint32 {
 	var heights [256]uint32
 	min, max := grid.Bounds()
@@ -274,12 +274,12 @@ func columnHeights(grid *Grid, cx, cz int) [256]uint32 {
 	return heights
 }
 
-// Writes both heightmaps in the group shape
+// Writes chunk heightmaps in version-appropriate wire format
 func writeHeightmaps(w *bytes.Buffer, ids *ModernIDs, heights [256]uint32) error {
 	longs := packet.PackPadded(heights[:], modernHeightBits)
 
 	if ids.VarIntHeightmaps {
-		// World surface then motion blocking by type id
+		// Write world surface and motion blocking heightmaps
 		mcproto.WriteVarInt(w, 2)
 		for _, kind := range []int32{1, 4} {
 			mcproto.WriteVarInt(w, mcproto.VarInt(kind))
@@ -302,7 +302,7 @@ func writeHeightmaps(w *bytes.Buffer, ids *ModernIDs, heights [256]uint32) error
 	return writeEraNBT(w, ids, root)
 }
 
-// Writes nbt named or nameless per the era
+// Writes named or network NBT based on protocol version
 func writeEraNBT(w *bytes.Buffer, ids *ModernIDs, tag packet.Tag) error {
 	if ids.NamedNBT {
 		return packet.WriteNBT(w, "", tag)
@@ -310,7 +310,7 @@ func writeEraNBT(w *bytes.Buffer, ids *ModernIDs, tag packet.Tag) error {
 	return packet.WriteNetworkNBT(w, tag)
 }
 
-// Writes one section with its block and biome containers
+// Encodes a 1.18+ chunk section with blocks and biomes
 func writeModernSection(w *bytes.Buffer, grid *Grid, protocol int32, ids *ModernIDs, cx, cz, yBase int) error {
 	var states [4096]int32
 	var palette []int32
@@ -340,7 +340,7 @@ func writeModernSection(w *bytes.Buffer, grid *Grid, protocol int32, ids *Modern
 	}
 
 	packet.WriteNum(w, count)
-	// Fluid eras count wet blocks, the plaza stays dry
+	// Write zero fluid count for 1.21.5+ sections
 	if ids.FluidCounts {
 		packet.WriteNum(w, int16(0))
 	}
@@ -374,7 +374,7 @@ func writeModernSection(w *bytes.Buffer, grid *Grid, protocol int32, ids *Modern
 		}
 	}
 
-	// One plains biome fills the whole section
+	// Encode single-valued plains biome palette
 	w.WriteByte(0)
 	mcproto.WriteVarInt(w, mcproto.VarInt(plainsBiomeID(protocol)))
 	if !ids.UnprefixedSections {
@@ -383,7 +383,7 @@ func writeModernSection(w *bytes.Buffer, grid *Grid, protocol int32, ids *Modern
 	return nil
 }
 
-// Signs standing inside one chunk column
+// Returns signs located within the given chunk
 func chunkSigns(grid *Grid, cx, cz int) []Sign {
 	var out []Sign
 	for _, s := range grid.Signs {
@@ -394,8 +394,7 @@ func chunkSigns(grid *Grid, cx, cz int) []Sign {
 	return out
 }
 
-// Beacon positions inside one chunk column
-// Their block entities make the beams render
+// Returns beacon coordinates inside the given chunk
 func chunkBeacons(grid *Grid, cx, cz int) [][3]int {
 	var out [][3]int
 	for pos, name := range grid.Blocks() {
@@ -409,10 +408,10 @@ func chunkBeacons(grid *Grid, cx, cz int) [][3]int {
 	return out
 }
 
-// Glowing ink keeps plaques readable on dark wood
+// Glowing text color for hub signs
 const signInk = "yellow"
 
-// Sign text as a waxed block entity
+// Builds waxed sign block entity NBT
 func signTextNBT(lines [4]string, ids *ModernIDs) packet.Tag {
 	if ids.SignTextRows {
 		out := packet.NBTCompound{
@@ -435,7 +434,7 @@ func signTextNBT(lines [4]string, ids *ModernIDs) packet.Tag {
 	}
 }
 
-// Sign entity nbt carrying coords for old eras
+// Builds sign block entity NBT with inline coordinates
 func signEntityNBT(x, y, z int, lines [4]string, ids *ModernIDs) packet.NBTCompound {
 	entity := packet.NBTCompound{
 		{Name: "x", Tag: packet.NBTInt(int32(x))},
@@ -446,13 +445,13 @@ func signEntityNBT(x, y, z int, lines [4]string, ids *ModernIDs) packet.NBTCompo
 	return append(entity, signTextNBT(lines, ids).(packet.NBTCompound)...)
 }
 
-// One sign side with its four message lines
+// Builds NBT for one face of a sign
 func signFace(lines [4]string, ids *ModernIDs, glow bool) packet.Tag {
 	messages := packet.NBTList{}
 	for _, line := range lines {
 		text := line
 		if !ids.VarIntHeightmaps {
-			// Older groups still store lines as json
+			// Pre-1.21.5 signs store lines as JSON strings
 			raw, _ := json.Marshal(line)
 			text = string(raw)
 		}
@@ -469,7 +468,7 @@ func signFace(lines [4]string, ids *ModernIDs, glow bool) packet.Tag {
 	}
 }
 
-// Writes full bright sky light for the column
+// Writes full-brightness sky light arrays for all sections
 func writeModernLight(w *bytes.Buffer, ids *ModernIDs) {
 	full := uint64(1)<<modernLightSections - 1
 	writeBitset(w, ids, full)
@@ -486,7 +485,7 @@ func writeModernLight(w *bytes.Buffer, ids *ModernIDs) {
 	mcproto.WriteVarInt(w, 0)
 }
 
-// Writes one bitset as longs or as bytes per the era
+// Writes a light bitmask as longs or bytes
 func writeBitset(w *bytes.Buffer, ids *ModernIDs, bits uint64) {
 	if bits == 0 {
 		mcproto.WriteVarInt(w, 0)

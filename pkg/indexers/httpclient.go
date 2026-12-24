@@ -21,7 +21,7 @@ var clientLog = logger.New()
 
 func SetLogger(l *logger.Logger) { clientLog = l }
 
-// Wraps http.Client with common indexer request logic
+// HTTP client with rate limiting, retries, and ETag caching
 type HTTPClient struct {
 	client       *http.Client
 	userAgent    string
@@ -30,7 +30,7 @@ type HTTPClient struct {
 	state        *sharedState
 }
 
-// Creates a shared HTTP client for an indexer
+// Creates an HTTP client sharing rate limits per credential
 func NewHTTPClient(indexer string, userAgent string, extraHeaders map[string]string) *HTTPClient {
 	var cred strings.Builder
 	for _, k := range slices.Sorted(maps.Keys(extraHeaders)) {
@@ -51,17 +51,17 @@ func NewHTTPClient(indexer string, userAgent string, extraHeaders map[string]str
 	}
 }
 
-// Does GET request and returns the raw body
+// Sends a GET request and returns response bytes
 func (h *HTTPClient) DoBytes(ctx context.Context, url string) ([]byte, error) {
 	return h.sharedGet(ctx, url, maxResponseBytes)
 }
 
-// Does GET request, bodies over maxBytes fail instead of buffering
+// Sends a GET request rejecting responses exceeding maxBytes
 func (h *HTTPClient) DoBytesLimit(ctx context.Context, url string, maxBytes int64) ([]byte, error) {
 	return h.sharedGet(ctx, url, maxBytes)
 }
 
-// Does GET request and JSON-decodes into dest
+// Sends a GET request and decodes JSON into dest
 func (h *HTTPClient) DoJSON(ctx context.Context, url string, dest any) error {
 	data, err := h.sharedGet(ctx, url, maxResponseBytes)
 	if err != nil {
@@ -83,9 +83,9 @@ func (h *HTTPClient) PostJSON(ctx context.Context, url string, body any, dest an
 	return h.decode(url, data, dest)
 }
 
-// Collapses identical concurrent GETs into one upstream request
+// Deduplicates identical concurrent GET requests via singleflight
 func (h *HTTPClient) sharedGet(ctx context.Context, url string, maxBytes int64) ([]byte, error) {
-	// Callers with different caps never share one body
+	// Include size cap in key to isolate caller limits
 	key := url + "|" + strconv.FormatInt(maxBytes, 10)
 	ch := h.state.flights.DoChan(key, func() (any, error) {
 		return h.fetch(ctx, http.MethodGet, url, nil, maxBytes)
@@ -95,7 +95,7 @@ func (h *HTTPClient) sharedGet(ctx context.Context, url string, maxBytes int64) 
 		return nil, ctx.Err()
 	case res := <-ch:
 		if res.Err != nil {
-			// Retry alone when another callers cancellation poisoned the flight
+			// Retry directly if another caller canceled the shared flight
 			if ctx.Err() == nil && (errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded)) {
 				return h.fetch(ctx, http.MethodGet, url, nil, maxBytes)
 			}
@@ -105,7 +105,7 @@ func (h *HTTPClient) sharedGet(ctx context.Context, url string, maxBytes int64) 
 	}
 }
 
-// Runs paced request, retrying on 429, 5xx, network errors
+// Runs a rate-limited request with retries on transient errors
 func (h *HTTPClient) fetch(ctx context.Context, method, url string, payload []byte, maxBytes int64) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -128,7 +128,7 @@ func (h *HTTPClient) fetch(ctx context.Context, method, url string, payload []by
 		if !retry || ctx.Err() != nil {
 			return nil, lastErr
 		}
-		// 429 waits via the shared cooldown instead
+		// Rate limit responses wait on shared cooldown instead
 		var ie *IndexerError
 		if !(errors.As(err, &ie) && ie.Kind == ErrRateLimit) {
 			if err := sleepCtx(ctx, backoffDelay(attempt)); err != nil {
@@ -139,7 +139,7 @@ func (h *HTTPClient) fetch(ctx context.Context, method, url string, payload []by
 	return nil, lastErr
 }
 
-// Performs a single attempt, reporting whether a retry makes sense
+// Executes one HTTP attempt and reports whether to retry
 func (h *HTTPClient) once(ctx context.Context, method, url string, payload []byte, attempt int, maxBytes int64) ([]byte, bool, error) {
 	var reader io.Reader
 	if payload != nil {
@@ -181,7 +181,7 @@ func (h *HTTPClient) once(ctx context.Context, method, url string, payload []byt
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		// Oversized bodies fail instead of filling memory
+		// Reject oversized responses before buffering into memory
 		if resp.ContentLength > maxBytes {
 			return nil, false, NewTooLargeError(h.indexer, url, maxBytes)
 		}
@@ -226,7 +226,7 @@ func indexOriginOf(err error) string {
 	return ""
 }
 
-// Unmarshals a response body into dest with error classification
+// Decodes JSON response bytes into dest
 func (h *HTTPClient) decode(url string, data []byte, dest any) error {
 	if err := json.Unmarshal(data, dest); err != nil {
 		return NewDecodeError(h.indexer, url, err)

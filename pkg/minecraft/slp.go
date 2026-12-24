@@ -14,7 +14,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto"
 )
 
-// Frame bound shared by packet and JSON string
+// Maximum allowed SLP packet and JSON payload size
 const maxSLPPacketBytes = 1 << 20
 
 // Implements the Minecraft Server List Ping protocol
@@ -44,16 +44,15 @@ type SLPResult struct {
 	PlayerNames    []string // Extracted player names
 }
 
-// SLP client with timeout
+// Creates a Server List Ping client with timeout
 func NewSLPClient(timeout time.Duration) *SLPClient {
 	return &SLPClient{
 		timeout: timeout,
 	}
 }
 
-// Server list ping to host and port
+// Performs a Server List Ping against host and port
 func (c *SLPClient) Ping(ctx context.Context, host string, port int) (*SLPResult, error) {
-	// Create connection
 	var d net.Dialer
 	d.Timeout = c.timeout
 
@@ -82,32 +81,29 @@ func (c *SLPClient) Ping(ctx context.Context, host string, port int) (*SLPResult
 		return nil, fmt.Errorf("failed to send handshake: %w", err)
 	}
 
-	// Status request is one empty packet with id zero
+	// Send empty status request packet (ID 0x00)
 	if err := mcproto.WriteFramed(conn, []byte{0x00}); err != nil {
 		return nil, fmt.Errorf("failed to send status request: %w", err)
 	}
 
-	// Read status response
 	jsonPayload, err := c.readStatusResponse(conn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read status response: %w", err)
 	}
 
-	// Send ping with timestamp
 	pingTime := time.Now()
 	pingPayload := pingTime.UnixMilli()
 	if err := c.sendPing(conn, pingPayload); err != nil {
 		return nil, fmt.Errorf("failed to send ping: %w", err)
 	}
 
-	// Pong payload echo varies by server, only timing matters
+	// Ignore echoed payload value and measure round-trip time
 	if _, err := c.readPong(conn); err != nil {
 		return nil, fmt.Errorf("failed to read pong: %w", err)
 	}
 
 	latency := time.Since(pingTime).Milliseconds()
 
-	// Parse JSON response
 	var result SLPResult
 	if err := json.Unmarshal([]byte(jsonPayload), &result); err != nil {
 		return nil, fmt.Errorf("failed to parse status response: %w", err)
@@ -116,7 +112,6 @@ func (c *SLPClient) Ping(ctx context.Context, host string, port int) (*SLPResult
 	result.LatencyMs = latency
 	result.Motd = parseDescription(result.Description)
 
-	// Extract player names
 	for _, player := range result.Players.Sample {
 		result.PlayerNames = append(result.PlayerNames, player.Name)
 	}
@@ -124,9 +119,8 @@ func (c *SLPClient) Ping(ctx context.Context, host string, port int) (*SLPResult
 	return &result, nil
 }
 
-// Read and parse status response
+// Reads the JSON status response packet
 func (c *SLPClient) readStatusResponse(conn net.Conn) (string, error) {
-	// Read packet length
 	packetLen, err := mcproto.ReadVarInt(conn)
 	if err != nil {
 		return "", fmt.Errorf("failed to read packet length: %w", err)
@@ -136,7 +130,6 @@ func (c *SLPClient) readStatusResponse(conn net.Conn) (string, error) {
 		return "", fmt.Errorf("invalid packet length: %d", packetLen)
 	}
 
-	// Read packet data
 	data := make([]byte, packetLen)
 	if _, err := io.ReadFull(conn, data); err != nil {
 		return "", fmt.Errorf("failed to read packet data: %w", err)
@@ -144,7 +137,6 @@ func (c *SLPClient) readStatusResponse(conn net.Conn) (string, error) {
 
 	reader := bytes.NewReader(data)
 
-	// Read packet ID (should be 0x00)
 	packetID, err := mcproto.ReadVarInt(reader)
 	if err != nil {
 		return "", fmt.Errorf("failed to read packet ID: %w", err)
@@ -154,7 +146,6 @@ func (c *SLPClient) readStatusResponse(conn net.Conn) (string, error) {
 		return "", fmt.Errorf("unexpected packet ID: %d", packetID)
 	}
 
-	// Read JSON string
 	jsonStr, err := mcproto.ReadString(reader, maxSLPPacketBytes)
 	if err != nil {
 		return "", fmt.Errorf("failed to read JSON string: %w", err)
@@ -163,31 +154,27 @@ func (c *SLPClient) readStatusResponse(conn net.Conn) (string, error) {
 	return jsonStr, nil
 }
 
-// Send ping packet with payload
+// Sends a ping packet with an 8-byte timestamp
 func (c *SLPClient) sendPing(conn net.Conn, payload int64) error {
 	var buf bytes.Buffer
-	// Packet ID (0x01 for ping)
 	mcproto.WriteVarInt(&buf, 0x01)
-	// Payload (8 bytes, big endian)
 	if err := binary.Write(&buf, binary.BigEndian, payload); err != nil {
 		return err
 	}
 	return mcproto.WriteFramed(conn, buf.Bytes())
 }
 
-// Read pong response and return payload
+// Reads the pong response packet and returns payload
 func (c *SLPClient) readPong(conn net.Conn) (int64, error) {
-	// Read packet length
 	packetLen, err := mcproto.ReadVarInt(conn)
 	if err != nil {
 		return 0, fmt.Errorf("failed to read packet length: %w", err)
 	}
 
-	if packetLen != 9 { // 1 byte VarInt (0x01) + 8 bytes payload
+	if packetLen != 9 { // 1-byte ID plus 8-byte payload
 		return 0, fmt.Errorf("unexpected pong packet length: %d", packetLen)
 	}
 
-	// Read packet data
 	data := make([]byte, packetLen)
 	if _, err := io.ReadFull(conn, data); err != nil {
 		return 0, fmt.Errorf("failed to read packet data: %w", err)
@@ -195,7 +182,6 @@ func (c *SLPClient) readPong(conn net.Conn) (int64, error) {
 
 	reader := bytes.NewReader(data)
 
-	// Read packet ID (should be 0x01)
 	packetID, err := mcproto.ReadVarInt(reader)
 	if err != nil {
 		return 0, fmt.Errorf("failed to read packet ID: %w", err)
@@ -205,7 +191,6 @@ func (c *SLPClient) readPong(conn net.Conn) (int64, error) {
 		return 0, fmt.Errorf("unexpected packet ID: %d", packetID)
 	}
 
-	// Read payload
 	var payload int64
 	if err := binary.Read(reader, binary.BigEndian, &payload); err != nil {
 		return 0, fmt.Errorf("failed to read payload: %w", err)
@@ -214,34 +199,53 @@ func (c *SLPClient) readPong(conn net.Conn) (int64, error) {
 	return payload, nil
 }
 
-// Extract plain text Motd from description field
+// Extracts plain text MOTD from a JSON chat component
 func parseDescription(desc json.RawMessage) string {
 	if len(desc) == 0 {
 		return ""
 	}
 
-	// Try parsing as plain string first
-	var plainStr string
-	if err := json.Unmarshal(desc, &plainStr); err == nil {
-		return strings.TrimSpace(plainStr)
-	}
-
-	// Try parsing as chat component object
-	var component struct {
-		Text  string `json:"text"`
-		Extra []struct {
-			Text string `json:"text"`
-		} `json:"extra"`
-	}
-	if err := json.Unmarshal(desc, &component); err == nil {
-		var result strings.Builder
-		result.WriteString(component.Text)
-		for _, extra := range component.Extra {
-			result.WriteString(extra.Text)
-		}
+	var result strings.Builder
+	if appendComponentText(&result, desc, 0) {
 		return strings.TrimSpace(result.String())
 	}
 
-	// Strips JSON formatting and returns raw text
+	// Fall back to raw text for non-component payloads
 	return strings.TrimSpace(string(desc))
+}
+
+// Maximum recursion depth when parsing MOTD components
+const maxComponentDepth = 32
+
+// Appends chat component text and reports if valid
+func appendComponentText(b *strings.Builder, raw json.RawMessage, depth int) bool {
+	if depth > maxComponentDepth {
+		return true
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		b.WriteString(str)
+		return true
+	}
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err == nil {
+		for _, item := range list {
+			appendComponentText(b, item, depth+1)
+		}
+		return true
+	}
+	var obj struct {
+		Text  *string           `json:"text"`
+		Extra []json.RawMessage `json:"extra"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false
+	}
+	if obj.Text != nil {
+		b.WriteString(*obj.Text)
+	}
+	for _, item := range obj.Extra {
+		appendComponentText(b, item, depth+1)
+	}
+	return true
 }

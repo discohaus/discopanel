@@ -83,7 +83,6 @@
 	// svelte-ignore state_referenced_locally
 	let previousServerId = $state(server.id);
 
-	// Dialog state
 	type DialogSection = 'general' | 'payload' | 'schedule' | 'advanced';
 	let showCreateDialog = $state(false);
 	let showHistoryDialog = $state(false);
@@ -97,10 +96,8 @@
 	let runningTaskId = $state<string | null>(null);
 	let schedulerStatus = $state<GetSchedulerStatusResponse | null>(null);
 
-	// Shared backup defaults for create and edit
 	const BACKUP_DEFAULTS = { compress: true, retentionDays: 7, minBackups: 3, maxBackups: 0 };
 
-	// Form state, common
 	let taskName = $state('');
 	let taskDescription = $state('');
 	let taskType = $state<TaskType>(TaskType.COMMAND);
@@ -115,17 +112,14 @@
 	let requireOnline = $state(true);
 	let eventTriggers = $state<TriggeredEventType[]>([TriggeredEventType.SERVER_START]);
 
-	// Shared webhook defaults for create and edit
 	const WEBHOOK_DEFAULTS = { maxRetries: 3, retryDelayMs: 1000, timeoutMs: 5000 };
 
-	// Form state, typed per type configs
 	let commandConfig = $state(create(CommandTaskConfigSchema, {}));
 	let scriptConfig = $state(create(ScriptTaskConfigSchema, {}));
 	let scriptArgs = $state('');
 	let backupConfig = $state(create(BackupTaskConfigSchema, { ...BACKUP_DEFAULTS }));
 	let backupPaths = $state('');
 
-	// Form state, webhook
 	let webhookConfig = $state(create(WebhookTaskConfigSchema, { ...WEBHOOK_DEFAULTS }));
 	let webhookSecret = $state('');
 	let customizePayload = $state(false);
@@ -179,14 +173,14 @@
 	);
 	const DialogTaskIcon = $derived(getTaskTypeIcon(taskType));
 
-	// Keeps active section valid when sections change
+	// Reset active section if hidden by current config
 	$effect(() => {
 		if (!dialogSections.some((s) => s.id === activeSection)) {
 			activeSection = 'general';
 		}
 	});
 
-	// Static webhook payload presets resolved client side
+	// Default webhook payload templates per provider
 	const webhookTemplatePresets: Record<string, string> = {
 		generic: `{
   "event": "{{.event}}",
@@ -313,7 +307,6 @@
 		['{{.player}}', 'Player name (player events)']
 	];
 
-	// Shows custom template or the resolved preset
 	let displayValue = $derived(
 		customizePayload ? webhookConfig.payloadTemplate : getDefaultTemplate(webhookConfig.url)
 	);
@@ -335,7 +328,7 @@
 		return webhookTemplatePresets[getDefaultPresetKey(url)];
 	}
 
-	// Resets task state when server changes
+	// Reset task state when server changes
 	$effect(() => {
 		if (server.id !== previousServerId) {
 			previousServerId = server.id;
@@ -345,7 +338,7 @@
 		}
 	});
 
-	// Loads once the tab becomes active
+	// Load tasks when tab first opens
 	$effect(() => {
 		if (active && !initialized) {
 			initialized = true;
@@ -373,7 +366,7 @@
 		}
 	}
 
-	// Refreshes list without blanking already loaded rows
+	// Refresh tasks without clearing existing rows
 	async function loadTasks() {
 		try {
 			const request = create(ListTasksRequestSchema, { serverId: server.id });
@@ -419,7 +412,6 @@
 		showCreateDialog = true;
 	}
 
-	// Formats a date for local datetime input fields
 	function toDateTimeLocal(date: Date): string {
 		const pad = (n: number) => String(n).padStart(2, '0');
 		return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
@@ -465,7 +457,7 @@
 			webhookConfig = clone(WebhookTaskConfigSchema, task.webhookConfig);
 			webhookSecret = '';
 			originalWebhookHasSecret = !!task.webhookConfig.secret;
-			// Templates matching the URL preset count as uncustomized
+			// Treat template matching preset as uncustomized
 			customizePayload =
 				!!webhookConfig.payloadTemplate &&
 				webhookConfig.payloadTemplate.trim() !== getDefaultTemplate(webhookConfig.url).trim();
@@ -507,7 +499,7 @@
 
 		creating = true;
 		try {
-			// Only the active type's config reaches the payload
+			// Attach only the selected task type config
 			if (taskType === TaskType.COMMAND) {
 				commandConfig.command = commandConfig.command.trim();
 			} else if (taskType === TaskType.SCRIPT) {
@@ -523,11 +515,11 @@
 					.map((p) => p.trim())
 					.filter(Boolean);
 			} else if (taskType === TaskType.WEBHOOK) {
-				// Always sends a concrete resolved template
+				// Always send resolved template instead of empty string
 				webhookConfig.payloadTemplate = customizePayload
 					? webhookConfig.payloadTemplate
 					: getDefaultTemplate(webhookConfig.url);
-				// Existing secret survives edit unless replaced
+				// Keep existing secret unless user enters a new one
 				if (webhookSecret) webhookConfig.secret = webhookSecret;
 			}
 
@@ -697,7 +689,6 @@
 		taskHistory = [];
 	}
 
-	// Display order for task type choices
 	const TASK_TYPE_OPTIONS: TaskType[] = [
 		TaskType.COMMAND,
 		TaskType.BACKUP,
@@ -708,7 +699,6 @@
 		TaskType.WEBHOOK
 	];
 
-	// Display order for schedule type choices
 	const SCHEDULE_TYPE_OPTIONS: ScheduleType[] = [
 		ScheduleType.EVENT,
 		ScheduleType.CRON,
@@ -786,14 +776,12 @@
 		return task.webhookConfig?.url ?? '';
 	}
 
-	// Copies a template variable with named feedback
 	async function copyVariable(variable: string) {
 		const ok = await copyToClipboard(variable);
 		if (ok) notify.success(`Copied ${variable}`);
 		else notify.error('Failed to copy to clipboard');
 	}
 
-	// Picker roots for the script and backup fields
 	let scriptRoots = $derived([
 		serverDataRoot(server.id, { emitBase: '/data', context: '/data inside the container' })
 	]);
@@ -1331,6 +1319,11 @@
 								<p class="text-xs text-muted-foreground">
 									Skip this task when the server is offline
 								</p>
+								{#if taskType === TaskType.BACKUP}
+									<p class="text-xs text-muted-foreground">
+										Backups started by the Server Stop event or the Run now button skip this check.
+									</p>
+								{/if}
 							</div>
 						</label>
 					{/if}

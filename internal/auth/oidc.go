@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -26,10 +27,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Bounds every request the panel makes to the identity provider
+// Timeout for outbound OIDC provider HTTP requests
 const oidcHTTPTimeout = 15 * time.Second
 
-// Backoff bounds for background provider discovery retries
+// Retry backoff bounds for OIDC provider discovery
 const (
 	oidcRetryInitialDelay = 5 * time.Second
 	oidcRetryMaxDelay     = 5 * time.Minute
@@ -42,10 +43,10 @@ type OIDCHandler struct {
 	httpClient *http.Client
 	log        *logger.Logger
 
-	// Serializes discovery so one attempt runs at a time
+	// Ensures only one discovery attempt runs at once
 	discoverMu sync.Mutex
 
-	// Guards the provider pieces swapped in once discovery succeeds
+	// Protects provider, verifier, and OAuth2 config after discovery
 	mu           sync.RWMutex
 	provider     *oidc.Provider
 	verifier     *oidc.IDTokenVerifier
@@ -55,7 +56,7 @@ type OIDCHandler struct {
 	stopOnce sync.Once
 }
 
-// Builds the handler and starts provider discovery with retries
+// Creates OIDC handler and starts provider discovery
 func NewOIDCHandler(manager *Manager, store *db.Store, cfg *config.OIDCConfig, log *logger.Logger) *OIDCHandler {
 	h := &OIDCHandler{
 		manager:    manager,
@@ -83,19 +84,19 @@ func NewOIDCHandler(manager *Manager, store *db.Store, cfg *config.OIDCConfig, l
 	return h
 }
 
-// True when OIDC login is turned on in configuration
+// Reports whether OIDC authentication is enabled
 func (h *OIDCHandler) IsEnabled() bool {
 	return h.config.Enabled
 }
 
-// True once provider discovery has completed
+// Reports whether OIDC provider discovery succeeded
 func (h *OIDCHandler) Ready() bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.provider != nil
 }
 
-// Reuses the ready provider or runs discovery now
+// Ensures OIDC provider is initialized before handling auth
 func (h *OIDCHandler) EnsureProvider(ctx context.Context) error {
 	if h.Ready() {
 		return nil
@@ -108,7 +109,7 @@ func (h *OIDCHandler) EnsureProvider(ctx context.Context) error {
 	return h.discover(ctx)
 }
 
-// Runs discovery and builds the verifier and oauth2 config
+// Discovers OIDC provider endpoints and configures OAuth2 client
 func (h *OIDCHandler) discover(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(h.clientCtx(ctx), oidcHTTPTimeout)
 	defer cancel()
@@ -137,7 +138,7 @@ func (h *OIDCHandler) discover(ctx context.Context) error {
 	return nil
 }
 
-// Retries discovery with capped backoff until success or stop
+// Retries provider discovery with exponential backoff until ready
 func (h *OIDCHandler) retryLoop() {
 	delay := oidcRetryInitialDelay
 	for {
@@ -155,17 +156,17 @@ func (h *OIDCHandler) retryLoop() {
 	}
 }
 
-// Stops the background discovery retries
+// Stops background provider discovery retries
 func (h *OIDCHandler) Stop() {
 	h.stopOnce.Do(func() { close(h.stop) })
 }
 
-// Attaches the panel's http client to provider calls
+// Attaches configured HTTP client to OIDC context
 func (h *OIDCHandler) clientCtx(ctx context.Context) context.Context {
 	return oidc.ClientContext(ctx, h.httpClient)
 }
 
-// Snapshot of the ready provider pieces
+// Returns current provider, verifier, and OAuth2 config
 func (h *OIDCHandler) client() (*oidc.Provider, *oidc.IDTokenVerifier, *oauth2.Config) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -189,18 +190,20 @@ func (h *OIDCHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to generate state", http.StatusInternalServerError)
 		return
 	}
+	nonce, err := generateState()
+	if err != nil {
+		http.Error(w, "Failed to generate nonce", http.StatusInternalServerError)
+		return
+	}
+	verifier := oauth2.GenerateVerifier()
+	secure := isHTTPSRequest(r)
 
-	// Store state in cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oidc_state",
-		Value:    state,
-		Path:     "/",
-		MaxAge:   300,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
+	setOIDCCookie(w, "oidc_state", state, 300, secure)
+	setOIDCCookie(w, "oidc_pkce", verifier, 300, secure)
+	setOIDCCookie(w, "oidc_nonce", nonce, 300, secure)
 
-	http.Redirect(w, r, oauth2Config.AuthCodeURL(state), http.StatusFound)
+	authURL := oauth2Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oidc.Nonce(nonce))
+	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
@@ -215,32 +218,34 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	provider, verifier, oauth2Config := h.client()
 
-	// Verify state
-	stateCookie, err := r.Cookie("oidc_state")
-	if err != nil || stateCookie.Value != r.URL.Query().Get("state") {
+	secure := isHTTPSRequest(r)
+	stateCookie, stateErr := r.Cookie("oidc_state")
+	pkceCookie, pkceErr := r.Cookie("oidc_pkce")
+	nonceCookie, nonceErr := r.Cookie("oidc_nonce")
+
+	// Clear one-time auth cookies immediately to prevent replay
+	setOIDCCookie(w, "oidc_state", "", -1, secure)
+	setOIDCCookie(w, "oidc_pkce", "", -1, secure)
+	setOIDCCookie(w, "oidc_nonce", "", -1, secure)
+
+	queryState := r.URL.Query().Get("state")
+	if stateErr != nil || stateCookie.Value == "" || subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(queryState)) != 1 {
 		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
 		return
 	}
+	if pkceErr != nil || pkceCookie.Value == "" || nonceErr != nil || nonceCookie.Value == "" {
+		http.Error(w, "Missing OIDC session cookies", http.StatusBadRequest)
+		return
+	}
 
-	// Clear state cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oidc_state",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-	})
-
-	// Exchange code for token
 	ctx := h.clientCtx(r.Context())
-	oauth2Token, err := oauth2Config.Exchange(ctx, r.URL.Query().Get("code"))
+	oauth2Token, err := oauth2Config.Exchange(ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(pkceCookie.Value))
 	if err != nil {
 		h.log.Error("OIDC: failed to exchange code for token: %v", err)
 		http.Error(w, "Failed to exchange code for token", http.StatusInternalServerError)
 		return
 	}
 
-	// Extract ID token
 	rawIDToken, ok := oauth2Token.Extra("id_token").(string)
 	if !ok {
 		h.log.Error("OIDC: no id_token in token response")
@@ -248,15 +253,18 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify ID token
 	idToken, err := verifier.Verify(ctx, rawIDToken)
 	if err != nil {
 		h.log.Error("OIDC: failed to verify ID token: %v", err)
 		http.Error(w, "Failed to verify ID token", http.StatusInternalServerError)
 		return
 	}
+	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(nonceCookie.Value)) != 1 {
+		h.log.Error("OIDC: ID token nonce mismatch")
+		http.Error(w, "Invalid ID token nonce", http.StatusBadRequest)
+		return
+	}
 
-	// Extract claims from ID token
 	var claims map[string]any
 	if err := idToken.Claims(&claims); err != nil {
 		h.log.Error("OIDC: failed to parse claims: %v", err)
@@ -264,7 +272,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fetch UserInfo - some oidc sets role/groups here
+	// Merge UserInfo claims since some providers put groups there
 	tokenSource := oauth2Config.TokenSource(ctx, oauth2Token)
 	userInfo, err := provider.UserInfo(ctx, tokenSource)
 	if err == nil {
@@ -278,7 +286,6 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Fetch extra claims from provider API if configured
 	if h.config.ExtraClaimsURL != "" {
 		extra, err := h.fetchExtraClaims(ctx, oauth2Token.AccessToken)
 		if err != nil {
@@ -289,7 +296,6 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		maps.Copy(claims, extra)
 	}
 
-	// Enforce required claim if configured
 	if h.config.RequiredClaim != "" && len(h.config.RequiredValues) > 0 {
 		if !h.checkRequiredClaim(claims) {
 			h.log.Warn("OIDC: login rejected - required claim %q not satisfied", h.config.RequiredClaim)
@@ -298,7 +304,6 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Extract user info from claims
 	sub := idToken.Subject
 	email, _ := claims["email"].(string)
 	username, _ := claims["preferred_username"].(string)
@@ -312,7 +317,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		username = sub
 	}
 
-	// Resolves roles before creating user to avoid orphans
+	// Resolve roles before creating user to avoid orphaned accounts
 	resolvedRoles := h.resolveClaimRoles(claims)
 	if len(resolvedRoles) == 0 && h.config.RejectUnmapped {
 		h.log.Warn("OIDC: login rejected - no mapped roles for user %s", username)
@@ -327,7 +332,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Drops oidc roles the IdP no longer grants
+	// Sync OIDC-sourced roles and remove revoked ones
 	claimRoles := make(map[string]bool, len(resolvedRoles))
 	for _, roleName := range resolvedRoles {
 		claimRoles[roleName] = true
@@ -342,13 +347,11 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Get user roles
 	roleNames, err := h.store.GetUserRoleNames(ctx, user.Id)
 	if err != nil {
 		roleNames = []string{}
 	}
 
-	// Generate session token
 	expiresAt := time.Now().Add(h.manager.SessionTTL())
 	token, err := h.manager.generateJWT(user.Id, user.Username, roleNames, expiresAt)
 	if err != nil {
@@ -357,7 +360,6 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create session
 	session := &v1.Session{
 		Id:        uuid.New().String(),
 		UserId:    user.Id,
@@ -372,18 +374,16 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	h.log.Info("OIDC: user %s authenticated successfully", user.Username)
 
-	// Fragment delivery keeps the token out of logs and Referer
+	// Pass token in URL fragment to avoid server logs
 	http.Redirect(w, r, fmt.Sprintf("/login#token=%s", url.QueryEscape(token)), http.StatusFound)
 }
 
-// Finds or creates OIDC user, same username can coexist
+// Finds or creates an OIDC user by subject
 func (h *OIDCHandler) findOrCreateOIDCUser(ctx context.Context, sub, username, email string) (*v1.User, error) {
-	// Tries to find by OIDC subject, for returning users
 	if user, err := h.store.GetUserByOIDCSubject(ctx, sub); err == nil {
 		if !user.IsActive {
 			return nil, ErrUserNotActive
 		}
-		// Update email/last login on returning users
 		if email != "" {
 			user.Email = &email
 		}
@@ -392,7 +392,6 @@ func (h *OIDCHandler) findOrCreateOIDCUser(ctx context.Context, sub, username, e
 		return user, nil
 	}
 
-	// Creates a new OIDC user
 	var emailPtr *string
 	if email != "" {
 		emailPtr = &email
@@ -410,7 +409,7 @@ func (h *OIDCHandler) findOrCreateOIDCUser(ctx context.Context, sub, username, e
 		return nil, fmt.Errorf("failed to create OIDC user: %w", err)
 	}
 
-	// Default roles keep local source so claim sync spares them
+	// Assign default roles as local so sync preserves them
 	defaultRoles, _ := h.store.GetDefaultRoles(ctx)
 	for _, role := range defaultRoles {
 		_ = h.store.AssignRole(ctx, user.Id, role.Name, v1.RoleSource_ROLE_SOURCE_LOCAL)
@@ -420,13 +419,12 @@ func (h *OIDCHandler) findOrCreateOIDCUser(ctx context.Context, sub, username, e
 	return user, nil
 }
 
-// Resolve OIDC claim values to local roles
+// Maps OIDC token role claims to local role names
 func (h *OIDCHandler) resolveClaimRoles(claims map[string]any) []string {
 	if h.config.RoleClaim == "" {
 		return nil
 	}
 
-	// Extract groups/roles from claims
 	var claimValues []string
 	claimValue, ok := claims[h.config.RoleClaim]
 	if !ok {
@@ -449,7 +447,6 @@ func (h *OIDCHandler) resolveClaimRoles(claims map[string]any) []string {
 		}
 	}
 
-	// Resolve claim values to local role names
 	var resolvedRoles []string
 	if len(h.config.RoleMapping) > 0 {
 		for _, claimVal := range claimValues {
@@ -461,14 +458,14 @@ func (h *OIDCHandler) resolveClaimRoles(claims map[string]any) []string {
 			}
 		}
 	} else if !h.config.RejectUnmapped {
-		// Uses claim values directly when no mapping and not rejecting
+		// Use raw claim values when no mapping is configured
 		resolvedRoles = claimValues
 	}
 
 	return resolvedRoles
 }
 
-// Fetches extra claim from configured URL using gjson path
+// Fetches additional claims from configured URL
 func (h *OIDCHandler) fetchExtraClaims(ctx context.Context, accessToken string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", h.config.ExtraClaimsURL, nil)
 	if err != nil {
@@ -501,7 +498,7 @@ func (h *OIDCHandler) fetchExtraClaims(ctx context.Context, accessToken string) 
 		name = "extra"
 	}
 
-	// Parses whole response as claim value if no key path
+	// Use entire response when no key path is set
 	if h.config.ExtraClaimsKey == "" {
 		var parsed any
 		if err := json.Unmarshal(body, &parsed); err != nil {
@@ -518,7 +515,7 @@ func (h *OIDCHandler) fetchExtraClaims(ctx context.Context, accessToken string) 
 	return map[string]any{name: gjsonToAny(result)}, nil
 }
 
-// Converts gjson.Result to native Go type for claims
+// Converts gjson result into native Go values
 func gjsonToAny(r gjson.Result) any {
 	if r.IsArray() {
 		var out []any
@@ -539,7 +536,7 @@ func gjsonToAny(r gjson.Result) any {
 	return r.Value()
 }
 
-// True if claims satisfy required claim value match
+// Checks whether claims contain any required value
 func (h *OIDCHandler) checkRequiredClaim(claims map[string]any) bool {
 	value, ok := claims[h.config.RequiredClaim]
 	if !ok {
@@ -571,6 +568,28 @@ func (h *OIDCHandler) checkRequiredClaim(claims map[string]any) bool {
 	}
 
 	return false
+}
+
+// Reports whether the incoming HTTP request arrived over HTTPS
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
+// Writes a short-lived HttpOnly cookie for the OIDC flow
+func setOIDCCookie(w http.ResponseWriter, name, value string, maxAge int, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func generateState() (string, error) {

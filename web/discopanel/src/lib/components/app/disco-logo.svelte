@@ -8,11 +8,11 @@
 	let { class: className = '', spotlight = false }: { class?: string; spotlight?: boolean } =
 		$props();
 
-	// Unique ids keep multiple logos from colliding
+	// Unique IDs prevent SVG clip path collisions
 	const uid = ++instance;
 	const clipId = `disco-chip-${uid}`;
 
-	// Grass block sprite rows from the discohaus identity system
+	// Grass block pixel grid colors
 	const sprite = [
 		['#3c7f3c', '#55aa55', '#3c7f3c', '#55aa55'],
 		['#55aa55', '#6c472a', '#55aa55', '#6c472a'],
@@ -27,7 +27,7 @@
 			<rect x="20" y="20" width="120" height="120" rx="24" />
 		</clipPath>
 	</defs>
-	<!-- Four pins per side in the identity pin color -->
+	<!-- Chip connector pins on each side -->
 	<g class="pins">
 		{#each [44, 68, 92, 116] as c (c)}
 			<rect x={c - 6} y="6" width="12" height="20" rx="4" />
@@ -36,7 +36,7 @@
 			<rect x="134" y={c - 6} width="20" height="12" rx="4" />
 		{/each}
 	</g>
-	<!-- Chip body stays ink in both themes -->
+	<!-- Dark chip body used in both themes -->
 	<rect class="chip" x="20" y="20" width="120" height="120" rx="24" />
 	<g shape-rendering="crispEdges">
 		{#each sprite as row, y (y)}
@@ -46,7 +46,7 @@
 		{/each}
 	</g>
 	{#if spotlight}
-		<!-- Brand beams drift over the chip face -->
+		<!-- Animated spotlight circles clipped to chip -->
 		<g clip-path="url(#{clipId})">
 			<circle class="light light-a" r="40" />
 			<circle class="light light-b" r="33" />

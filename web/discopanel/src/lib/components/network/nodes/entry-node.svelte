@@ -5,7 +5,7 @@
 
 	let { data }: NodeProps = $props();
 	let d = $derived(data as EntryNodeData);
-	// Port nodes read as code, named nodes as prose
+	// Use monospace styling for numeric port nodes
 	let mono = $derived(d.port > 0);
 </script>
 

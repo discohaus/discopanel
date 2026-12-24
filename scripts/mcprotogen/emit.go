@@ -10,7 +10,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/mcdata"
 )
 
-// Writes one protocol document with one line per table row
+// Writes formatted protocol JSON and validates with mcdata.Parse
 func writeProtocol(path string, p *mcdata.Protocol) error {
 	var b bytes.Buffer
 	b.WriteString("{\n")

@@ -11,14 +11,14 @@ import (
 	"github.com/discohaus/discopanel/pkg/files"
 )
 
-// Disk thresholds
+// Free space warning and failure thresholds
 const (
 	diskFailBelow = int64(1 << 30)
 	diskWarnBelow = int64(5 << 30)
 	diskWarnUsage = 0.9
 )
 
-// Creates and removes a temp file to prove write access
+// Verifies directory write access using a temporary file
 func probeWritable(dir string) error {
 	f, err := os.CreateTemp(dir, ".discopanel-diag-*")
 	if err != nil {
@@ -29,7 +29,7 @@ func probeWritable(dir string) error {
 	return os.Remove(name)
 }
 
-// Owner summary like uid 1000 gid 1000 mode 755
+// Formats directory owner UID, GID, and permissions
 func describeOwner(p string) string {
 	info, err := os.Stat(p)
 	if err != nil {
@@ -42,7 +42,7 @@ func describeOwner(p string) string {
 	return fmt.Sprintf("uid %d gid %d mode %o", uid, gid, info.Mode().Perm())
 }
 
-// Fix line for a folder the panel cannot write
+// Returns ownership fix command for unwritable directories
 func chownRemedy(dirs []string) string {
 	if runtime.GOOS == "windows" {
 		return "Grant the account running DiscoPanel Modify rights on: " + strings.Join(dirs, ", ")
@@ -51,7 +51,7 @@ func chownRemedy(dirs []string) string {
 		os.Getuid(), os.Getgid(), os.Getuid(), os.Getgid(), strings.Join(dirs, " "))
 }
 
-// Verifies every panel directory exists and accepts writes
+// Checks that all configured panel directories are writable
 func (r *Runner) checkDirectories(ctx context.Context, c *check) {
 	type dirCheck struct{ label, path string }
 	dirs := []dirCheck{
@@ -97,7 +97,7 @@ func (r *Runner) checkDirectories(ctx context.Context, c *check) {
 	c.pass("All %d panel directories are writable", len(seen))
 }
 
-// Verifies the panel process can write every server folder
+// Checks that panel process can write all server folders
 func (r *Runner) checkServerDirs(ctx context.Context, c *check) {
 	servers, err := r.store.ListServers(ctx)
 	if err != nil {
@@ -140,12 +140,12 @@ func (r *Runner) checkServerDirs(ctx context.Context, c *check) {
 	}
 }
 
-// Human size in GiB with one decimal
+// Formats byte count in GiB
 func gib(n int64) string {
 	return fmt.Sprintf("%.1f GiB", float64(n)/float64(1<<30))
 }
 
-// Human size picking the largest fitting unit
+// Formats byte count with binary unit suffix
 func humanBytes(n int64) string {
 	switch {
 	case n >= 1<<30:
@@ -158,7 +158,7 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%d B", n)
 }
 
-// Warns before the data volume fills up
+// Checks available disk space on data and backup volumes
 func (r *Runner) checkDiskSpace(ctx context.Context, c *check) {
 	total, used, err := files.GetDiskSpace(r.cfg.Storage.DataDir)
 	if err != nil {
@@ -175,7 +175,7 @@ func (r *Runner) checkDiskSpace(ctx context.Context, c *check) {
 	}
 	c.fact("data_usage", fmt.Sprintf("%.0f%%", usage*100))
 
-	// Backups often live on another volume
+	// Report backup disk space separately when on another volume
 	if bt, bu, err := files.GetDiskSpace(r.cfg.Storage.BackupDir); err == nil && bt != total {
 		c.fact("backup_free", gib(bt-bu))
 	}
@@ -192,7 +192,7 @@ func (r *Runner) checkDiskSpace(ctx context.Context, c *check) {
 	}
 }
 
-// Integrity and journal facts for the sqlite database
+// Checks SQLite integrity, journal mode, and schema drift
 func (r *Runner) checkDatabase(ctx context.Context, c *check) {
 	c.fact("path", r.cfg.Database.Path)
 	if info, err := os.Stat(r.cfg.Database.Path); err == nil {

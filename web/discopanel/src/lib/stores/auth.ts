@@ -58,7 +58,6 @@ function createAuthStore() {
 		anonymousAccessEnabled: false
 	});
 
-	// Load token from localStorage on init
 	if (browser) {
 		const token = localStorage.getItem('auth_token');
 		if (token) {
@@ -87,7 +86,7 @@ function createAuthStore() {
 			}));
 
 			const currentToken = get({ subscribe }).token;
-			// True once the server answers a request without any login
+			// True when server allows access without authentication
 			let open = false;
 
 			if (!authEnabled) {
@@ -102,7 +101,7 @@ function createAuthStore() {
 					open = true;
 				} catch (error) {
 					update((state) => ({ ...state, isLoading: false }));
-					// Only an auth rejection means the server still demands login
+					// Re-throw non-auth errors so callers handle network failures
 					if (!(error instanceof ConnectError && error.code === Code.Unauthenticated)) {
 						throw error;
 					}
@@ -137,7 +136,6 @@ function createAuthStore() {
 				const request = create(LoginRequestSchema, { username, password });
 				const response = await rpcClient.auth.login(request);
 
-				// Store token
 				if (browser && response.token) {
 					localStorage.setItem('auth_token', response.token);
 				}
@@ -150,7 +148,7 @@ function createAuthStore() {
 					isLoading: false
 				}));
 
-				// Swaps any open socket onto the fresh token
+				// Reauthenticate the WebSocket with the new token
 				wsClient.reauthenticate();
 
 				// Fetch permissions after login
@@ -174,12 +172,10 @@ function createAuthStore() {
 				console.error('Logout error:', error);
 			}
 
-			// Clear local storage
 			if (browser) {
 				localStorage.removeItem('auth_token');
 			}
 
-			// Reset state
 			set({
 				user: null,
 				token: null,
@@ -195,7 +191,6 @@ function createAuthStore() {
 
 			wsClient.disconnect();
 
-			// Redirect to login
 			goto(resolve('/login'));
 		},
 
@@ -215,7 +210,6 @@ function createAuthStore() {
 			});
 			await rpcClient.auth.register(request);
 
-			// After successful registration, log them in
 			return await this.login(username, password);
 		},
 
@@ -285,7 +279,7 @@ function createAuthStore() {
 					}));
 					return true;
 				} else {
-					// Invalid token, clear it
+					// Clear invalid stored token
 					if (browser) {
 						localStorage.removeItem('auth_token');
 					}
@@ -332,7 +326,6 @@ function createAuthStore() {
 
 export const authStore = createAuthStore();
 
-// Derived stores for convenience
 export const isAuthenticated = derived(authStore, ($auth) => $auth.isAuthenticated);
 export const currentUser = derived(authStore, ($auth) => $auth.user);
 export const authEnabled = derived(
@@ -340,7 +333,6 @@ export const authEnabled = derived(
 	($auth) => $auth.localAuthEnabled || $auth.oidcEnabled
 );
 
-// Permission-based derived stores
 export const canReadUsers = derived(authStore, ($auth) =>
 	checkPermission($auth.permissions, ResourceType.USERS, ActionType.READ)
 );
@@ -372,7 +364,7 @@ export const canUpdateSettings = derived(authStore, ($auth) =>
 	checkPermission($auth.permissions, ResourceType.SETTINGS, ActionType.UPDATE)
 );
 
-// Check if user has any settings-adjacent permission (for sidebar visibility)
+// True when user can view any settings tab
 export const canAccessSettings = derived(
 	authStore,
 	($auth) =>

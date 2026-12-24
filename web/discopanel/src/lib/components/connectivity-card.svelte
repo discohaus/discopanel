@@ -57,17 +57,17 @@
 		return playerAddress(name, selectedListener?.port);
 	}
 
-	// Detected host addresses feed the direct port list
+	// Fetch detected host addresses for direct connections
 	let proxyStatus = $state<GetProxyStatusResponse | null>(null);
 	onMount(async () => {
 		try {
 			proxyStatus = await rpcClient.proxy.getProxyStatus({}, silentCallOptions);
 		} catch {
-			// Detection failures keep the browser host fallback
+			// Fall back to browser host on error
 		}
 	});
 
-	// Direct ports answer on ips and instant domains alike
+	// Direct connection addresses including IPs and instant domains
 	let directAddrs = $derived(fallbackAddresses(port, proxyStatus));
 
 	function validatePort(p: number) {

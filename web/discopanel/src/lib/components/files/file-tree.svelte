@@ -55,22 +55,20 @@
 	role="tree"
 	onkeydown={onKeydown}
 >
-	<!-- Column header mirrors row layout exactly -->
+	<!-- Header columns align with file tree rows -->
 	<div class="sticky top-0 z-10 flex h-[26px] items-center border-b bg-card pr-3">
-		<!-- Select all column -->
 		<div
 			class="flex w-6 shrink-0 items-center justify-center {hasSelection ? 'visible' : 'invisible'}"
 		>
 			<Checkbox checked={allSelected} onCheckedChange={onSelectAll} class="size-3.5" />
 		</div>
-		<!-- Chevron placeholder -->
+		<!-- Spacer matching row expand chevron -->
 		<div class="w-4 shrink-0"></div>
 		<div class="stat-label flex-1 pl-1">Name</div>
 		<span class="stat-label w-16 shrink-0 text-right">Size</span>
 		<span class="stat-label hidden w-20 shrink-0 text-right sm:inline-block">Modified</span>
 	</div>
 
-	<!-- File rows -->
 	{#each flatFiles as file (file.path)}
 		<FileTreeRow
 			{file}

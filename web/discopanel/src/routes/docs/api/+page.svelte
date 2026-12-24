@@ -69,14 +69,13 @@
 	}
 
 	onMount(() => {
-		// Simulate progress, but gets overridden by actual load state.
+		// Advance progress bar until the iframe reports load status
 		const progressInterval = setInterval(() => {
 			if (loadingProgress < 90) {
 				loadingProgress += 10;
 			}
 		}, 200);
 
-		// Listen for load confirmation
 		const handleMessage = (e: MessageEvent) => {
 			if (e.data?.type === 'scalar-progress') {
 				loadingProgress = e.data.value;
@@ -84,7 +83,7 @@
 				clearInterval(progressInterval);
 				loadingProgress = 100;
 
-				// Small delay for progress, makes transition smoother
+				// Brief delay lets the progress bar finish animating
 				setTimeout(() => {
 					isLoading = false;
 				}, 300);
@@ -93,7 +92,6 @@
 		};
 		window.addEventListener('message', handleMessage);
 
-		// Cleanup on unmount
 		return () => {
 			clearInterval(progressInterval);
 			window.removeEventListener('message', handleMessage);

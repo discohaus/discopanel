@@ -41,18 +41,22 @@ The `//go:embed` directives bake the frontend build into the binary so it serves
 ./discopanel -config /path/to/config.yaml
 ```
 
-All config options can also be set via environment variables with the `DISCOPANEL_` prefix. For example, `server.port` becomes `DISCOPANEL_SERVER_PORT`. Environment variables take precedence over the config file.
+Config options can also be set via environment variables with the `DISCOPANEL_` prefix. For example, `server.port` becomes `DISCOPANEL_SERVER_PORT`. Environment variables take precedence over the config file. [Configuration](/configuration/#environment-variables) covers list and map values and the one option that needs the file.
 
 Building to hack on DiscoPanel rather than just run it? The [Contributing](/contributing/) page covers the development workflow - live-reload dev servers, the protobuf pipeline, and tests.
 
 :::tip[Host path mapping]
 When running the binary directly on a host (not in a Docker container), do **not** set `DISCOPANEL_HOST_DATA_PATH` - it only tells a containerised panel where its data directory lives on the Docker host.
 
-To change where DiscoPanel stores its database and server data, set `DISCOPANEL_DATA_DIR` (or its long form `DISCOPANEL_STORAGE_DATA_DIR`) or configure it in your config file:
+To change where DiscoPanel stores server data, set `DISCOPANEL_DATA_DIR` (or its long form `DISCOPANEL_STORAGE_DATA_DIR`) or configure it in your config file. The database and the panel log do not follow it, so set their paths too (`DISCOPANEL_DATABASE_PATH`, `DISCOPANEL_LOGGING_FILE_PATH`). Otherwise a moved data directory leaves the panel on a new, empty database showing first-user setup:
 
 ```yaml
 storage:
   data_dir: /your/path  # Default: ./data (relative to working directory)
+database:
+  path: /your/path/discopanel.db  # Default: ./data/discopanel.db
+logging:
+  file_path: /your/path/discopanel.log  # Default: ./data/discopanel.log
 ```
 :::
 

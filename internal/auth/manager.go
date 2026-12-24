@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -22,6 +23,8 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -37,7 +40,7 @@ var (
 	ErrInvalidRecoveryKey   = errors.New("invalid recovery key")
 )
 
-// Auth override keys
+// Database setting keys overriding auth config
 const (
 	settingLocalEnabled      = "auth.local.enabled"
 	settingAllowRegistration = "auth.local.allow_registration"
@@ -52,6 +55,8 @@ type Manager struct {
 	cfgMu       sync.RWMutex
 	jwtSecret   []byte
 	recoveryKey string
+	// Guards recoveryKey across concurrent recovery requests
+	recoveryMu sync.Mutex
 }
 
 const jwtSecretSettingKey = "jwt_secret"
@@ -60,7 +65,7 @@ func NewManager(store *db.Store, enforcer *rbac.Enforcer, cfg *config.AuthConfig
 	ctx := context.Background()
 	var secret []byte
 
-	// Config value wins, then DB, then generate and persist
+	// Prefer config secret, then DB, else generate one
 	if cfg.JWTSecret != "" {
 		secret = []byte(cfg.JWTSecret)
 	} else {
@@ -71,7 +76,6 @@ func NewManager(store *db.Store, enforcer *rbac.Enforcer, cfg *config.AuthConfig
 				return nil, fmt.Errorf("failed to decode stored JWT secret: %w", err)
 			}
 		} else {
-			// Generate new secret and persist it
 			secret = make([]byte, 32)
 			if _, err := rand.Read(secret); err != nil {
 				return nil, fmt.Errorf("failed to generate JWT secret: %w", err)
@@ -79,12 +83,11 @@ func NewManager(store *db.Store, enforcer *rbac.Enforcer, cfg *config.AuthConfig
 			if err := store.UpdateSystemSetting(ctx, &v1.SystemSetting{Key: jwtSecretSettingKey, Value: hex.EncodeToString(secret)}); err != nil {
 				return nil, fmt.Errorf("failed to persist JWT secret: %w", err)
 			}
-			// Clean all sessions since old tokens are now invalid
+			// Invalidate existing sessions when rotating JWT secret
 			_ = store.CleanAllSessions(ctx)
 		}
 	}
 
-	// Generate recovery key
 	recoveryBytes := make([]byte, 32)
 	if _, err := rand.Read(recoveryBytes); err != nil {
 		return nil, fmt.Errorf("failed to generate recovery key: %w", err)
@@ -121,20 +124,17 @@ func (m *Manager) Login(ctx context.Context, username, password string) (*v1.Use
 		return nil, nil, "", time.Time{}, ErrUserNotActive
 	}
 
-	// Get user roles
 	roleNames, err := m.store.GetUserRoleNames(ctx, user.Id)
 	if err != nil {
 		return nil, nil, "", time.Time{}, fmt.Errorf("failed to get user roles: %w", err)
 	}
 
-	// Generate token
 	expiresAt := time.Now().Add(m.SessionTTL())
 	token, err := m.generateJWT(user.Id, user.Username, roleNames, expiresAt)
 	if err != nil {
 		return nil, nil, "", time.Time{}, err
 	}
 
-	// Create session
 	session := &v1.Session{
 		Id:        uuid.New().String(),
 		UserId:    user.Id,
@@ -145,7 +145,6 @@ func (m *Manager) Login(ctx context.Context, username, password string) (*v1.Use
 		return nil, nil, "", time.Time{}, err
 	}
 
-	// Update last login
 	user.LastLogin = timestamppb.Now()
 	_ = m.store.UpdateUser(ctx, user)
 
@@ -157,13 +156,11 @@ func (m *Manager) ValidateSession(ctx context.Context, token string) (*v1.User, 
 		return nil, ErrInvalidToken
 	}
 
-	// Validate JWT
 	claims, err := m.validateJWT(token)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get session from database
 	session, err := m.store.GetSession(ctx, token, time.Now().UTC())
 	if err != nil {
 		return nil, ErrSessionExpired
@@ -174,7 +171,6 @@ func (m *Manager) ValidateSession(ctx context.Context, token string) (*v1.User, 
 		return nil, ErrInvalidToken
 	}
 
-	// Get user
 	user, err := m.store.GetUser(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -184,7 +180,6 @@ func (m *Manager) ValidateSession(ctx context.Context, token string) (*v1.User, 
 		return nil, ErrUserNotActive
 	}
 
-	// Get roles
 	roleNames, err := m.store.GetUserRoleNames(ctx, user.Id)
 	if err != nil {
 		return nil, err
@@ -226,6 +221,11 @@ func (m *Manager) CreateLocalUser(ctx context.Context, username, email, password
 }
 
 func (m *Manager) ChangePassword(ctx context.Context, userID, oldPassword, newPassword string) error {
+	return m.ChangePasswordKeepSession(ctx, userID, oldPassword, newPassword, "")
+}
+
+// Changes password and revokes other sessions for the user
+func (m *Manager) ChangePasswordKeepSession(ctx context.Context, userID, oldPassword, newPassword, keepToken string) error {
 	user, err := m.store.GetUser(ctx, userID)
 	if err != nil {
 		return err
@@ -245,7 +245,16 @@ func (m *Manager) ChangePassword(ctx context.Context, userID, oldPassword, newPa
 	}
 
 	user.PasswordHash = hashedPassword
-	return m.store.UpdateUser(ctx, user)
+	return m.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit(clause.Associations).Save(user).Error; err != nil {
+			return err
+		}
+		q := tx.Where("user_id = ?", userID)
+		if keepToken != "" {
+			q = q.Where("token != ?", keepToken)
+		}
+		return q.Delete(&v1.Session{}).Error
+	})
 }
 
 func (m *Manager) AnonymousUser() *v1.User {
@@ -257,7 +266,7 @@ func (m *Manager) AnonymousUser() *v1.User {
 	}
 }
 
-// Synthetic admin identity while auth is disabled
+// Returns admin user used when auth is disabled
 func (m *Manager) SystemUser() *v1.User {
 	return &v1.User{
 		Id:           "admin",
@@ -267,7 +276,7 @@ func (m *Manager) SystemUser() *v1.User {
 	}
 }
 
-// Reports whether the context user holds a global grant
+// Checks if context user has a global permission
 func (m *Manager) Can(ctx context.Context, resource optionsv1.ResourceType, action optionsv1.ActionType) bool {
 	user := GetUserFromContext(ctx)
 	if user == nil {
@@ -289,14 +298,14 @@ func (m *Manager) IsAnyAuthEnabled() bool {
 	return m.config.Local.Enabled || m.config.OIDC.Enabled
 }
 
-// Session lifetime from the live timeout setting
+// Returns session TTL from current config
 func (m *Manager) SessionTTL() time.Duration {
 	m.cfgMu.RLock()
 	defer m.cfgMu.RUnlock()
 	return time.Duration(m.config.SessionTimeout) * time.Second
 }
 
-// Validates bearer token, handles session, API token, or anon
+// Authenticates request from Authorization header or anonymous access
 func (m *Manager) AuthenticateFromHeader(ctx context.Context, authHeader string) (*v1.User, error) {
 	if !m.IsAnyAuthEnabled() {
 		return m.SystemUser(), nil
@@ -333,14 +342,14 @@ func (m *Manager) IsRegistrationAllowed() bool {
 	return m.config.Local.Enabled && m.config.Local.AllowRegistration
 }
 
-// Returns a settings snapshot safe to read without locks
+// Returns a thread-safe copy of auth config
 func (m *Manager) GetConfig() config.AuthConfig {
 	m.cfgMu.RLock()
 	defer m.cfgMu.RUnlock()
 	return *m.config
 }
 
-// Applies db setting overrides so db wins over config.yaml
+// Loads database auth overrides on top of config
 func (m *Manager) loadSettingOverrides(ctx context.Context) {
 	m.cfgMu.Lock()
 	defer m.cfgMu.Unlock()
@@ -366,14 +375,15 @@ func (m *Manager) loadSettingOverrides(ctx context.Context) {
 	}
 }
 
-// UpdateSettings updates mutable auth settings. Only non-nil parameters are applied.
+// Updates non-nil mutable auth settings in database and memory
 func (m *Manager) UpdateSettings(ctx context.Context, localEnabled, allowReg, anonAccess *bool, sessionTimeout *int32) error {
-	// Validate session timeout
 	if sessionTimeout != nil && *sessionTimeout < 300 {
 		return ErrSessionTimeoutMin
 	}
 
-	// Persist and apply each provided field
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+
 	if localEnabled != nil {
 		if err := m.store.UpdateSystemSetting(ctx, &v1.SystemSetting{Key: settingLocalEnabled, Value: strconv.FormatBool(*localEnabled)}); err != nil {
 			return fmt.Errorf("failed to save local auth setting: %w", err)
@@ -405,9 +415,8 @@ func (m *Manager) UpdateSettings(ctx context.Context, localEnabled, allowReg, an
 	return nil
 }
 
-// Creates an API token, plaintext returned and hash stored
+// Creates an API token and stores its SHA-256 hash
 func (m *Manager) GenerateApiToken(ctx context.Context, userID, name string, expiresInDays *int32) (string, *v1.ApiToken, error) {
-	// Generate 32 random bytes
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", nil, fmt.Errorf("failed to generate token: %w", err)
@@ -415,7 +424,6 @@ func (m *Manager) GenerateApiToken(ctx context.Context, userID, name string, exp
 
 	plaintext := "dp_" + base64.RawURLEncoding.EncodeToString(raw)
 
-	// SHA-256 hash for storage
 	hash := sha256.Sum256([]byte(plaintext))
 	hashHex := hex.EncodeToString(hash[:])
 
@@ -439,7 +447,7 @@ func (m *Manager) GenerateApiToken(ctx context.Context, userID, name string, exp
 	return plaintext, token, nil
 }
 
-// Mints a module token, empty user means supermodule
+// Creates a module API token with an explicit role
 func (m *Manager) GenerateModuleToken(ctx context.Context, userID, moduleName, moduleID, role string) (string, *v1.ApiToken, error) {
 	if userID == "" && role == "" {
 		return "", nil, fmt.Errorf("supermodule token requires a module role")
@@ -450,7 +458,6 @@ func (m *Manager) GenerateModuleToken(ctx context.Context, userID, moduleName, m
 		return "", nil, err
 	}
 
-	// Mark as module token
 	token.IsModuleToken = true
 	token.ModuleRole = role
 	if err := m.store.DB().WithContext(ctx).Save(token).Error; err != nil {
@@ -460,28 +467,25 @@ func (m *Manager) GenerateModuleToken(ctx context.Context, userID, moduleName, m
 	return plaintext, token, nil
 }
 
-// Validates a raw dp token and returns the user
+// Validates an API token and resolves its user
 func (m *Manager) ValidateApiToken(ctx context.Context, rawToken string) (*v1.User, error) {
 	if !strings.HasPrefix(rawToken, "dp_") {
 		return nil, ErrInvalidToken
 	}
 
-	// Hash the incoming token
 	hash := sha256.Sum256([]byte(rawToken))
 	hashHex := hex.EncodeToString(hash[:])
 
-	// Look up by hash
 	apiToken, err := m.store.GetApiTokenByHash(ctx, hashHex)
 	if err != nil {
 		return nil, ErrApiTokenNotFound
 	}
 
-	// Check expiry
 	if apiToken.ExpiresAt != nil && apiToken.ExpiresAt.AsTime().Before(time.Now()) {
 		return nil, ErrApiTokenExpired
 	}
 
-	// Supermodule tokens are userless, identity comes from token
+	// Userless supermodule tokens derive identity from token fields
 	if apiToken.IsModuleToken && apiToken.UserId == "" {
 		if apiToken.ModuleRole == "" {
 			return nil, ErrInvalidToken
@@ -497,7 +501,6 @@ func (m *Manager) ValidateApiToken(ctx context.Context, rawToken string) (*v1.Us
 		}, nil
 	}
 
-	// Resolve user
 	user, err := m.store.GetUser(ctx, apiToken.UserId)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get token user: %w", err)
@@ -507,13 +510,14 @@ func (m *Manager) ValidateApiToken(ctx context.Context, rawToken string) (*v1.Us
 		return nil, ErrUserNotActive
 	}
 
-	// Module tokens carry their pinned role, never the creator's
+	// Use pinned module role instead of creator user roles
 	var roleNames []string
 	if apiToken.IsModuleToken {
 		roleNames = []string{"module"}
 		if apiToken.ModuleRole != "" {
 			roleNames = []string{apiToken.ModuleRole}
 		}
+		user.AuthProvider = v1.AuthProvider_AUTH_PROVIDER_MODULE
 	} else {
 		roleNames, err = m.store.GetUserRoleNames(ctx, user.Id)
 		if err != nil {
@@ -521,7 +525,7 @@ func (m *Manager) ValidateApiToken(ctx context.Context, rawToken string) (*v1.Us
 		}
 	}
 
-	// Background-update last_used_at
+	// Update last_used_at timestamp asynchronously
 	go func() {
 		_ = m.store.UpdateApiTokenLastUsed(context.Background(), time.Now().UTC(), apiToken.Id)
 	}()
@@ -531,11 +535,15 @@ func (m *Manager) ValidateApiToken(ctx context.Context, rawToken string) (*v1.Us
 }
 
 func (m *Manager) GetRecoveryKey() string {
+	m.recoveryMu.Lock()
+	defer m.recoveryMu.Unlock()
 	return m.recoveryKey
 }
 
 func (m *Manager) UseRecoveryKey(ctx context.Context, key string) error {
-	if m.recoveryKey == "" || key != m.recoveryKey {
+	m.recoveryMu.Lock()
+	defer m.recoveryMu.Unlock()
+	if m.recoveryKey == "" || subtle.ConstantTimeCompare([]byte(key), []byte(m.recoveryKey)) != 1 {
 		return ErrInvalidRecoveryKey
 	}
 	if err := m.store.ResetAllUsers(ctx); err != nil {

@@ -27,17 +27,17 @@ import (
 
 const MinecraftDefaultPort = 25565
 
-// Docker container name for a module id
+// Returns Docker container name for a module ID
 func ModuleContainerName(moduleID string) string {
 	return "discopanel-module-" + moduleID
 }
 
-// Panel owned host dir for one module's files
+// Returns host data directory for a module
 func ModuleDataDir(dataDir, moduleID string) string {
 	return filepath.Join(dataDir, "modules", moduleID)
 }
 
-// Port the server listens on inside its container
+// Returns internal container listen port for a server
 func InContainerPort(s *v1.Server) int {
 	if len(s.ProxyHostnames) > 0 {
 		return MinecraftDefaultPort
@@ -45,7 +45,7 @@ func InContainerPort(s *v1.Server) int {
 	return int(s.Port)
 }
 
-// Fills transient proxy port from listener rows
+// Populates transient proxy port from listener records
 func (s *Store) HydrateProxyPorts(ctx context.Context, servers ...*v1.Server) error {
 	needed := false
 	for _, server := range servers {
@@ -78,7 +78,7 @@ func (s *Store) HydrateProxyPorts(ctx context.Context, servers ...*v1.Server) er
 	return nil
 }
 
-// Splits every platform force include list into patterns
+// Collects force-include patterns across all modpack platforms
 func ForceIncludePatterns(cfg *v1.ServerProperties) []string {
 	if cfg == nil {
 		return nil
@@ -98,10 +98,10 @@ type Store struct {
 	drift []string
 }
 
-// Bind values one sqlite statement accepts
+// Max bind variables allowed per SQLite statement
 const sqliteMaxVariables = 32766
 
-// Rows per insert that keep the widest table bindable
+// Calculates safe batch insert size for widest model
 func createBatchSize() (int, error) {
 	widest := 0
 	cache := &sync.Map{}
@@ -120,7 +120,7 @@ func createBatchSize() (int, error) {
 
 func NewSQLiteStore(cfg *config.Config) (*Store, error) {
 	dsn := cfg.Database.Path
-	// Pragmas reduce locked database errors under load
+	// Enable WAL and busy timeout to reduce lock errors
 	if dsn != ":memory:" {
 		pragmas := "_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_foreign_keys=on"
 		if strings.Contains(dsn, "?") {
@@ -180,7 +180,7 @@ func (s *Store) DB() *gorm.DB {
 	return s.db
 }
 
-// Lines describing where the live schema left the models
+// Returns schema differences detected during startup
 func (s *Store) SchemaDrift() []string {
 	return s.drift
 }
@@ -193,7 +193,7 @@ func (s *Store) Close() error {
 	return sqlDB.Close()
 }
 
-// Creates the server then seeds its synced properties row
+// Creates server and initializes synced properties row
 func (s *Store) CreateServer(ctx context.Context, server *v1.Server) error {
 	err := s.db.WithContext(ctx).Create(server).Error
 	if err != nil {
@@ -202,7 +202,7 @@ func (s *Store) CreateServer(ctx context.Context, server *v1.Server) error {
 	return s.SyncServerPropertiesWithServer(ctx, server)
 }
 
-// Saves the server then re-syncs its properties row
+// Saves server and syncs its properties row
 func (s *Store) UpdateServer(ctx context.Context, server *v1.Server) error {
 	if err := s.db.WithContext(ctx).Save(server).Error; err != nil {
 		return err
@@ -210,7 +210,7 @@ func (s *Store) UpdateServer(ctx context.Context, server *v1.Server) error {
 	return s.SyncServerPropertiesWithServer(ctx, server)
 }
 
-// Sweeps every child row explicitly, old tables lack live cascades
+// Deletes server and all child rows in a transaction
 func (s *Store) DeleteServer(ctx context.Context, id string) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("id IN (?)", tx.Model(&v1.Module{}).Select("token_id").Where("server_id = ? AND token_id != ''", id)).Delete(&v1.ApiToken{}).Error; err != nil {
@@ -234,12 +234,10 @@ func (s *Store) DeleteServer(ctx context.Context, id string) error {
 	})
 }
 
-// Metrics timestamps stay utc so bare comparisons hold
-
-// Returns ordered samples, aggregated into buckets when bucketSeconds is positive
+// Returns ordered metrics samples with optional time bucketing
 func (s *Store) GetMetricsHistory(ctx context.Context, serverID string, from, to time.Time, bucketSeconds, rawSeconds int) ([]*v1.MetricsSample, error) {
 	if bucketSeconds > 0 {
-		// Default cadence when caller cannot say
+		// Default sample interval when caller omits it
 		if rawSeconds <= 0 {
 			rawSeconds = 30
 		}
@@ -254,7 +252,7 @@ func (s *Store) GetMetricsHistory(ctx context.Context, serverID string, from, to
 	return samples, err
 }
 
-// One bucket the database aggregated for the history query
+// Aggregated metrics row returned by bucketed history query
 type metricsBucketRow struct {
 	ServerID         string  `gorm:"column:server_id"`
 	BucketStart      int64   `gorm:"column:bucket_start"`
@@ -274,7 +272,7 @@ type metricsBucketRow struct {
 	GcPauseMaxMs     float64 `gorm:"column:gc_pause_max_ms"`
 }
 
-// Buckets samples inside the database, row weight is covered seconds
+// Aggregates metrics into time buckets weighted by sample duration
 func (s *Store) bucketedMetricsHistory(ctx context.Context, serverID string, from, to time.Time, bucket int64, rawSeconds int) ([]*v1.MetricsSample, error) {
 	const query = `
 SELECT server_id,
@@ -329,15 +327,15 @@ ORDER BY bucket_start ASC`
 	return samples, nil
 }
 
-// Folds raw samples older than cutoff into buckets
+// Rolls up old raw metrics into coarser time buckets
 func (s *Store) RollupMetricsSamples(ctx context.Context, olderThan time.Time, bucketSeconds int) error {
 	if bucketSeconds <= 0 {
 		return nil
 	}
-	// Whole buckets only so reruns never split one
+	// Align cutoff to bucket boundary so reruns stay idempotent
 	bucket := int64(bucketSeconds)
 	cutoff := time.Unix(olderThan.Unix()/bucket*bucket, 0).UTC()
-	var raw []*v1.MetricsSample // Rows under the cutoff never change, read outside the lock
+	var raw []*v1.MetricsSample // Read immutable rows before opening write transaction
 	if err := s.db.WithContext(ctx).Where("resolution = 0 AND timestamp < ?", cutoff).Find(&raw).Error; err != nil {
 		return err
 	}
@@ -354,7 +352,7 @@ func (s *Store) RollupMetricsSamples(ctx context.Context, olderThan time.Time, b
 	})
 }
 
-// Folds samples into buckets, row weight is covered seconds
+// Aggregates samples into duration-weighted time buckets
 func rollupSamples(samples []*v1.MetricsSample, bucket int64, rawSeconds int) []*v1.MetricsSample {
 	index := make(map[string]*v1.MetricsSample)
 	weights := make(map[*v1.MetricsSample]float64)
@@ -416,7 +414,7 @@ func (s *Store) ClearEphemeralPropertyFields(ctx context.Context, serverID strin
 	return s.UpdateServerProperties(ctx, config)
 }
 
-// Syncs system fields in ServerProperties from Server settings
+// Syncs managed ServerProperties fields from Server settings
 func (s *Store) SyncServerPropertiesWithServer(ctx context.Context, server *v1.Server) error {
 	config, err := s.GetServerProperties(ctx, server.Id)
 	if err != nil {
@@ -452,13 +450,13 @@ func (s *Store) CreateDefaultServerProperties(serverID string) *v1.ServerPropert
 		MaxPlayers:   int32Ptr(20),
 	}
 
-	// Skip global settings lookup when creating global settings
+	// Avoid recursion when creating global settings
 	if serverID == GlobalSettingsID {
 		seedAnnotationDefaults(config)
 		return config
 	}
 
-	// Copies non-nil global settings pointers into the new row
+	// Inherit non-nil defaults from global settings
 	var globalSettings v1.ServerProperties
 	err := s.db.Where("id = ?", GlobalSettingsID).First(&globalSettings).Error
 	if err == nil {
@@ -471,7 +469,7 @@ func (s *Store) CreateDefaultServerProperties(serverID string) *v1.ServerPropert
 			if field.PkgPath != "" {
 				continue
 			}
-			// Server specific fields never inherit
+			// Never inherit per-server fields from global settings
 			if field.Name == "Id" || field.Name == "ServerId" || field.Name == "UpdatedAt" ||
 				field.Name == "RconPassword" ||
 				field.Name == "InitMemory" || field.Name == "MaxMemory" || field.Name == "ServerPort" ||
@@ -489,7 +487,7 @@ func (s *Store) CreateDefaultServerProperties(serverID string) *v1.ServerPropert
 	return config
 }
 
-// Fills unset fields from proto default value annotations
+// Populates unset fields from protobuf default annotations
 func seedAnnotationDefaults(config *v1.ServerProperties) {
 	m := config.ProtoReflect()
 	for _, p := range protometa.Props(m.Descriptor()) {
@@ -503,10 +501,9 @@ func seedAnnotationDefaults(config *v1.ServerProperties) {
 	}
 }
 
-// Server ids are public so the secret must be random
 const rconPasswordAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
-// Generates the default RCON password once at properties creation
+// Generates a random 24-character RCON password
 func generateRCONPassword() string {
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
@@ -519,7 +516,7 @@ func generateRCONPassword() string {
 	return string(out)
 }
 
-// Filters indexed modpacks with optional search terms
+// Searches indexed modpacks with optional filters and pagination
 func (s *Store) SearchIndexedModpacks(ctx context.Context, query string, gameVersion string, modLoader string, indexer string, offset, limit int) ([]*v1.IndexedModpack, int64, error) {
 	db := s.db.WithContext(ctx).Model(&v1.IndexedModpack{})
 
@@ -553,12 +550,12 @@ func (s *Store) SearchIndexedModpacks(ctx context.Context, query string, gameVer
 	return modpacks, total, err
 }
 
-// Checks if any servers are using the specified modpack
+// Finds servers referencing the given modpack
 func (s *Store) CheckModpackInUse(ctx context.Context, modpackID string) ([]*v1.Server, error) {
 	var servers []*v1.Server
 	var configs []*v1.ServerProperties
 
-	// Staged archives carry the id, legacy rows used a slug
+	// Match staged archive paths and legacy manual slugs
 	stagedZip := "/data/modpack-" + modpackID + ".%"
 	legacySlug := "manual-" + modpackID
 
@@ -581,7 +578,7 @@ func (s *Store) CheckModpackInUse(ctx context.Context, modpackID string) ([]*v1.
 	return servers, nil
 }
 
-// Indexed modpack matching a slug or upstream id per indexer
+// Finds indexed modpack by slug or upstream ID
 func (s *Store) FindIndexedModpack(ctx context.Context, indexerNames []string, ref string) (*v1.IndexedModpack, error) {
 	if len(indexerNames) == 0 || ref == "" {
 		return nil, nil
@@ -597,7 +594,7 @@ func (s *Store) FindIndexedModpack(ctx context.Context, indexerNames []string, r
 	return &row, nil
 }
 
-// Operator credential stored under one global settings property key
+// Reads an indexer credential from global settings
 func (s *Store) IndexerCredential(ctx context.Context, property string) (string, error) {
 	global, _, err := s.GetGlobalSettings(ctx)
 	if err != nil {
@@ -615,7 +612,7 @@ func (s *Store) IndexerCredential(ctx context.Context, property string) (string,
 	return value, nil
 }
 
-// Favorited modpack ids as a lookup set
+// Returns favorited modpack IDs as a set
 func (s *Store) FavoriteModpackIDs(ctx context.Context) (map[string]bool, error) {
 	var ids []string
 	if err := s.db.WithContext(ctx).Model(&v1.ModpackFavorite{}).Pluck("modpack_id", &ids).Error; err != nil {
@@ -628,7 +625,7 @@ func (s *Store) FavoriteModpackIDs(ctx context.Context) (map[string]bool, error)
 	return set, nil
 }
 
-// Modpack counts grouped by indexer
+// Returns indexed modpack counts grouped by indexer
 func (s *Store) CountIndexedModpacksByIndexer(ctx context.Context) (map[string]int64, error) {
 	var rows []struct {
 		Indexer string
@@ -645,7 +642,7 @@ func (s *Store) CountIndexedModpacksByIndexer(ctx context.Context) (map[string]i
 	return counts, nil
 }
 
-// Global Settings operations (using ServerProperties with a special ID)
+// Record ID used for global server defaults
 const GlobalSettingsID = "global-settings"
 
 func (s *Store) GetGlobalSettings(ctx context.Context) (*v1.ServerProperties, bool, error) {
@@ -654,7 +651,7 @@ func (s *Store) GetGlobalSettings(ctx context.Context) (*v1.ServerProperties, bo
 	err := s.db.WithContext(ctx).Where("id = ?", GlobalSettingsID).First(&config).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// Create empty global settings, no defaults
+			// Insert empty global settings record
 			created := &v1.ServerProperties{
 				Id:       GlobalSettingsID,
 				ServerId: GlobalSettingsID,
@@ -695,13 +692,12 @@ func (s *Store) SeedGlobalSettings() error {
 	return nil
 }
 
-// Returns the singleton proxy config, defaults when missing
+// Returns singleton proxy config or defaults if missing
 func (s *Store) GetProxyConfig(ctx context.Context) (*v1.ProxyConfig, bool, error) {
 	var config v1.ProxyConfig
 	err := s.db.WithContext(ctx).First(&config).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// Missing row mirrors the file config defaults
 			return &v1.ProxyConfig{
 				Id:          "default",
 				Enabled:     s.cfg.Proxy.Enabled,
@@ -715,7 +711,7 @@ func (s *Store) GetProxyConfig(ctx context.Context) (*v1.ProxyConfig, bool, erro
 	return &config, false, nil
 }
 
-// Persists the singleton proxy config row
+// Saves singleton proxy configuration
 func (s *Store) SaveProxyConfig(ctx context.Context, config *v1.ProxyConfig) error {
 	if config.Id == "" {
 		config.Id = "default"
@@ -723,7 +719,7 @@ func (s *Store) SaveProxyConfig(ctx context.Context, config *v1.ProxyConfig) err
 	return s.UpdateProxyConfig(ctx, config)
 }
 
-// Seeds the fixed system roles when missing
+// Creates built-in system roles if missing
 func (s *Store) SeedSystemRoles() error {
 	ctx := context.Background()
 	roles := []*v1.Role{
@@ -747,7 +743,7 @@ func (s *Store) SeedSystemRoles() error {
 	return nil
 }
 
-// Deletes a role after system and assignment checks
+// Deletes a non-system role and its user assignments
 func (s *Store) DeleteRole(ctx context.Context, id string) error {
 	role, err := s.GetRole(ctx, id)
 	if err != nil {
@@ -764,7 +760,7 @@ func (s *Store) DeleteRole(ctx context.Context, id string) error {
 	})
 }
 
-// Counts users holding one role
+// Counts distinct users assigned to a role
 func (s *Store) CountUsersWithRole(ctx context.Context, roleName string) (int64, error) {
 	var count int64
 	err := s.db.WithContext(ctx).Model(&v1.UserRole{}).
@@ -774,7 +770,7 @@ func (s *Store) CountUsersWithRole(ctx context.Context, roleName string) (int64,
 	return count, err
 }
 
-// Atomically claims one invite use, false when exhausted
+// Atomically increments invite usage if below max uses
 func (s *Store) ClaimInviteUse(ctx context.Context, id string) (bool, error) {
 	res := s.db.WithContext(ctx).Exec(
 		"UPDATE registration_invites SET use_count = use_count + 1 WHERE id = ? AND (max_uses <= 0 OR use_count < max_uses)", id)
@@ -784,13 +780,13 @@ func (s *Store) ClaimInviteUse(ctx context.Context, id string) (bool, error) {
 	return res.RowsAffected > 0, nil
 }
 
-// Returns a claimed invite use after a failed registration
+// Decrements invite usage after a failed registration
 func (s *Store) ReleaseInviteUse(ctx context.Context, id string) error {
 	return s.db.WithContext(ctx).Exec(
 		"UPDATE registration_invites SET use_count = use_count - 1 WHERE id = ? AND use_count > 0", id).Error
 }
 
-// Renames a role and its user assignments together
+// Renames role and updates its user assignments atomically
 func (s *Store) RenameRole(ctx context.Context, role *v1.Role, oldName string) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&v1.UserRole{}).Where("role_name = ?", oldName).Update("role_name", role.Name).Error; err != nil {
@@ -800,7 +796,7 @@ func (s *Store) RenameRole(ctx context.Context, role *v1.Role, oldName string) e
 	})
 }
 
-// Assigns a role once, repeat calls are no-ops
+// Assigns a role to a user idempotently
 func (s *Store) AssignRole(ctx context.Context, userID, roleName string, source v1.RoleSource) error {
 	existing, err := s.GetUserRoleAssignment(ctx, userID, roleName)
 	if err != nil {
@@ -816,7 +812,7 @@ func (s *Store) AssignRole(ctx context.Context, userID, roleName string, source 
 	})
 }
 
-// Role names for a user, system roles first
+// Returns user role names with system roles first
 func (s *Store) GetUserRoleNames(ctx context.Context, userID string) ([]string, error) {
 	var names []string
 	err := s.db.WithContext(ctx).
@@ -832,7 +828,7 @@ func (s *Store) GetUserRoleNames(ctx context.Context, userID string) ([]string, 
 	return names, nil
 }
 
-// Deletes every account row and clears what pointed at them
+// Deletes all auth records and clears module owner references
 func (s *Store) ResetAllUsers(ctx context.Context) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("1 = 1").Delete(&v1.Session{}).Error; err != nil {
@@ -851,7 +847,7 @@ func (s *Store) ResetAllUsers(ctx context.Context) error {
 			return fmt.Errorf("failed to delete users: %w", err)
 		}
 
-		// Modules drop their owner and token, both just deleted
+		// Clear references to deleted users and tokens
 		if err := tx.Model(&v1.Module{}).Where("1 = 1").Updates(map[string]any{"created_by": "", "token_id": ""}).Error; err != nil {
 			return fmt.Errorf("failed to clear module references: %w", err)
 		}
@@ -866,7 +862,7 @@ func (s *Store) PruneTaskExecutions(ctx context.Context, olderThan time.Time) er
 		Delete(&v1.TaskExecution{}).Error
 }
 
-// Transport a protocol rides on, unspecified reads tcp
+// Returns TCP or UDP transport for a module protocol
 func TransportOf(p v1.ModuleProtocol) v1.NetworkTransport {
 	if p == v1.ModuleProtocol_MODULE_PROTOCOL_UDP {
 		return v1.NetworkTransport_NETWORK_TRANSPORT_UDP
@@ -874,7 +870,7 @@ func TransportOf(p v1.ModuleProtocol) v1.NetworkTransport {
 	return v1.NetworkTransport_NETWORK_TRANSPORT_TCP
 }
 
-// Returns enabled tasks subscribed to an event for a server
+// Lists enabled tasks subscribed to a server event
 func (s *Store) ListEventTriggeredTasks(ctx context.Context, serverID string, eventType v1.TriggeredEventType) ([]*v1.ScheduledTask, error) {
 	tasks, err := s.ListEventScheduledTasks(ctx, serverID, v1.TaskStatus_TASK_STATUS_ENABLED, v1.ScheduleType_SCHEDULE_TYPE_EVENT)
 	if err != nil {
@@ -892,10 +888,10 @@ func (s *Store) ListEventTriggeredTasks(ctx context.Context, serverID string, ev
 	return matching, nil
 }
 
-// Keeps the per-server ledger bounded
+// Max action history rows retained per server
 const maxServerActions = 2000
 
-// Appends one action row to the server's ledger
+// Appends an action entry and periodically prunes old rows
 func (s *Store) AppendServerAction(ctx context.Context, action *v1.ServerAction) error {
 	if action.Timestamp == nil {
 		action.Timestamp = timestamppb.Now()
@@ -915,7 +911,7 @@ func (s *Store) pruneServerActions(ctx context.Context, serverID string) {
 		serverID, serverID, maxServerActions)
 }
 
-// Returns ledger rows oldest first, after_id pages forward
+// Lists server actions oldest first after optional ID cursor
 func (s *Store) GetServerActions(ctx context.Context, serverID string, afterID uint) ([]*v1.ServerAction, error) {
 	var actions []*v1.ServerAction
 	q := s.db.WithContext(ctx).Where("server_id = ?", serverID)
@@ -926,7 +922,7 @@ func (s *Store) GetServerActions(ctx context.Context, serverID string, afterID u
 	return actions, err
 }
 
-// Upserts the row holding one user mod toggle, false included
+// Upserts mod record and persists its enabled state
 func (s *Store) SaveModChoice(ctx context.Context, mod *v1.Mod) error {
 	now := time.Now()
 	uploaded := now

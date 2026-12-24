@@ -9,16 +9,16 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Default discoruntime repo, overridable via docker.runtime_image
+// Default runtime image repository
 const DefaultRuntimeImage = "ghcr.io/discohaus/discoruntime"
 
-// Java majors the runtime image publishes
+// Published Java major versions for runtime images
 var SupportedJavaVersions = javaversions.Supported
 
-// Majors with a published GraalVM variant
+// Java major versions with GraalVM runtime images
 var GraalJavaVersions = javaversions.Graal
 
-// Resolves needed Java major, rounded up to nearest published image
+// Resolves required Java major rounded to nearest published image
 func RequiredJavaMajor(mcVersion string) (int, error) {
 	v, err := minecraft.GetJavaVersion(mcVersion)
 	if err != nil {
@@ -31,14 +31,9 @@ func RequiredJavaMajor(mcVersion string) (int, error) {
 	return publishedJavaMajor(required), nil
 }
 
-// Rounds a Java major up to the nearest published image
+// Rounds Java major up to nearest published image
 func publishedJavaMajor(required int) int {
-	for _, supported := range SupportedJavaVersions {
-		if supported >= required {
-			return supported
-		}
-	}
-	return SupportedJavaVersions[len(SupportedJavaVersions)-1]
+	return javaversions.Published(required)
 }
 
 // Returns the image tag for a Java major
@@ -68,7 +63,7 @@ func (c *Client) runtimeRepository() string {
 	return DefaultRuntimeImage
 }
 
-// Returns the full runtime image reference for a Java major
+// Returns full runtime image reference for a Java major
 func (c *Client) RuntimeImage(javaMajor int) string {
 	return c.runtimeRepository() + ":" + RuntimeImageTag(javaMajor)
 }
@@ -78,7 +73,7 @@ func (c *Client) RuntimeImageForTag(tag string) string {
 	return c.runtimeRepository() + ":" + tag
 }
 
-// Stored tag wins, then resolved Java, then network lookup
+// Resolves image from saved tag, Java version, or lookup
 func (c *Client) DesiredImage(server *v1.Server) (string, error) {
 	if server.DockerImage != "" {
 		return c.RuntimeImageForTag(server.DockerImage), nil
@@ -98,7 +93,7 @@ func IsValidRuntimeTag(tag string) bool {
 	return javaversions.ValidTag(tag)
 }
 
-// Lists runtime image variants, newest first, GraalVM last
+// Lists runtime image variants newest first then GraalVM
 func RuntimeImages() []*v1.DockerImage {
 	images := make([]*v1.DockerImage, 0, len(SupportedJavaVersions)+len(GraalJavaVersions))
 	for i := len(SupportedJavaVersions) - 1; i >= 0; i-- {

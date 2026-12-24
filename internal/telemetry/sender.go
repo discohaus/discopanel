@@ -19,19 +19,19 @@ import (
 	"gorm.io/gorm"
 )
 
-// When this process came up, uptime counts from here
+// Process start time used to compute uptime
 var processStart = time.Now()
 
-// Settings row holding the operator's on or off choice
+// System setting key storing telemetry opt-in state
 const enabledSettingKey = "telemetry.enabled"
 
-// Returned when a hosted panel tries to change the heartbeat
+// Returned when toggling telemetry on a hosted panel
 var ErrManaged = errors.New("telemetry is managed by discohaus on a hosted panel")
 
-// Returned when the config file forces the heartbeat off
+// Returned when telemetry is locked off in config
 var ErrConfigDisabled = errors.New("telemetry.enabled is false in the config, the switch is locked")
 
-// Sends heartbeats on the hub's cadence and remembers the last answer
+// Sends periodic heartbeats and caches the latest hub response
 type Sender struct {
 	store  *storage.Store
 	docker *docker.Client
@@ -48,7 +48,7 @@ type Sender struct {
 	failures  int
 	lastWarn  time.Time
 
-	// Nudges the loop after a toggle
+	// Wakes background loop after enabled state changes
 	wake      chan struct{}
 	stop      chan struct{}
 	done      chan struct{}
@@ -56,7 +56,7 @@ type Sender struct {
 	stopOnce  sync.Once
 }
 
-// Creates a sender with the persisted choice, nothing runs until Start
+// Creates telemetry sender without starting background loop
 func New(store *storage.Store, dockerClient *docker.Client, cfg *config.Config, diag *diagnostics.Runner, log *logger.Logger) *Sender {
 	s := &Sender{
 		store:  store,
@@ -72,8 +72,7 @@ func New(store *storage.Store, dockerClient *docker.Client, cfg *config.Config, 
 	return s
 }
 
-// Reads the persisted choice, hosted panels and a missing row mean on
-// Config false wins over the row
+// Loads persisted telemetry state with hosted and config overrides
 func (s *Sender) loadEnabled() bool {
 	if hub.Hosted() {
 		return true
@@ -94,24 +93,24 @@ func (s *Sender) loadEnabled() bool {
 	return row.Value != "false"
 }
 
-// True while heartbeats go out
+// Reports whether telemetry heartbeats are currently enabled
 func (s *Sender) Enabled() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.enabled
 }
 
-// True on a hosted panel, where the heartbeat cannot be turned off
+// Reports whether telemetry is managed by a hosted deployment
 func (s *Sender) Managed() bool {
 	return hub.Hosted()
 }
 
-// True when the config file forces the heartbeat off
+// Reports whether telemetry is disabled via config file
 func (s *Sender) ConfigDisabled() bool {
 	return !hub.Hosted() && !s.cfg.Telemetry.Enabled
 }
 
-// Persists the choice and beats at once when turned on
+// Saves telemetry preference and triggers immediate send when enabled
 func (s *Sender) SetEnabled(ctx context.Context, on bool) error {
 	if hub.Hosted() {
 		return ErrManaged
@@ -140,12 +139,12 @@ func (s *Sender) SetEnabled(ctx context.Context, on bool) error {
 	return nil
 }
 
-// Starts the heartbeat loop, the first beat goes out after FirstDelay
+// Starts background heartbeat loop once
 func (s *Sender) Start() {
 	s.startOnce.Do(func() { go s.loop() })
 }
 
-// Stops the loop and waits for an in flight heartbeat to finish
+// Stops heartbeat loop and waits for shutdown
 func (s *Sender) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.stop)
@@ -154,15 +153,14 @@ func (s *Sender) Stop() {
 	})
 }
 
-// Last answer the hub gave, when it arrived, and the error of the most recent attempt
-// A nil answer means no heartbeat has succeeded yet
+// Returns last hub response, timestamp, and latest attempt error
 func (s *Sender) LastHeartbeat() (*hub.HeartbeatResponse, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.last, s.lastAt, s.lastErr
 }
 
-// Runs heartbeats until Stop, parking while turned off
+// Runs periodic heartbeats until stopped
 func (s *Sender) loop() {
 	defer close(s.done)
 	delay := FirstDelay
@@ -173,7 +171,7 @@ func (s *Sender) loop() {
 				return
 			case <-s.wake:
 			}
-			// Turned back on, beat right away
+			// Send immediately after being re-enabled
 			delay = 0
 			continue
 		}
@@ -194,7 +192,7 @@ func (s *Sender) loop() {
 	}
 }
 
-// Books the outcome of one attempt and picks the next delay
+// Records heartbeat outcome and returns next wait duration
 func (s *Sender) record(resp *hub.HeartbeatResponse, err error) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,7 +221,7 @@ func (s *Sender) record(resp *hub.HeartbeatResponse, err error) time.Duration {
 	return delay
 }
 
-// Gathers facts and sends one heartbeat
+// Collects current facts and sends one heartbeat
 func (s *Sender) beat(ctx context.Context) (*hub.HeartbeatResponse, error) {
 	facts, err := s.Facts(ctx)
 	if err != nil {
@@ -232,7 +230,7 @@ func (s *Sender) beat(ctx context.Context) (*hub.HeartbeatResponse, error) {
 	return hub.Heartbeat(ctx, BuildPayload(facts))
 }
 
-// Everything the next heartbeat reports, read fresh from the panel
+// Collects current panel facts for a heartbeat payload
 func (s *Sender) Facts(ctx context.Context) (Facts, error) {
 	port, err := strconv.Atoi(s.cfg.Server.Port)
 	if err != nil {
@@ -246,7 +244,7 @@ func (s *Sender) Facts(ctx context.Context) (Facts, error) {
 	if err != nil {
 		return Facts{}, fmt.Errorf("list modules: %w", err)
 	}
-	// A daemon that does not answer has no version to report, the heartbeat still goes out
+	// Continue without Docker version if daemon is unreachable
 	dockerVersion, err := s.docker.ServerVersion(ctx)
 	if err != nil {
 		dockerVersion = ""

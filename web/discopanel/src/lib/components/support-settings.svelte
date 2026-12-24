@@ -59,7 +59,7 @@
 			: 'First check-in pending';
 	});
 
-	// Bundle runs hand their fresh report to the panel below
+	// Pass generated diagnostic report to diagnostics panel
 	let diagReport = $state<DiagnosticReport | null>(null);
 	let bundlePath = $state<string | null>(null);
 	let referenceId = $state<string | null>(null);
@@ -69,7 +69,6 @@
 	let issueDescription = $state('');
 	let stepsToReproduce = $state('');
 
-	// Server selection
 	let servers = $state<ServerType[]>([]);
 	let selectedServerIds = new SvelteSet<string>();
 	let serverSectionExpanded = $state(false);
@@ -143,7 +142,7 @@
 		selectedServerIds.clear();
 	}
 
-	// Polls a bundle job until it leaves the running state
+	// Poll bundle job until completion or failure
 	async function waitForBundle(bundleId: string): Promise<GetSupportBundleResponse> {
 		let failures = 0;
 		for (;;) {
@@ -153,7 +152,7 @@
 				if (res.state !== SupportBundleState.RUNNING) return res;
 			} catch (error) {
 				if (error instanceof ConnectError && error.code === Code.NotFound) throw error;
-				// Short polls ride out a dropped connection
+				// Tolerate up to 5 transient poll failures
 				if (++failures >= 5) throw error;
 			}
 			await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -238,12 +237,11 @@
 				{ bundleId: bundlePath },
 				silentCallOptions
 			);
-			// Streams the archive through the download session
+			// Trigger browser download via session endpoint
 			const a = document.createElement('a');
 			a.href = `/api/v1/download/${response.sessionId}`;
 			a.download = response.filename;
 			a.click();
-			// Clears the bundle path after download
 			bundlePath = null;
 			notify.success('Support bundle download started');
 		} catch (error) {

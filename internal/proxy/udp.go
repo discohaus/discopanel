@@ -21,7 +21,7 @@ const (
 
 var errUDPSessionsFull = errors.New("udp session table full")
 
-// Forwards UDP per client, tracking one backend socket each
+// Relays UDP packets using one backend socket per client
 type UDPProxy struct {
 	listenAddr string
 	logger     *logger.Logger
@@ -69,14 +69,14 @@ func NewUDPProxy(cfg *Config) *UDPProxy {
 	}
 }
 
-// Returns the current counters under the config lock
+// Returns active route stats under lock
 func (p *UDPProxy) statsRef() *RouteStats {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.stats
 }
 
-// Copies the relay's counters, live sessions gauge included
+// Snapshots UDP relay counters and active session count
 func (p *UDPProxy) StatsSnapshot() *v1.ProxyRoute {
 	snap := p.statsRef().Snapshot()
 	p.sessionsMu.Lock()
@@ -136,7 +136,7 @@ func (p *UDPProxy) Stop() error {
 	return nil
 }
 
-// Sets the relay backend, only one route supported
+// Sets the single backend route for UDP relay
 func (p *UDPProxy) SetRoute(route Route) {
 	route.Protocol = v1.ModuleProtocol_MODULE_PROTOCOL_UDP
 	p.mu.Lock()
@@ -145,7 +145,7 @@ func (p *UDPProxy) SetRoute(route Route) {
 	p.route = route
 	p.backendHost = route.BackendHost
 	p.backendPort = route.BackendPort
-	// Fresh counters keep an old owner's totals out
+	// Reset counters when route owner changes
 	if ownerChanged {
 		p.stats = &RouteStats{}
 	}
@@ -156,7 +156,7 @@ func (p *UDPProxy) SetRoute(route Route) {
 	}
 }
 
-// Returns the relay route, UDP only has one
+// Returns the active UDP relay route
 func (p *UDPProxy) Route() (Route, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -210,7 +210,7 @@ func (p *UDPProxy) proxyLoop(conn *net.UDPConn) {
 	}
 }
 
-// Gets or creates a session, avoids lock order with Stop
+// Looks up or creates a backend socket per client
 func (p *UDPProxy) getOrCreateSession(clientAddr *net.UDPAddr) (*udpSession, error) {
 	clientKey := clientAddr.String()
 
@@ -253,7 +253,7 @@ func (p *UDPProxy) getOrCreateSession(clientAddr *net.UDPAddr) (*udpSession, err
 
 	p.sessionsMu.Lock()
 	if existing, ok := p.sessions[clientKey]; ok {
-		// Lost a creation race - keep the established session
+		// Reuse existing session if another goroutine created it
 		p.sessionsMu.Unlock()
 		backendConn.Close()
 		return existing, nil
@@ -316,7 +316,7 @@ func (p *UDPProxy) removeSession(clientKey string) {
 	}
 }
 
-// Closes every session, used on stop and backend change
+// Closes all active UDP client sessions
 func (p *UDPProxy) flushSessions() {
 	p.sessionsMu.Lock()
 	defer p.sessionsMu.Unlock()

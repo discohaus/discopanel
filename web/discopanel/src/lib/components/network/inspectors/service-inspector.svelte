@@ -25,7 +25,7 @@
 	let isHttp = $derived(service.protocols.includes(ModuleProtocol.HTTP));
 	let isMinecraft = $derived(service.protocols.includes(ModuleProtocol.MINECRAFT));
 
-	// Addresses shaped by every lane the service rides
+	// Format join addresses for each hostname and protocol
 	let addresses = $derived.by(() => {
 		const out: string[] = [];
 		for (const name of service.hostnames) {
@@ -39,7 +39,7 @@
 	});
 
 	let addressLabel = $derived(isMinecraft ? 'Player address' : isHttp ? 'Web address' : 'Address');
-	// Per name state matches, one route speaks for the service
+	// All hostnames share status so use the first route
 	let route = $derived(service.routes[0] ?? null);
 	let stats = $derived(route ? routeStatsSummary(route) : '');
 	let isModule = $derived(service.ownerKind === NetworkOwnerKind.MODULE);

@@ -15,25 +15,6 @@ import (
 	"github.com/google/uuid"
 )
 
-/* THE RULE OF PROXY / PORTS AND THEIR RESERVATIONS
-
-Example w/ one port (one listener):
-
-On its TCP socket:
-unlimited minecraft routes (hostname namespace per protocol) plus at most one minecraft catch all as the default destination for unmatched names,
-unlimited HTTP routes (own namespace, same hostname as an MC route is legal because the protocol sniff disambiguates before any hostname table is consulted),
-the panel claims its own port with the catch all plus a named route per panel hostname, so nothing can take the panel's names while other hostnames still multiplex,
-plus at most one hostname-less TCP relay as the fallback when neither parser matches.
-
-On its UDP socket:
-at most one relay.
-
-
-Dispatch is peek-and-descend: MC handshake? → MC table → HTTP Host? → HTTP table → TCP relay → descriptive error; UDP → relay → drop.
-
-Encrypted relay bytes pass through untouched, backends terminate them.
-*/
-
 // Owner kinds for network reservations
 const (
 	OwnerServer   = "server"
@@ -42,24 +23,24 @@ const (
 	OwnerPanel    = "panel"
 )
 
-// Listener row id reserved for the panel port
+// Listener ID reserved for the panel web socket
 const PanelListenerID = "panel"
 
-// How a reservation occupies its port
+// Type of port reservation held by an owner
 type resKind int
 
 const (
-	// Direct host bind owns the port outright
+	// Exclusive host port binding
 	kindExclusive resKind = iota
-	// Protocol neutral listener socket
+	// Shared proxy listener socket
 	kindSocket
-	// Hostname route inside a protocol lane
+	// Hostname-based route within a protocol lane
 	kindRouted
-	// Hostnameless fallback forward, one per transport
+	// Raw TCP or UDP fallback relay
 	kindRelay
 )
 
-// One checked out slice of the host network space
+// Single port and hostname reservation record
 type Reservation struct {
 	Port      int
 	Transport v1.NetworkTransport
@@ -71,13 +52,13 @@ type Reservation struct {
 	Detail    string
 }
 
-// Who is asking for or holding reservations
+// Resource requesting or owning network reservations
 type NetOwner struct {
 	Kind string
 	ID   string
 }
 
-// One endpoint a caller wants to check out
+// Requested port and routing reservation
 type NetRequest struct {
 	Port     int
 	Protocol v1.ModuleProtocol
@@ -88,7 +69,7 @@ type NetRequest struct {
 	Detail   string
 }
 
-// Conflict raised when a checkout loses to a holder
+// Error returned when a network reservation conflicts
 type NetConflictError struct {
 	Port   int
 	Reason string
@@ -98,35 +79,35 @@ func (e *NetConflictError) Error() string {
 	return e.Reason
 }
 
-// Pending checkout not yet persisted by its caller
+// Uncommitted network reservation held during DB write
 type pendingClaim struct {
 	owner   NetOwner
 	held    []Reservation
 	created time.Time
 }
 
-// Claims self expire when a caller leaks one
+// Expiration timeout for uncommitted network claims
 const claimTTL = 60 * time.Second
 
-// Handle for a granted checkout, settle after persisting
+// Handle for confirming or releasing a pending claim
 type NetClaim struct {
 	m  *Manager
 	id uint64
 }
 
-// Marks the checkout persisted, derivation takes over
+// Releases pending claim after saving to the database
 func (c *NetClaim) Confirm() {
 	if c == nil || c.m == nil {
 		return
 	}
 	logger := c.m.logger
 	if !c.settle() {
-		// Persist landed after the sweep, rows may now clash
+		// Warn if database save completed after claim expired
 		logger.Warn("Network claim confirmed after expiry, run a sync to surface conflicts")
 	}
 }
 
-// Drops the checkout after a failed persist
+// Cancels pending claim after a failed database write
 func (c *NetClaim) Release() {
 	c.settle()
 }
@@ -145,17 +126,17 @@ func (c *NetClaim) settle() bool {
 
 var hostnamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
-// Config side normalizer, wire names use normalizeWireHostname
+// Normalizes configured hostnames to lowercase without trailing dots
 func NormalizeHostname(hostname string) string {
 	return strings.ToLower(strings.TrimSpace(hostname))
 }
 
-// Reports whether a hostname passes the routing pattern
+// Validates hostname syntax for proxy routing
 func ValidHostname(hostname string) bool {
 	return hostnamePattern.MatchString(hostname)
 }
 
-// Canonical hostname set, sorted so order never means anything
+// Validates, deduplicates, and sorts a list of hostnames
 func NormalizeHostnames(names []string) ([]string, error) {
 	var out []string
 	seen := make(map[string]bool, len(names))
@@ -174,7 +155,7 @@ func NormalizeHostnames(names []string) ([]string, error) {
 	return out, nil
 }
 
-// Builds routed panel requests for hostname claims
+// Builds HTTP reservation requests for panel hostnames
 func (m *Manager) panelHostnameRequests(hostnames []string) []NetRequest {
 	port := m.panelWebPort()
 	if port <= 0 {
@@ -193,7 +174,7 @@ func (m *Manager) panelHostnameRequests(hostnames []string) []NetRequest {
 	return reqs
 }
 
-// Claims panel names until the caller persists them
+// Reserves panel hostnames until saved to the database
 func (m *Manager) CheckoutPanelHostnames(ctx context.Context, hostnames []string) (*NetClaim, error) {
 	reqs := m.panelHostnameRequests(hostnames)
 	if len(reqs) == 0 {
@@ -202,7 +183,7 @@ func (m *Manager) CheckoutPanelHostnames(ctx context.Context, hostnames []string
 	return m.CheckoutNetwork(ctx, NetOwner{Kind: OwnerPanel, ID: OwnerPanel}, reqs)
 }
 
-// Hostnames a routed port serves, flag adds catch all
+// Resolves hostnames and optional catch-all for a port
 func routedHostnames(port *v1.NetworkPort, fallback []string) []string {
 	var out []string
 	seen := make(map[string]bool)
@@ -217,7 +198,7 @@ func routedHostnames(port *v1.NetworkPort, fallback []string) []string {
 	if len(out) == 0 {
 		out = append(out, fallback...)
 	}
-	// Catch all rides the flag, never inference
+	// Only add catch-all when explicitly enabled
 	switch port.Protocol {
 	case v1.ModuleProtocol_MODULE_PROTOCOL_HTTP, v1.ModuleProtocol_MODULE_PROTOCOL_MINECRAFT:
 		if port.CatchAll {
@@ -227,7 +208,7 @@ func routedHostnames(port *v1.NetworkPort, fallback []string) []string {
 	return out
 }
 
-// Turns one request into a validated reservation
+// Converts a network request into a validated reservation
 func (m *Manager) reservationFromRequest(owner NetOwner, req NetRequest) (Reservation, error) {
 	if req.Port < 1 || req.Port > 65535 {
 		return Reservation{}, &NetConflictError{Port: req.Port, Reason: fmt.Sprintf("port %d is out of range", req.Port)}
@@ -260,7 +241,7 @@ func (m *Manager) reservationFromRequest(owner NetOwner, req NetRequest) (Reserv
 	return res, nil
 }
 
-// Reports whether two reservations fight over the same slice
+// Reports whether two network reservations conflict
 func reservationsConflict(a, b *Reservation) bool {
 	if a.Port != b.Port || a.Transport != b.Transport {
 		return false
@@ -275,13 +256,13 @@ func reservationsConflict(a, b *Reservation) bool {
 	case kindSocket, kindRelay:
 		return true
 	case kindRouted:
-		// Hostnames only collide inside one protocol lane
+		// Hostnames only conflict within the same protocol
 		return a.Protocol == b.Protocol && strings.EqualFold(a.Hostname, b.Hostname)
 	}
 	return false
 }
 
-// Explains why a holder blocks the requested slice
+// Formats a conflict reason against an existing reservation
 func conflictReason(want, holder *Reservation) string {
 	who := holder.OwnerKind
 	if holder.Detail != "" {
@@ -300,7 +281,7 @@ func conflictReason(want, holder *Reservation) string {
 	return fmt.Sprintf("port %d/%s is already in use by %s", want.Port, transport, who)
 }
 
-// Validates routing needs on one proxied port
+// Validates hostname requirements for a proxied port
 func ValidatePortRouting(port *v1.NetworkPort, fallbackHostnames []string) error {
 	if port == nil || !port.ProxyEnabled {
 		return nil
@@ -328,7 +309,7 @@ func (m *Manager) ModuleNetRequests(ctx context.Context, module *v1.Module, serv
 	return PortNetRequests(module.Ports, fallback, enabled)
 }
 
-// One request per port and hostname pair
+// Converts network ports into reservation requests
 func PortNetRequests(ports []*v1.NetworkPort, fallbackHostnames []string, proxyOn bool) []NetRequest {
 	var reqs []NetRequest
 	for _, port := range ports {
@@ -380,7 +361,7 @@ func ServerProxiedNetRequests(hostnames []string, listenerPort int, additional [
 			Detail:   "proxy route",
 		})
 	}
-	// Empty hostname claims the port's single mc catch all
+	// Empty hostname reserves the Minecraft catch-all route
 	if catchAll {
 		reqs = append(reqs, NetRequest{
 			Port:     listenerPort,
@@ -392,11 +373,11 @@ func ServerProxiedNetRequests(hostnames []string, listenerPort int, additional [
 	return append(reqs, PortNetRequests(additional, hostnames, proxyOn)...)
 }
 
-// Derives every live reservation from the database and config
+// Computes all active network reservations from DB and config
 func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error) {
 	var all []Reservation
 
-	// Panel socket multiplexes like any listener port
+	// Reserve panel socket port and its HTTP routes
 	if p := m.panelWebPort(); p > 0 {
 		all = append(all, Reservation{
 			Port:      p,
@@ -406,7 +387,7 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 			OwnerID:   OwnerPanel,
 			Detail:    "web interface",
 		})
-		// Catch all is an explicit setting, never a default
+		// Only reserve panel catch-all when explicitly configured
 		if m.panelCatchAll {
 			all = append(all, Reservation{
 				Port:      p,
@@ -418,7 +399,6 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 				Detail:    "web interface",
 			})
 		}
-		// Every panel hostname gets a named claim
 		for _, name := range m.panelNames {
 			all = append(all, Reservation{
 				Port:      p,
@@ -431,7 +411,7 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 				Detail:    "web interface",
 			})
 		}
-		// Agent paths stay claimed no matter the catch all
+		// Reserve internal agent hostnames regardless of catch-all
 		claimed := make(map[string]bool, len(m.panelNames))
 		for _, name := range m.panelNames {
 			claimed[name] = true
@@ -453,7 +433,7 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 		}
 	}
 
-	// Listener rows hold their ports even while disabled
+	// Keep listener port reservations even when disabled
 	listeners, err := m.store.ListProxyListeners(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list proxy listeners: %w", err)
@@ -461,7 +441,7 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 	listenersByID := make(map[string]*v1.ProxyListener, len(listeners))
 	for _, l := range listeners {
 		listenersByID[l.Id] = l
-		// Panel row rides the panel socket reservation above
+		// Skip panel row already reserved above
 		if l.Id == PanelListenerID {
 			continue
 		}
@@ -513,7 +493,7 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 		if srv := serversByID[mod.ServerId]; srv != nil {
 			hostnames = srv.ProxyHostnames
 		}
-		// Global modules use panel names
+		// Fall back to panel hostnames for global modules
 		hostnames = m.moduleFallbackLocked(ctx, hostnames)
 		for _, req := range PortNetRequests(mod.Ports, hostnames, m.enabled) {
 			if res, err := m.reservationFromRequest(owner, req); err == nil {
@@ -525,14 +505,14 @@ func (m *Manager) reservationsLocked(ctx context.Context) ([]Reservation, error)
 	return all, nil
 }
 
-// Snapshot of persisted reservations for the topology surface
+// Returns all persisted network reservations
 func (m *Manager) Reservations(ctx context.Context) ([]Reservation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.reservationsLocked(ctx)
 }
 
-// Maps an owner kind string onto its wire enum
+// Converts owner kind string to proto enum
 func OwnerKindProto(kind string) v1.NetworkOwnerKind {
 	switch kind {
 	case OwnerServer:
@@ -547,7 +527,7 @@ func OwnerKindProto(kind string) v1.NetworkOwnerKind {
 	return v1.NetworkOwnerKind_NETWORK_OWNER_KIND_UNSPECIFIED
 }
 
-// Maps a reservation onto its wire message
+// Converts a reservation to its proto representation
 func (r Reservation) Proto() *v1.NetworkReservation {
 	kind := v1.NetworkReservationKind_NETWORK_RESERVATION_KIND_UNSPECIFIED
 	switch r.Kind {
@@ -572,7 +552,7 @@ func (r Reservation) Proto() *v1.NetworkReservation {
 	}
 }
 
-// Sweeps leaked claims, caller must hold the lock
+// Deletes expired pending claims while caller holds mutex
 func (m *Manager) sweepClaimsLocked() {
 	now := time.Now()
 	for id, claim := range m.pendingClaims {
@@ -583,7 +563,7 @@ func (m *Manager) sweepClaimsLocked() {
 	}
 }
 
-// Live reservations plus unexpired pending claims
+// Returns persisted reservations plus active pending claims
 func (m *Manager) reservationsWithPendingLocked(ctx context.Context, exclude NetOwner) ([]Reservation, error) {
 	m.sweepClaimsLocked()
 	all, err := m.reservationsLocked(ctx)
@@ -606,7 +586,7 @@ func (m *Manager) reservationsWithPendingLocked(ctx context.Context, exclude Net
 	return held, nil
 }
 
-// Checks out network slices, settle the claim after persisting
+// Validates and reserves requested ports until confirmed
 func (m *Manager) CheckoutNetwork(ctx context.Context, owner NetOwner, reqs []NetRequest) (*NetClaim, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -620,7 +600,7 @@ func (m *Manager) CheckoutNetwork(ctx context.Context, owner NetOwner, reqs []Ne
 		wanted = append(wanted, res)
 	}
 
-	// Requests in one checkout must not fight each other
+	// Reject conflicting requests within the same checkout
 	for i := range wanted {
 		for j := i + 1; j < len(wanted); j++ {
 			if reservationsConflict(&wanted[i], &wanted[j]) {
@@ -653,7 +633,7 @@ func (m *Manager) CheckoutNetwork(ctx context.Context, owner NetOwner, reqs []Ne
 	return &NetClaim{m: m, id: id}, nil
 }
 
-// Distinct ports a request set wants a listener on
+// Returns unique ports requiring proxy listeners
 func ListenerPortsNeeded(reqs []NetRequest) []int {
 	seen := make(map[int]bool)
 	var ports []int
@@ -667,7 +647,7 @@ func ListenerPortsNeeded(reqs []NetRequest) []int {
 	return ports
 }
 
-// Creates missing listener rows for routed and relay ports
+// Creates missing proxy listener rows for requested ports
 func (m *Manager) EnsureListenersFor(ctx context.Context, reqs []NetRequest) error {
 	ports := ListenerPortsNeeded(reqs)
 	if len(ports) == 0 {
@@ -685,7 +665,7 @@ func (m *Manager) EnsureListenersFor(ctx context.Context, reqs []NetRequest) err
 		have[int(l.Port)] = true
 	}
 	for _, port := range ports {
-		// Panel socket serves its own port, never a row here
+		// Skip panel port managed separately
 		if have[port] || port == m.panelWebPort() {
 			continue
 		}
@@ -696,7 +676,7 @@ func (m *Manager) EnsureListenersFor(ctx context.Context, reqs []NetRequest) err
 	return nil
 }
 
-// Persists one auto listener row after a socket claim check
+// Creates an auto-managed listener row after conflict check
 func (m *Manager) createListenerRowLocked(ctx context.Context, port int) (*v1.ProxyListener, error) {
 	listener := &v1.ProxyListener{
 		Id:          uuid.New().String(),
@@ -729,7 +709,7 @@ func (m *Manager) createListenerRowLocked(ctx context.Context, port int) (*v1.Pr
 	return listener, nil
 }
 
-// Validates requests without holding a claim
+// Checks network requests for conflicts without reserving
 func (m *Manager) ValidateNetwork(ctx context.Context, owner NetOwner, reqs []NetRequest) error {
 	claim, err := m.CheckoutNetwork(ctx, owner, reqs)
 	if claim != nil {
@@ -738,7 +718,7 @@ func (m *Manager) ValidateNetwork(ctx context.Context, owner NetOwner, reqs []Ne
 	return err
 }
 
-// Options for scanning out a free port
+// Options for finding an unused network port
 type FreePortOpts struct {
 	Protocol   v1.ModuleProtocol
 	Start      int
@@ -747,14 +727,14 @@ type FreePortOpts struct {
 	Exclude    map[int]bool
 }
 
-// Finds the first port free across the whole registry
+// Finds the first unused port matching the options
 func (m *Manager) FindFreePort(ctx context.Context, opts FreePortOpts) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.findFreePortLocked(ctx, opts)
 }
 
-// Free port scan, caller must hold the lock
+// Scans for a free port while caller holds mutex
 func (m *Manager) findFreePortLocked(ctx context.Context, opts FreePortOpts) (int, error) {
 	held, err := m.reservationsWithPendingLocked(ctx, NetOwner{})
 	if err != nil {
@@ -789,7 +769,7 @@ func (m *Manager) findFreePortLocked(ctx context.Context, opts FreePortOpts) (in
 	return 0, fmt.Errorf("no free port between %d and %d", opts.Start, opts.End)
 }
 
-// Every port with any reservation, for UI hints
+// Returns all ports with active reservations
 func (m *Manager) UsedNetworkPorts(ctx context.Context) ([]int32, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

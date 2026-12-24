@@ -25,7 +25,7 @@
 		try {
 			const response = await rpcClient.support.getApplicationLogs(
 				{
-					tail: 500 // Fetches last 500 lines
+					tail: 500
 				},
 				silentCallOptions
 			);
@@ -37,7 +37,7 @@
 				notify.success('Logs refreshed');
 			}
 
-			// Keeps view pinned to newest line
+			// Auto-scroll to latest log line when pinned
 			if (pinned && logContainer) {
 				setTimeout(() => {
 					if (logContainer) {
@@ -57,7 +57,7 @@
 		}
 	}
 
-	// Scrolling away unpins, returning to the bottom repins
+	// Unpin auto-scroll when user scrolls up
 	function handleScroll() {
 		if (!logContainer) return;
 		const { scrollTop, scrollHeight, clientHeight } = logContainer;
@@ -86,7 +86,6 @@
 	onMount(() => {
 		loadLogs();
 		unregisterRefresh = registerRefresh(() => loadLogs(true));
-		// Refreshes logs every 5 seconds
 		refreshInterval = setInterval(() => loadLogs(), 5000);
 	});
 

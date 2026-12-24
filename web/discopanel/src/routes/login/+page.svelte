@@ -32,21 +32,18 @@
 	let oidcEnabled = $state(false);
 	let localAuthEnabled = $state(true);
 
-	// Recovery state
 	let showRecovery = $state(false);
 	let recoveryKey = $state('');
 
 	// Blocks the form while an SSO callback validates
 	let validatingSso = $state(false);
 
-	// Invite state
 	let inviteCode = $state('');
 	let inviteValid = $state(false);
 	let inviteRequiresPin = $state(false);
 	let inviteDescription = $state('');
 	let invitePin = $state('');
 
-	// OIDC Callback
 	const ssoErrorMessages: Record<string, string> = {
 		provider_unavailable: 'The identity provider could not be reached. Try again in a moment.',
 		access_denied:
@@ -56,7 +53,7 @@
 	};
 
 	onMount(() => {
-		// Token in URL fragment means OIDC callback landed
+		// Handle OIDC callback token from the URL fragment
 		const urlParams = new URLSearchParams(window.location.search);
 		const token = new URLSearchParams(window.location.hash.slice(1)).get('token');
 		if (token) {
@@ -375,7 +372,6 @@
 <div
 	class="relative flex min-h-screen items-center justify-center overflow-hidden bg-background p-4"
 >
-	<!-- Single deliberate brand glow -->
 	<div
 		class="pointer-events-none absolute top-1/2 left-1/2 size-[42rem] -translate-x-1/2 -translate-y-1/2 rounded-full opacity-40 blur-3xl"
 		style="background: radial-gradient(circle, color-mix(in oklch, var(--primary) 22%, transparent) 0%, transparent 65%)"

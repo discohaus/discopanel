@@ -12,7 +12,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers"
 )
 
-// Modrinth v2 API base: api.modrinth.com directly, the index's /modrinth prefix otherwise
+// Returns Modrinth v2 API base URL
 func BaseURL() string {
 	return hub.Modrinth() + "/v2"
 }
@@ -27,7 +27,6 @@ func NewClient(userAgent string) *Client {
 	}
 }
 
-// Represents the Modrinth search API response
 type SearchResponse struct {
 	Hits      []Project `json:"hits"`
 	Offset    int       `json:"offset"`
@@ -35,7 +34,6 @@ type SearchResponse struct {
 	TotalHits int       `json:"total_hits"`
 }
 
-// Represents a Modrinth project or modpack
 type Project struct {
 	Slug              string   `json:"slug"`
 	Title             string   `json:"title"`
@@ -113,7 +111,6 @@ type License struct {
 	URL  string `json:"url"`
 }
 
-// Represents a single project version
 type Version struct {
 	ID            string       `json:"id"`
 	Name          string       `json:"name"`
@@ -152,7 +149,6 @@ type Dependency struct {
 	DependencyType string  `json:"dependency_type"`
 }
 
-// Searches for modpacks on Modrinth
 func (c *Client) SearchModpacks(ctx context.Context, query string, gameVersion string, modLoader string, offset, limit int) (*SearchResponse, error) {
 	var loaders, gameVersions []string
 	if modLoader != "" {
@@ -196,7 +192,7 @@ func (c *Client) SearchProjects(ctx context.Context, query, projectType string, 
 		params.Set("query", query)
 	}
 	params.Set("facets", string(facetsJSON))
-	params.Set("index", "downloads") // Sort by downloads
+	params.Set("index", "downloads")
 	params.Set("offset", strconv.Itoa(offset))
 	params.Set("limit", strconv.Itoa(limit))
 
@@ -208,7 +204,7 @@ func (c *Client) SearchProjects(ctx context.Context, query, projectType string, 
 	return &searchResp, nil
 }
 
-// Retrieves detailed info for one modpack
+// Fetches full project metadata by ID or slug
 func (c *Client) GetModpack(ctx context.Context, modpackID string) (*ProjectDetails, error) {
 	var project ProjectDetails
 	if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/project/%s", BaseURL(), modpackID), &project); err != nil {
@@ -218,7 +214,7 @@ func (c *Client) GetModpack(ctx context.Context, modpackID string) (*ProjectDeta
 	return &project, nil
 }
 
-// Retrieves project versions, filtered by loader and game version
+// Fetches project versions filtered by loader and game version
 func (c *Client) GetProjectVersionsFiltered(ctx context.Context, projectID string, loaders []string, gameVersions []string) ([]Version, error) {
 	params := url.Values{}
 	if len(loaders) > 0 {
@@ -244,7 +240,7 @@ func (c *Client) GetProjectVersionsFiltered(ctx context.Context, projectID strin
 	return versions, nil
 }
 
-// Retrieves a single version by its ID
+// Fetches a single version by ID
 func (c *Client) GetVersion(ctx context.Context, versionID string) (*Version, error) {
 	var version Version
 	if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/version/%s", BaseURL(), versionID), &version); err != nil {

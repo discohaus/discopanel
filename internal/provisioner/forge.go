@@ -13,7 +13,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Forge and NeoForge bases, each upstream directly or the index prefix
+// Forge and NeoForge API base URLs
 func forgePromotionsURL() string {
 	return hub.ForgeFiles() + "/net/minecraftforge/forge/promotions_slim.json"
 }
@@ -57,7 +57,7 @@ func (p *Provisioner) installForge(ctx context.Context, server *v1.Server, cfg *
 func (p *Provisioner) fetchForgeInstaller(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, mc, forgeVersion string) (string, string, error) {
 	installerRel := filepath.Join(".discopanel", "installers", "forge-installer.jar")
 
-	// User-provided installer path (relative to the data dir)
+	// Use local Forge installer path if configured
 	if local := strVal(cfg.ForgeInstaller); local != "" {
 		rel := strings.TrimPrefix(filepath.ToSlash(local), "/data/")
 		if !fileExists(joinData(server.DataPath, rel)) {
@@ -66,7 +66,7 @@ func (p *Provisioner) fetchForgeInstaller(ctx context.Context, server *v1.Server
 		return rel, forgeVersion, nil
 	}
 
-	// User-provided installer URL
+	// Download Forge installer from custom URL if configured
 	if u := strVal(cfg.ForgeInstallerUrl); u != "" {
 		p.progress(server, "downloading Forge installer from %s...", u)
 		if err := p.download(ctx, u, joinData(server.DataPath, installerRel), nil, nil, p.reporter(server, "forge installer")); err != nil {
@@ -91,7 +91,7 @@ func (p *Provisioner) fetchForgeInstaller(ctx context.Context, server *v1.Server
 		}
 	}
 
-	// Old versions carry branch suffixes, resolve via maven metadata
+	// Resolve exact Maven version directory including legacy suffixes
 	artifactVersion, err := p.resolveForgeMavenVersion(ctx, mc, forgeVersion)
 	if err != nil {
 		return "", "", err
@@ -107,13 +107,13 @@ func (p *Provisioner) fetchForgeInstaller(ctx context.Context, server *v1.Server
 	return installerRel, forgeVersion, nil
 }
 
-// Finds the exact maven version dir for {mc}-{forge}
+// Resolves exact Maven version directory for Forge
 func (p *Provisioner) resolveForgeMavenVersion(ctx context.Context, mc, forgeVersion string) (string, error) {
 	want := mc + "-" + forgeVersion
 
 	body, err := p.getText(ctx, forgeMavenURL()+"/maven-metadata.xml")
 	if err != nil {
-		// Metadata unavailable, fall back to plain naming scheme
+		// Fall back to plain version name when metadata fails
 		return want, nil
 	}
 
@@ -175,7 +175,7 @@ func (p *Provisioner) installNeoForge(ctx context.Context, server *v1.Server, cf
 
 	spec, err := detectForgeLaunch(server.DataPath, "neoforged/neoforge", neoVersion)
 	if err != nil {
-		// Legacy artifact installs under neoforged/forge
+		// Legacy NeoForge builds install under neoforged/forge
 		spec, err = detectForgeLaunch(server.DataPath, "neoforged/forge", neoVersion)
 		if err != nil {
 			return nil, err
@@ -212,7 +212,7 @@ func (p *Provisioner) resolveNeoForgeVersion(ctx context.Context, mc string) (st
 		return "", "", "", fmt.Errorf("NeoForge has no builds for MC %s", mc)
 	}
 
-	// Listing is ascending, prefer newest stable then newest beta
+	// Prefer newest stable release then newest beta
 	pick := ""
 	for i := len(matches) - 1; i >= 0; i-- {
 		if !strings.Contains(matches[i], "-beta") {
@@ -230,20 +230,20 @@ func (p *Provisioner) resolveNeoForgeVersion(ctx context.Context, mc string) (st
 func neoforgePrefix(mc string) string {
 	parts := strings.Split(mc, ".")
 	if strings.HasPrefix(mc, "1.") {
-		// 1.21 -> 21.0., 1.21.1 -> 21.1
+		// Legacy 1.x versions map to minor.patch prefix
 		if len(parts) == 2 {
 			return parts[1] + ".0."
 		}
 		return parts[1] + "." + parts[2] + "."
 	}
-	// Date-based versions get four dot components like 26.2.0
+	// Date-based versions pad two-part numbers with zero
 	if len(parts) == 2 {
 		return mc + ".0."
 	}
 	return mc + "."
 }
 
-// Fetches a maven checksum sidecar (e.g. .sha256) if present
+// Fetches optional Maven checksum sidecar file
 func (p *Provisioner) fetchChecksumSidecar(ctx context.Context, artifactURL, algo string) (*checksum, error) {
 	body, err := p.getText(ctx, artifactURL+"."+algo)
 	if err != nil {
@@ -261,7 +261,7 @@ func detectForgeLaunch(dataPath, vendorPath, version string) (*v1.LaunchSpec, er
 	if spec := argsFileLaunch(dataPath, filepath.Join("libraries", "net", filepath.FromSlash(vendorPath)), version); spec != nil {
 		return spec, nil
 	}
-	// Legacy layout is a runnable forge jar in root
+	// Legacy Forge installs a runnable jar in root
 	for _, name := range []string{"forge", "neoforge"} {
 		if jar := rootLoaderJar(dataPath, name); jar != "" {
 			return jarLaunch(jar), nil
@@ -270,7 +270,7 @@ func detectForgeLaunch(dataPath, vendorPath, version string) (*v1.LaunchSpec, er
 	return nil, fmt.Errorf("installer completed but no launchable server was found (expected libraries/net/%s/*/unix_args.txt or a forge server jar)", vendorPath)
 }
 
-// Newest unix_args.txt below an artifact dir, pinned version first
+// Finds unix_args.txt for pinned or newest Forge version
 func argsFileLaunch(dataPath, artifactDir, version string) *v1.LaunchSpec {
 	matches, err := filepath.Glob(filepath.Join(dataPath, artifactDir, "*", "unix_args.txt"))
 	if err != nil || len(matches) == 0 {
@@ -283,7 +283,7 @@ func argsFileLaunch(dataPath, artifactDir, version string) *v1.LaunchSpec {
 	return &v1.LaunchSpec{Kind: v1.LaunchKind_LAUNCH_KIND_ARGS_FILE, ArgsFile: filepath.ToSlash(rel)}
 }
 
-// Root jar named after a loader, universal builds preferred
+// Finds root loader jar preferring universal builds
 func rootLoaderJar(dataPath, loaderName string) string {
 	matches, _ := filepath.Glob(filepath.Join(dataPath, loaderName+"-*.jar"))
 	jar := ""
@@ -300,7 +300,7 @@ func rootLoaderJar(dataPath, loaderName string) string {
 	return jar
 }
 
-// Prefers the requested version, else the newest install
+// Selects matching version args file or most recently modified
 func pickForgeArgs(matches []string, version string) string {
 	if version != "" {
 		for _, m := range matches {
@@ -310,7 +310,7 @@ func pickForgeArgs(matches []string, version string) string {
 			}
 		}
 	}
-	// Old versions linger in libraries, lexical order lies
+	// Pick newest by mtime since lexical version sorting fails
 	best := matches[0]
 	var bestTime time.Time
 	for _, m := range matches {

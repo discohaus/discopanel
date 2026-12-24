@@ -12,7 +12,7 @@ export interface EventTypeMeta {
 	description: string;
 }
 
-// Display order of user selectable event types
+// Display order for selectable server event types
 const EVENT_TYPE_ORDER: TriggeredEventType[] = [
 	TriggeredEventType.SERVER_START,
 	TriggeredEventType.SERVER_STOP,
@@ -25,19 +25,16 @@ const EVENT_TYPE_ORDER: TriggeredEventType[] = [
 	TriggeredEventType.PLAYER_CHAT
 ];
 
-// Ordered catalog of user selectable server event types
 export const SERVER_EVENT_TYPES: EventTypeMeta[] = EVENT_TYPE_ORDER.map((type) => ({
 	type,
 	label: enumLabel(TriggeredEventTypeSchema, type),
 	description: enumDesc(TriggeredEventTypeSchema, type)
 }));
 
-// Resolves display label for an event type
 export function getEventTypeLabel(type: TriggeredEventType): string {
 	return enumLabelOr(TriggeredEventTypeSchema, type);
 }
 
-// Display order for event action choices
 export const EVENT_ACTION_OPTIONS: ModuleEventAction[] = [
 	ModuleEventAction.START,
 	ModuleEventAction.STOP,
@@ -46,7 +43,6 @@ export const EVENT_ACTION_OPTIONS: ModuleEventAction[] = [
 	ModuleEventAction.RCON
 ];
 
-// Resolves display label for an event action
 export function getEventActionLabel(action: ModuleEventAction): string {
 	return enumLabelOr(ModuleEventActionSchema, action);
 }

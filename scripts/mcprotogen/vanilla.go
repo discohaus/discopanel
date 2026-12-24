@@ -27,14 +27,14 @@ const (
 	captureName        = "mcprotogen"
 )
 
-// Everything the vanilla config phase hands a confirming client
+// Feature flags, registries, and tags captured during configuration
 type capture struct {
 	FeatureFlags []string
 	Registries   []mcdata.Registry
 	Tags         []mcdata.TagRegistry
 }
 
-// Boots a throwaway vanilla server and captures its config phase
+// Starts a temporary vanilla server and captures configuration packets
 func captureVanilla(ctx context.Context, javaBin, jar, runDir string, r *reports, protocol int32, version string, logf func(string, ...any)) (*capture, error) {
 	port, err := freePort()
 	if err != nil {
@@ -113,7 +113,7 @@ func freePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-// Offline flat world, no compression, nothing else running
+// Writes minimal offline flat-world server files for capture
 func writeServerFiles(dir string, port int) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -143,7 +143,7 @@ func writeServerFiles(dir string, port int) error {
 	return os.WriteFile(filepath.Join(dir, "server.properties"), []byte(props), 0o644)
 }
 
-// Packet ids the capture speaks, resolved from the reports
+// Login and configuration packet IDs used during capture
 type captureIDs struct {
 	loginFinished, loginDisconnect, loginHello, loginCompression int32
 	loginAck                                                     int32
@@ -154,7 +154,7 @@ type captureIDs struct {
 	cfgCookieResponse                                            int32
 }
 
-// Wire ids of 1.20.5 through 1.21.1, jars without packet reports
+// Hardcoded packet IDs for 1.20.5-1.21.1 lacking packets.json
 var preReportIDs = captureIDs{
 	loginFinished: 0x02, loginDisconnect: 0x00, loginHello: 0x01, loginCompression: 0x03,
 	loginAck:         0x03,
@@ -210,7 +210,7 @@ func (r *reports) captureIDs() (*captureIDs, error) {
 	return ids, nil
 }
 
-// Joins as a vanilla client and records the configuration phase
+// Connects to vanilla server and captures configuration packets
 func captureConfig(port int, r *reports, protocol int32, version string) (*capture, error) {
 	ids, err := r.captureIDs()
 	if err != nil {
@@ -379,7 +379,7 @@ func readStrings(rd *bytes.Reader) ([]string, error) {
 	return out, nil
 }
 
-// Echoes the offered packs, reporting whether the core pack matched
+// Echoes offered known packs and checks for minecraft core
 func confirmKnownPacks(rd *bytes.Reader, version string) ([]byte, bool, error) {
 	n, err := mcproto.ReadVarInt(rd)
 	if err != nil {
@@ -411,7 +411,7 @@ func confirmKnownPacks(rd *bytes.Reader, version string) ([]byte, bool, error) {
 	return reply.Bytes(), confirmed, nil
 }
 
-// One registry data packet, entries kept in wire order
+// Reads a registry data packet preserving wire entry order
 func readRegistry(rd *bytes.Reader) (mcdata.Registry, error) {
 	name, err := packet.ReadString(rd)
 	if err != nil {
@@ -439,7 +439,7 @@ func readRegistry(rd *bytes.Reader) (mcdata.Registry, error) {
 	return reg, nil
 }
 
-// The update tags payload in wire order
+// Reads an update tags packet preserving wire order
 func readTags(rd *bytes.Reader) ([]mcdata.TagRegistry, error) {
 	n, err := mcproto.ReadVarInt(rd)
 	if err != nil {

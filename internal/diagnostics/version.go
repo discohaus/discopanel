@@ -16,7 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// GitHub release probe endpoints and cadence, used only when telemetry is off
+// GitHub release API settings used when telemetry is off
 const (
 	releasesAPIURL  = "https://api.github.com/repos/discohaus/discopanel/releases?per_page=30"
 	releasesPageURL = "https://github.com/discohaus/discopanel/releases"
@@ -25,7 +25,7 @@ const (
 	versionTimeout  = 8 * time.Second
 )
 
-// Refreshes the GitHub release status on a slow cadence
+// Periodically refreshes GitHub release status when telemetry is off
 func (r *Runner) versionLoop() {
 	ticker := time.NewTicker(versionTTL)
 	defer ticker.Stop()
@@ -34,7 +34,7 @@ func (r *Runner) versionLoop() {
 		case <-r.stop:
 			return
 		case <-ticker.C:
-			// The heartbeat answer covers it while telemetry is on
+			// Skip GitHub poll while hub heartbeats provide version info
 			if r.telemetryOn() {
 				continue
 			}
@@ -45,7 +45,7 @@ func (r *Runner) versionLoop() {
 	}
 }
 
-// Release status: the hub's heartbeat answer when telemetry is on, a cached GitHub probe otherwise
+// Returns release status from hub heartbeat or GitHub cache
 func (r *Runner) VersionStatus(ctx context.Context) *v1.GetVersionStatusResponse {
 	if r.telemetryOn() {
 		return r.hubVersionStatus()
@@ -67,7 +67,7 @@ func (r *Runner) VersionStatus(ctx context.Context) *v1.GetVersionStatusResponse
 	return r.refreshVersion(ctx)
 }
 
-// Release status from the hub's last heartbeat answer, no probe of its own
+// Builds version status from the latest hub heartbeat response
 func (r *Runner) hubVersionStatus() *v1.GetVersionStatusResponse {
 	res := &v1.GetVersionStatusResponse{CurrentVersion: r.version}
 	if !r.cfg.Diagnostics.VersionCheck {
@@ -102,14 +102,14 @@ func (r *Runner) hubVersionStatus() *v1.GetVersionStatusResponse {
 	} else {
 		res.CheckError = fmt.Sprintf("%s names no versioned release (%q)", hub.SupportBase(), resp.LatestVersion)
 	}
-	// The last answer stands while a later heartbeat fails
+	// Keep cached version while surfacing latest heartbeat error
 	if err != nil {
 		res.CheckError = fmt.Sprintf("last heartbeat to %s failed: %v", hub.SupportBase(), err)
 	}
 	return res
 }
 
-// Probes GitHub once, concurrent callers get the cache
+// Refreshes cached GitHub release status with single-flight guard
 func (r *Runner) refreshVersion(ctx context.Context) *v1.GetVersionStatusResponse {
 	r.versionMu.Lock()
 	if r.versionBusy {
@@ -131,7 +131,7 @@ func (r *Runner) refreshVersion(ctx context.Context) *v1.GetVersionStatusRespons
 
 	res := &v1.GetVersionStatusResponse{CurrentVersion: r.version, CheckedAt: timestamppb.Now()}
 	if prev != nil {
-		// Keeps the last known release while a probe fails
+		// Preserve last known release when refresh fails
 		res.LatestVersion = prev.LatestVersion
 		res.ReleaseUrl = prev.ReleaseUrl
 		res.UpdateAvailable = prev.UpdateAvailable
@@ -153,7 +153,7 @@ func (r *Runner) refreshVersion(ctx context.Context) *v1.GetVersionStatusRespons
 	return res
 }
 
-// One published release as GitHub lists it
+// Subset of GitHub release API entry
 type ghRelease struct {
 	TagName    string `json:"tag_name"`
 	HTMLURL    string `json:"html_url"`
@@ -161,9 +161,9 @@ type ghRelease struct {
 	Prerelease bool   `json:"prerelease"`
 }
 
-// Newest release that fits the running channel
+// Fetches newest matching DiscoPanel release from GitHub
 func (r *Runner) fetchLatestRelease(ctx context.Context) (string, string, error) {
-	// Release notes ride along, the list runs well past 64k
+	// Allow larger body because GitHub includes full release notes
 	res := r.probeLimit(ctx, http.MethodGet, releasesAPIURL, map[string]string{
 		"Accept":               "application/vnd.github+json",
 		"X-GitHub-Api-Version": "2022-11-28",
@@ -191,7 +191,7 @@ func (r *Runner) fetchLatestRelease(ctx context.Context) (string, string, error)
 	return tag, url, nil
 }
 
-// Newest tag, prereleases count only for prerelease builds
+// Picks highest release tag, including prereleases for prerelease builds
 func pickRelease(current string, releases []ghRelease) (string, string) {
 	cur, ok := parseSemver(current)
 	allowPre := ok && cur.pre != ""
@@ -218,7 +218,7 @@ type semver struct {
 	pre                 string
 }
 
-// Parses vX.Y.Z with optional prerelease and build suffix
+// Parses semantic version string with optional prerelease suffix
 func parseSemver(s string) (semver, bool) {
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
@@ -239,7 +239,7 @@ func parseSemver(s string) (semver, bool) {
 	return semver{major: nums[0], minor: nums[1], patch: nums[2], pre: pre}, true
 }
 
-// Orders versions, a release outranks its prereleases
+// Compares two semantic versions following SemVer precedence
 func compareSemver(a, b semver) int {
 	switch {
 	case a.major != b.major:
@@ -258,7 +258,7 @@ func compareSemver(a, b semver) int {
 	return comparePrerelease(a.pre, b.pre)
 }
 
-// Dot separated identifiers, numeric ones compare as numbers
+// Compares dot-separated prerelease identifiers per SemVer rules
 func comparePrerelease(a, b string) int {
 	as, bs := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < len(as) && i < len(bs); i++ {
@@ -282,7 +282,7 @@ func comparePrerelease(a, b string) int {
 	return len(as) - len(bs)
 }
 
-// True when latest is a newer version than current
+// Reports whether latest version is newer than current
 func updateAvailable(current, latest string) bool {
 	cur, ok := parseSemver(current)
 	if !ok {
@@ -295,7 +295,7 @@ func updateAvailable(current, latest string) bool {
 	return compareSemver(lat, cur) > 0
 }
 
-// Compares the running build against the newest release
+// Checks whether a newer DiscoPanel release is available
 func (r *Runner) checkVersion(ctx context.Context, c *check) {
 	st := r.VersionStatus(ctx)
 	c.fact("current", st.CurrentVersion)

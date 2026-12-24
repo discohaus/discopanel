@@ -3,17 +3,40 @@ title: Upgrading from v2
 description: What happens to your database, your servers, and your config when you move to v3.
 ---
 
-The upgrade is automatic. Stop the panel, swap the binary or image for the v3 one, start it. On first boot the database is migrated in one transaction, and the panel logs what it did.
+The upgrade is automatic. Stop your servers, stop the panel, swap the binary or image for the v3 one, start it. On first boot the database is migrated, and the panel logs each step it applies.
 
-Three things to know before you do it:
+## The Docker image moved
+
+v2 was published on Docker Hub as `nickheyer/discopanel`. v3 is published only on GitHub's container registry as `ghcr.io/discohaus/discopanel`. Pulling the old name never gets you v3, so change the `image:` line in your compose file (or the image in your `docker run` command) first:
+
+```yaml
+services:
+  discopanel:
+    image: ghcr.io/discohaus/discopanel:latest
+```
+
+Then run `docker compose pull` and `docker compose up -d`.
+
+## Before you upgrade
 
 1. **Any v2 database works.** A database older than v2.0.15 is first brought up to the v2.0.15 schema, then migrated like any other. You do not need to run an intermediate version.
-2. **A backup is taken automatically.** Before anything changes, your database is copied to `discopanel.db.pre-migrate.<timestamp>.bak` next to the original and left there. To roll back: stop the panel, copy the backup over `discopanel.db`, and run your v2 binary again.
-3. **The first start of each server takes longer.** v3 runs servers on its own runtime image, so each server reinstalls its server software on first start. Your world is zipped into the backup directory first (`pre-provision_<timestamp>.zip`), and worlds, configs, and mods you added are left in place.
+2. **A backup is taken automatically.** Before anything changes, the database is copied with SQLite's `VACUUM INTO` to `discopanel.db.pre-migrate.<timestamp>.bak` next to the original (UTC, like `20261224T153000`) and left there. The migration steps then run in order, each in its own transaction. If a step fails, the panel exits with the error, the steps before it stay applied, and the next start carries on from the failed step. Every start that still has steps to apply takes a fresh backup first, so the oldest `.pre-migrate` file is your untouched v2 database.
+3. **Stop your servers first.** v2 creates server containers with the `unless-stopped` restart policy, and v3 leaves a container that is already running alone. A server still running when v3 starts (a **Detached** server, or one the old panel did not stop on its way out) keeps running on its v2 container and image. It moves to v3 only once it is stopped and started again (a **Restart** from the panel does both). Stop every server before upgrading, or restart each one afterwards.
+4. **The first v3 start of each server takes longer.** v3 runs servers on its own runtime image, so each server reinstalls its server software on its first start under v3. Before that install, the world folders are zipped to `<backup_dir>/<server_folder>/pre-provision_<timestamp>.zip` (UTC, like `20261224-153000`). If that snapshot cannot be written, the server does not start and its console shows `world snapshot before the first install failed, fix the backup directory and start again`. Make sure `storage.backup_dir` exists (or can be created) and is writable by the panel, then start the server again. Worlds, configs, and mods you added are left in place.
+5. **Legacy v2 loaders.** 17 legacy v2 `itzg` loaders (`Spigot`, `Bukkit`, `Pufferfish`, `Mohist`, `Arclight`, `CatServer`, `Magma`, `Magma Maintained`, `Ketting`, `Youer`, `Banner`, `SpongeVanilla`, `Limbo`, `NanoLimbo`, `Crucible`, `Glowstone`, `FTBA`) do not have native v3 installers. Existing server JARs still start via auto-detection, but automatic version updates are not supported for them.
 
 ## What carries over
 
 Servers, worlds, users, roles and their permissions, tasks, modules, backups, proxy hostnames. A server's single v2 hostname becomes the first entry in its v3 hostname list.
+
+## Rolling back
+
+1. Stop the panel.
+2. Delete `discopanel.db-wal` and `discopanel.db-shm` next to the database if they exist. The database runs in WAL mode, and those files belong to the v3 database, not to the backup.
+3. Copy the oldest `discopanel.db.pre-migrate.<timestamp>.bak` over `discopanel.db`.
+4. Run your v2 binary again, or point your compose file back at your v2 image.
+
+This restores the database only. Files v3 changed inside server directories stay changed, including the server software it reinstalled. The `pre-provision_<timestamp>.zip` world snapshots are in the backup directory if you need them.
 
 ## Config file changes
 
@@ -26,6 +49,7 @@ The migration handles the database, not `config.yaml`. A few keys moved or went 
 | `server.read_timeout`, `server.write_timeout` | `server.read_header_timeout` |
 | `storage.max_upload_size` | `upload.max_upload_size` |
 | `docker.registry_url` | `docker.runtime_image` |
+| `DISCOPANEL_DATA_DIR` environment variable, only used to translate Docker host paths | Also sets `storage.data_dir`. If it names anything other than your current data directory, fix or remove it before upgrading. It never moves the database, see [Configuration](/configuration/#moving-the-data-directory). |
 
 The full current set is in [Configuration](/configuration/).
 

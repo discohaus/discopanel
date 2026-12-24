@@ -20,7 +20,7 @@ export class PropertiesForm {
 		this.forServer = forServer;
 	}
 
-	// Server mode keeps hidden system props editable
+	// Keep hidden system properties editable in server mode
 	get visibleCategories(): PropertyCategory[] {
 		return this.categories
 			.map((cat) => ({
@@ -89,7 +89,7 @@ export class PropertiesForm {
 		return this.modifiedKeys.size > 0;
 	}
 
-	// Unset fields save as empty to clear them
+	// Send empty string to clear unset properties
 	buildUpdates(): Record<string, string> {
 		const updates: Record<string, string> = {};
 		for (const key of this.modifiedKeys) {

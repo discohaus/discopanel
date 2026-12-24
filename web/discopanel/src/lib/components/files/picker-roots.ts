@@ -1,7 +1,7 @@
-// Root vocabulary the path picker anchors browsing to
+// Browsable root definitions for the path picker
 import { rpcClient } from '$lib/api/rpc-client';
 
-// One browsable root with its emitted value prefix
+// Browsable root config and emitted path prefix
 export interface PickerRoot {
 	id: string;
 	label: string;
@@ -13,10 +13,10 @@ export interface PickerRoot {
 	emitBase?: string;
 }
 
-// Roots given directly or resolved when the picker opens
+// Static roots or lazy loader called on open
 export type RootsInput = PickerRoot[] | (() => Promise<PickerRoot[]>);
 
-// Server data root emitting paths relative to the server dir
+// Server data root emitting relative paths
 export function serverDataRoot(
 	serverId: string,
 	opts: { emitBase?: string; context?: string } = {}
@@ -31,7 +31,7 @@ export function serverDataRoot(
 	};
 }
 
-// Root browsing inside a server or module container
+// Root for browsing inside a container filesystem
 export function containerRoot(opts: { serverId?: string; moduleId?: string }): PickerRoot {
 	return {
 		id: 'container',
@@ -44,7 +44,7 @@ export function containerRoot(opts: { serverId?: string; moduleId?: string }): P
 	};
 }
 
-// Alias anchored roots offered for volume source fields
+// Volume source roots anchored to server path aliases
 export async function volumeSourceRoots(opts: {
 	serverId?: string;
 	moduleId?: string;
@@ -58,7 +58,7 @@ export async function volumeSourceRoots(opts: {
 		});
 		resolved = res.aliases;
 	} catch {
-		// Aliases unavailable, host root still works for admins
+		// Continue with host root if aliases fail to load
 	}
 
 	if (opts.serverId) {

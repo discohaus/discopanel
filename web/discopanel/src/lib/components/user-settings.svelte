@@ -81,7 +81,6 @@
 		isActive: true
 	});
 
-	// Invite state
 	let invites = $state<RegistrationInvite[]>([]);
 	let invitesLoading = $state(false);
 	let showCreateInviteDialog = $state(false);
@@ -141,7 +140,7 @@
 			const resp = await rpcClient.auth.listInvites({});
 			invites = resp.invites;
 		} catch {
-			// User may not have permission
+			// Ignore error when user lacks invite permission
 		} finally {
 			invitesLoading = false;
 		}
@@ -208,7 +207,6 @@
 		}
 	}
 
-	// Opens the delete confirmation dialog
 	function requestDelete(user: User) {
 		deleteTarget = user;
 		deleteOpen = true;
@@ -264,7 +262,7 @@
 			creatingInvite = false;
 		}
 		if (!inviteUrl) return;
-		// Invite exists either way, copying is only a bonus
+		// Show invite link even if clipboard copy fails
 		const copied = await copyToClipboard(inviteUrl);
 		notify.success(copied ? 'Invite created and URL copied' : 'Invite created, copy this link', {
 			description: inviteUrl,

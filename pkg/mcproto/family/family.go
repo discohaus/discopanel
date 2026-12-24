@@ -1,4 +1,4 @@
-// Package family renders hub sessions per protocol family
+// Protocol-family codecs and session interfaces for hub worlds
 package family
 
 import (
@@ -8,80 +8,80 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/mojang"
 )
 
-// Absolute position with facing
+// Player position and look rotation
 type Pos struct {
 	X, Y, Z    float64
 	Yaw, Pitch float32
 	OnGround   bool
 }
 
-// One tab list entry with its profile
+// Tab list entry for a connected player
 type PlayerEntry struct {
 	UUID       [16]byte
 	Name       string
 	Properties []mojang.Property
 }
 
-// Everything a codec needs to join one client
+// Initial world and profile state for joining a client
 type JoinData struct {
 	Profile    PlayerEntry
 	EntityID   int32
 	Spawn      Pos
 	ViewChunks [][]byte
 	SpawnBlock [3]int
-	// Screen shown to clients answering the fence
+	// Disconnect message shown to incompatible modded clients
 	RefuseNote string
-	// Screen shown when the join dies partway
+	// Disconnect message shown if join fails partway
 	FailNote string
 }
 
-// Session ended inside config on purpose
+// Returned when client disconnects cleanly during configuration
 var ErrHandedOff = errors.New("client handed off during config")
 
-// One normalized lobby happening for the client
+// Outbound lobby event sent to a client
 type Event interface{ isEvent() }
 
-// Player list gained an entry
+// Adds a player to the tab list
 type EvPlayerAdd struct{ Entry PlayerEntry }
 
-// Player list lost an entry
+// Removes a player from the tab list
 type EvPlayerRemove struct{ UUID [16]byte }
 
-// Another player appeared in the world
+// Spawns a remote player entity
 type EvSpawnPlayer struct {
 	EntityID int32
 	UUID     [16]byte
 	Pos      Pos
 }
 
-// Another player moved, absolute coordinates
+// Updates a remote player position and look angle
 type EvEntityMove struct {
 	EntityID int32
 	Pos      Pos
 }
 
-// Entities left the world
+// Removes entities by ID
 type EvEntityRemove struct{ IDs []int32 }
 
-// Chat or system line for the client
+// Sends a chat or system message
 type EvChat struct{ Text string }
 
-// Client got moved by the lobby
+// Teleports the local player
 type EvTeleportSelf struct{ Pos Pos }
 
-// One block changed in the hub
+// Updates a single block in the world
 type EvBlockChange struct {
 	X, Y, Z int
 	Block   string
 }
 
-// Sign text changed on one hub plaque
+// Updates text lines on a sign block
 type EvSignText struct {
 	X, Y, Z int
 	Lines   [4]string
 }
 
-// Beacon appeared and needs its entity to beam
+// Initializes a beacon block entity so its beam renders
 type EvBeaconInit struct {
 	X, Y, Z int
 }
@@ -97,19 +97,19 @@ func (EvBlockChange) isEvent()  {}
 func (EvSignText) isEvent()     {}
 func (EvBeaconInit) isEvent()   {}
 
-// One normalized client wish for the lobby
+// Inbound client action decoded from a packet
 type Action interface{ isAction() }
 
-// Client moved or turned
+// Player position or rotation update
 type ActMove struct{ Pos Pos }
 
-// Client spoke in chat
+// Chat message sent by the player
 type ActChat struct{ Text string }
 
-// Client answered a keepalive
+// Keepalive response from the player
 type ActKeepAlive struct{ ID int64 }
 
-// Frame the session ignores on purpose
+// Ignored client packet
 type ActNone struct{}
 
 func (ActMove) isAction()      {}
@@ -117,50 +117,47 @@ func (ActChat) isAction()      {}
 func (ActKeepAlive) isAction() {}
 func (ActNone) isAction()      {}
 
-// Wire renderer for one protocol family
+// Protocol codec for a range of Minecraft versions
 type Codec interface {
-	// Protocol numbers this codec speaks
+	// Returns supported protocol numbers
 	Protocols() []int32
-	// Runs login tail, config phase, and join sequence
-	// Returns the live session holding per client state
+	// Completes login, configuration, and initial world join
 	NewSession(r io.Reader, w io.Writer, protocol int32, join JoinData) (Session, error)
-	// Bakes framed chunk packets for one grid
+	// Encodes chunk packets for the given hub grid
 	BakeChunks(grid *Grid, protocol int32) ([][]byte, error)
-	// World height shift for shallow legacy worlds
+	// Returns vertical Y offset for pre-1.18 worlds
 	YOffset(protocol int32) int
 }
 
-// One joined client the lobby renders into
+// Active play-state connection for one client
 type Session interface {
-	// Renders one event as client packets
+	// Encodes and writes an outbound event
 	Encode(ev Event) error
-	// Turns one client frame into an action
-	// Unknown packets come back as ActNone never errors
+	// Decodes a client frame, returning ActNone for unknown packets
 	Decode(frame []byte) (Action, error)
-	// Sends a keepalive probe
+	// Sends a keepalive packet
 	KeepAlive(id int64) error
-	// Sends a play state disconnect
+	// Sends a play-state disconnect packet
 	Disconnect(reason string) error
-	// Sends the client to another address
-	// Reports false when the era lacks transfer
+	// Transfers client to host and port if supported
 	Transfer(host string, port int) (bool, error)
 }
 
 var registry = map[int32]Codec{}
 
-// Registers a codec for every protocol it speaks
+// Registers a codec for all its supported protocols
 func Register(c Codec) {
 	for _, p := range c.Protocols() {
 		registry[p] = c
 	}
 }
 
-// Finds the codec speaking one protocol
+// Looks up the codec for a protocol number
 func Lookup(protocol int32) Codec {
 	return registry[protocol]
 }
 
-// Protocol numbers with a registered codec
+// Returns all registered protocol numbers
 func SupportedProtocols() []int32 {
 	out := make([]int32, 0, len(registry))
 	for p := range registry {

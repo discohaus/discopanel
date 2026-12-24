@@ -6,16 +6,16 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/mcdata"
 )
 
-// Oldest protocol carrying the transfer packet
+// First protocol version supporting the transfer packet
 const TransferProtocol int32 = 766
 
-// One release name with its protocol number
+// Release version mapped to a protocol number
 type versionEntry struct {
 	name  string
 	proto int32
 }
 
-// Release names before generated tables, oldest first
+// Legacy release versions predating generated protocol tables
 var versionEntries = []versionEntry{
 	{"1.7.2", 4}, {"1.7.4", 4}, {"1.7.5", 4},
 	{"1.7.6", 5}, {"1.7.7", 5}, {"1.7.8", 5}, {"1.7.9", 5}, {"1.7.10", 5},
@@ -38,7 +38,7 @@ var versionEntries = []versionEntry{
 
 var protocolByVersion = map[string]int32{}
 
-// Generated tables append their releases after the hand list
+// Append generated protocol releases to version lookup maps
 func init() {
 	for _, p := range mcdata.All() {
 		for _, v := range p.Versions {
@@ -56,7 +56,7 @@ func ProtocolForVersion(version string) (int32, bool) {
 	return proto, ok
 }
 
-// Names every release speaking the given protocol
+// Returns all release names using a protocol version
 func VersionNamesForProtocol(protocol int32) []string {
 	var out []string
 	for _, e := range versionEntries {
@@ -67,7 +67,7 @@ func VersionNamesForProtocol(protocol int32) []string {
 	return out
 }
 
-// Oldest release name speaking the given protocol
+// Returns oldest release name for a protocol version
 func OldestVersionForProtocol(protocol int32) (string, bool) {
 	for _, e := range versionEntries {
 		if e.proto == protocol {
@@ -77,7 +77,7 @@ func OldestVersionForProtocol(protocol int32) (string, bool) {
 	return "", false
 }
 
-// Newest release name speaking the given protocol
+// Returns newest release name for a protocol version
 func NewestVersionForProtocol(protocol int32) (string, bool) {
 	name := ""
 	for _, e := range versionEntries {

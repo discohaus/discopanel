@@ -14,17 +14,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Compile-time check that MinecraftService implements the interface
 var _ discopanelv1connect.MinecraftServiceHandler = (*MinecraftService)(nil)
 
-// Implements the Minecraft service
+// Handles Minecraft version, loader, and image queries
 type MinecraftService struct {
 	store  *storage.Store
 	docker *docker.Client
 	log    *logger.Logger
 }
 
-// Creates a new minecraft service
+// Creates a new Minecraft service
 func NewMinecraftService(store *storage.Store, docker *docker.Client, log *logger.Logger) *MinecraftService {
 	return &MinecraftService{
 		store:  store,
@@ -33,17 +32,15 @@ func NewMinecraftService(store *storage.Store, docker *docker.Client, log *logge
 	}
 }
 
-// Gets available Minecraft versions
+// Lists available Minecraft versions
 func (s *MinecraftService) GetMinecraftVersions(ctx context.Context, req *connect.Request[v1.GetMinecraftVersionsRequest]) (*connect.Response[v1.GetMinecraftVersionsResponse], error) {
-	// Get all versions (includes all types)
 	allVersionIDs := minecraft.GetAllVersions()
 
-	// Convert to proto format by fetching info for each version
 	versions := make([]*v1.MinecraftVersion, 0, len(allVersionIDs))
 	for _, versionID := range allVersionIDs {
 		versionInfo, err := minecraft.GetVersionInfo(versionID)
 		if err != nil {
-			continue // Skip versions we can't get info for
+			continue // Skip versions missing metadata
 		}
 
 		versions = append(versions, &v1.MinecraftVersion{
@@ -65,7 +62,7 @@ func (s *MinecraftService) GetMinecraftVersions(ctx context.Context, req *connec
 	}), nil
 }
 
-// Gets available mod loaders
+// Lists available mod loaders
 func (s *MinecraftService) GetModLoaders(ctx context.Context, req *connect.Request[v1.GetModLoadersRequest]) (*connect.Response[v1.GetModLoadersResponse], error) {
 	rows := minecraft.Loaders()
 	protoLoaders := make([]*v1.ModLoaderInfo, 0, len(rows))
@@ -80,7 +77,7 @@ func (s *MinecraftService) GetModLoaders(ctx context.Context, req *connect.Reque
 	}), nil
 }
 
-// Lists the published discoruntime image variants
+// Lists published Docker runtime image variants
 func (s *MinecraftService) GetDockerImages(ctx context.Context, req *connect.Request[v1.GetDockerImagesRequest]) (*connect.Response[v1.GetDockerImagesResponse], error) {
 	return connect.NewResponse(&v1.GetDockerImagesResponse{
 		Images: docker.RuntimeImages(),

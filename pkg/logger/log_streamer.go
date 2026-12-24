@@ -17,47 +17,47 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Holds the buffer and active follow for one key
+// Buffered logs and active stream state for one key
 type LogStream struct {
 	key         string
 	logs        []*v1.LogEntry
 	maxEntries  int
 	containerID string
 	active      bool
-	gen         int // Stale follows check generation before touching state
+	gen         int // Incremented per stream to ignore stale goroutines
 	cancelFunc  context.CancelFunc
+	seedDone    chan struct{} // Closed once initial history finishes loading
 	mu          sync.RWMutex
 }
 
-// Container api the follow needs, the docker client satisfies it
+// Subset of the Docker client needed for log streaming
 type logSource interface {
 	ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error)
 	ContainerLogs(ctx context.Context, containerID string, options container.LogsOptions) (io.ReadCloser, error)
 }
 
-// Longest console line kept whole, the rest is dropped
+// Maximum console line length before truncation
 const maxLogLineBytes = 1 << 20
 
-// Read buffer for the follow, lines grow only when long
+// Initial bufio read buffer size for container log streams
 const logReadBuffer = 64 << 10
 
-// LogStreamer manages log buffers and container follows for all keys
+// Manages buffered container logs and live subscribers per key
 type LogStreamer struct {
 	docker      logSource
-	streams     map[string]*LogStream // key -> stream
+	streams     map[string]*LogStream
 	mu          sync.RWMutex
 	log         *Logger
 	maxEntries  int
-	subscribers map[string]map[chan *v1.LogEntry]bool // key -> set of subscriber channels
+	subscribers map[string]map[chan *v1.LogEntry]bool
 	subMu       sync.RWMutex
 }
 
-// NewLogStreamer creates a new log streamer
 func NewLogStreamer(dockerClient *client.Client, log *Logger, maxEntriesPerStream int) *LogStreamer {
 	return newLogStreamer(dockerClient, log, maxEntriesPerStream)
 }
 
-// Builds a streamer over any log source
+// Creates a streamer backed by a custom logSource
 func newLogStreamer(source logSource, log *Logger, maxEntriesPerStream int) *LogStreamer {
 	if maxEntriesPerStream <= 0 {
 		maxEntriesPerStream = 10000
@@ -87,7 +87,13 @@ func (ls *LogStreamer) getOrCreateStream(key string) *LogStream {
 	return stream
 }
 
-// Attaches a container follow to the key
+// Number of recent log lines loaded into empty buffers
+const seedTailLines = "500"
+
+// Timeout for reading initial container log history
+const seedTimeout = 5 * time.Second
+
+// Starts streaming container logs for key
 func (ls *LogStreamer) StartStreaming(key, containerID string) error {
 	if key == "" || containerID == "" {
 		return fmt.Errorf("log streaming requires a key and container ID")
@@ -97,14 +103,22 @@ func (ls *LogStreamer) StartStreaming(key, containerID string) error {
 
 	stream.mu.Lock()
 	if stream.active && stream.containerID == containerID {
+		loading := stream.seedDone
 		stream.mu.Unlock()
+		// Wait for initial history load before returning to callers
+		if loading != nil {
+			select {
+			case <-loading:
+			case <-time.After(seedTimeout):
+			}
+		}
 		return nil
 	}
 	if stream.cancelFunc != nil {
 		stream.cancelFunc()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	// Unfollowed containers resume from container start time
+	// Start from container boot time when switching containers
 	newContainer := stream.containerID != containerID
 	stream.containerID = containerID
 	stream.cancelFunc = cancel
@@ -116,15 +130,96 @@ func (ls *LogStreamer) StartStreaming(key, containerID string) error {
 	if !seedTail && !newContainer {
 		since = stream.logs[len(stream.logs)-1].Timestamp.AsTime().Add(time.Nanosecond)
 	}
+	var loading chan struct{}
+	if seedTail {
+		loading = make(chan struct{})
+		stream.seedDone = loading
+	}
 	stream.mu.Unlock()
 
-	go ls.streamLogs(ctx, stream, containerID, gen, seedTail, since)
+	// Seed history into buffer without broadcasting to live subscribers
+	fromNow := false
+	if seedTail {
+		var seeded bool
+		since, seeded = ls.seedBacklog(ctx, stream, containerID, gen)
+		// Follow from tail zero if history seeding failed
+		fromNow = !seeded
+		stream.mu.Lock()
+		if stream.seedDone == loading {
+			stream.seedDone = nil
+		}
+		stream.mu.Unlock()
+		close(loading)
+	}
+
+	go ls.streamLogs(ctx, stream, containerID, gen, since, fromNow)
 
 	return nil
 }
 
+// Loads recent container history and returns last timestamp
+func (ls *LogStreamer) seedBacklog(ctx context.Context, stream *LogStream, containerID string, gen int) (time.Time, bool) {
+	seedCtx, cancel := context.WithTimeout(ctx, seedTimeout)
+	defer cancel()
+
+	inspect, err := ls.docker.ContainerInspect(seedCtx, containerID)
+	if err != nil {
+		return time.Time{}, false
+	}
+	options := container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Tail:       seedTailLines,
+		Timestamps: true,
+	}
+	var last time.Time
+	err = ls.readLines(seedCtx, containerID, inspect.Config.Tty, options, func(line string) bool {
+		stamp, text := splitLogTimestamp(line)
+		if stamp.IsZero() {
+			stamp = last
+		}
+		if stamp.IsZero() {
+			stamp = time.Now()
+		}
+		last = stamp
+		entry := ls.newEntry(cleanLogLine(text, 0), stamp)
+		if entry == nil {
+			return false
+		}
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		if stream.gen != gen {
+			return true
+		}
+		stream.appendLocked(entry)
+		return false
+	})
+	if err != nil || seedCtx.Err() != nil {
+		ls.log.Debug("Log history for container %s is incomplete: %v", containerID, err)
+		return time.Time{}, false
+	}
+	// Advance past last daemon timestamp to avoid duplicate lines
+	if !last.IsZero() {
+		return last.Add(time.Nanosecond), true
+	}
+	return time.Time{}, true
+}
+
+// Splits the RFC3339Nano timestamp prefix added by Docker
+func splitLogTimestamp(line string) (time.Time, string) {
+	stampText, rest, found := strings.Cut(line, " ")
+	if !found {
+		return time.Time{}, line
+	}
+	stamp, err := time.Parse(time.RFC3339Nano, stampText)
+	if err != nil {
+		return time.Time{}, line
+	}
+	return stamp, rest
+}
+
 // Follows container output and appends to the stream buffer
-func (ls *LogStreamer) streamLogs(ctx context.Context, stream *LogStream, containerID string, gen int, seedTail bool, since time.Time) {
+func (ls *LogStreamer) streamLogs(ctx context.Context, stream *LogStream, containerID string, gen int, since time.Time, fromNow bool) {
 	defer func() {
 		stream.mu.Lock()
 		if stream.gen == gen {
@@ -133,10 +228,12 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *LogStream, contai
 		stream.mu.Unlock()
 	}()
 
-	// Check if container has TTY enabled
 	inspect, err := ls.docker.ContainerInspect(ctx, containerID)
 	if err != nil {
-		ls.log.Error("Failed to inspect container %s: %v", containerID, err)
+		// Ignore errors caused by context cancellation
+		if ctx.Err() == nil {
+			ls.log.Error("Failed to inspect container %s: %v", containerID, err)
+		}
 		return
 	}
 
@@ -146,11 +243,12 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *LogStream, contai
 		Follow:     true,
 		Timestamps: false,
 	}
-	if seedTail {
-		options.Tail = "500"
+	if fromNow {
+		// Follow only new lines when history seeding failed
+		options.Tail = "0"
 	} else {
 		if since.IsZero() {
-			// New containers capture from their actual start
+			// Start streaming from container StartedAt for fresh containers
 			if started, perr := time.Parse(time.RFC3339Nano, inspect.State.StartedAt); perr == nil {
 				since = started
 			} else {
@@ -160,18 +258,27 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *LogStream, contai
 		options.Since = since.Format(time.RFC3339Nano)
 	}
 
+	err = ls.readLines(ctx, containerID, inspect.Config.Tty, options, func(line string) bool {
+		return ls.deliverLine(stream, gen, line)
+	})
+	if err != nil && ctx.Err() == nil {
+		ls.log.Error("Failed to start log streaming for container %s: %v", containerID, err)
+	}
+}
+
+// Streams container log lines until handle returns true
+func (ls *LogStreamer) readLines(ctx context.Context, containerID string, tty bool, options container.LogsOptions, handle func(line string) bool) error {
 	reader, err := ls.docker.ContainerLogs(ctx, containerID, options)
 	if err != nil {
-		ls.log.Error("Failed to start log streaming for container %s: %v", containerID, err)
-		return
+		return err
 	}
 	defer reader.Close()
 
-	// TTY streams arrive raw, without TTY docker multiplexes them
+	// Demultiplex stdout and stderr for non-TTY containers
 	var logReader io.Reader = reader
-	if !inspect.Config.Tty {
+	if !tty {
 		pr, pw := io.Pipe()
-		// Closing the read side unblocks a demux stuck in Write
+		// Close pipe reader to unblock stdcopy on exit
 		defer pr.Close()
 		go func() {
 			defer pw.Close()
@@ -187,32 +294,45 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *LogStream, contai
 	for {
 		raw, dropped, err := readLogLine(lines)
 		if len(raw) == 0 && err != nil {
-			break
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		default:
 		}
 		line := string(raw)
-		// Split on \r carriage return and take last chunk
-		if strings.Contains(line, "\r") {
-			parts := strings.Split(line, "\r")
-			line = parts[len(parts)-1]
-		}
-		if dropped > 0 {
+		// Keep Docker timestamp prefix intact for history parsing
+		if !options.Timestamps {
+			line = cleanLogLine(line, dropped)
+		} else if dropped > 0 {
 			line += fmt.Sprintf(" [line truncated, %d more bytes]", dropped)
 		}
-		if ls.deliverLine(stream, gen, line) {
-			return
+		if handle(line) {
+			return nil
 		}
 		if err != nil {
-			break
+			return nil
 		}
 	}
 }
 
-// Reads one line up to the cap, reports dropped bytes
+// Strips carriage-return overwrites and appends truncation notice
+func cleanLogLine(line string, dropped int64) string {
+	// Strip trailing CR from CRLF terminal lines
+	line = strings.TrimRight(line, "\r")
+	// Keep only the final progress update after embedded CR
+	if strings.Contains(line, "\r") {
+		parts := strings.Split(line, "\r")
+		line = parts[len(parts)-1]
+	}
+	if dropped > 0 {
+		line += fmt.Sprintf(" [line truncated, %d more bytes]", dropped)
+	}
+	return line
+}
+
+// Reads a capped line and returns dropped byte count
 func readLogLine(r *bufio.Reader) ([]byte, int64, error) {
 	var line []byte
 	var dropped int64
@@ -229,7 +349,7 @@ func readLogLine(r *bufio.Reader) ([]byte, int64, error) {
 		if err == bufio.ErrBufferFull {
 			continue
 		}
-		// The newline is not content on either side
+		// Strip trailing newline without counting it as dropped
 		if n := len(line); n > 0 && line[n-1] == '\n' {
 			line = line[:n-1]
 		} else if err == nil && dropped > 0 {
@@ -239,29 +359,36 @@ func readLogLine(r *bufio.Reader) ([]byte, int64, error) {
 	}
 }
 
-// Appends one line, true when the follow was replaced
-func (ls *LogStreamer) deliverLine(stream *LogStream, gen int, line string) bool {
-	// Filter out RCON spam
+// Parses a log line or returns nil when skipped
+func (ls *LogStreamer) newEntry(line string, stamp time.Time) *v1.LogEntry {
 	if ls.shouldFilterLine(line) {
-		return false
+		return nil
 	}
 	if line == "" {
-		return false
+		return nil
 	}
 
 	level := detectLevel(line)
-	entry := &v1.LogEntry{
-		Timestamp: timestamppb.New(time.Now()),
+	return &v1.LogEntry{
+		Timestamp: timestamppb.New(stamp),
 		Message:   line,
 		Level:     level,
 		Source:    "stdout",
 		IsCommand: false,
 		IsError:   level == "error" || level == "fatal",
 	}
+}
+
+// Appends and broadcasts a line, returning true if superseded
+func (ls *LogStreamer) deliverLine(stream *LogStream, gen int, line string) bool {
+	entry := ls.newEntry(line, time.Now())
+	if entry == nil {
+		return false
+	}
 
 	stream.mu.Lock()
 	if stream.gen != gen {
-		// A newer follow replaced this one, stop writing
+		// Stop if a newer stream replaced this generation
 		stream.mu.Unlock()
 		return true
 	}
@@ -272,7 +399,7 @@ func (ls *LogStreamer) deliverLine(stream *LogStream, gen int, line string) bool
 	return false
 }
 
-// Appends an entry and trims, callers hold mu
+// Appends an entry while holding stream mu
 func (s *LogStream) appendLocked(entry *v1.LogEntry) {
 	s.logs = append(s.logs, entry)
 	if len(s.logs) > s.maxEntries {
@@ -280,15 +407,15 @@ func (s *LogStream) appendLocked(entry *v1.LogEntry) {
 	}
 }
 
-// Finds the log4j level token in the line frame
+// Matches log4j severity tokens in log prefixes
 var levelPattern = regexp.MustCompile(`\[(?:[^\]]*[/ ])?(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\]`)
 
-// Matches supervisor tagged warn and error lines
+// Matches discoruntime supervisor warn and error prefixes
 var runtimeLevelPattern = regexp.MustCompile(`^\[discoruntime\] (WARN|ERROR)`)
 
-// Pulls the log level from a console line
+// Extracts the severity level from a log line
 func detectLevel(line string) string {
-	// Frame sits at the front so skip chat bodies
+	// Inspect only the prefix to ignore chat messages
 	head := line
 	if len(head) > 96 {
 		head = head[:96]
@@ -305,9 +432,8 @@ func detectLevel(line string) string {
 	return "info"
 }
 
-// shouldFilterLine checks if a log line should be filtered
+// Reports whether a log line is RCON connection noise
 func (ls *LogStreamer) shouldFilterLine(line string) bool {
-	// Filter out RCON connection spam
 	filters := []string{
 		"Thread RCON Client",
 		"[RCON Listener",
@@ -323,7 +449,7 @@ func (ls *LogStreamer) shouldFilterLine(line string) bool {
 	return false
 }
 
-// Records a panel side setup line in the console
+// Appends and broadcasts a panel setup log line
 func (ls *LogStreamer) AddSystemEntry(key, message string) {
 	stream := ls.getOrCreateStream(key)
 
@@ -343,7 +469,7 @@ func (ls *LogStreamer) AddSystemEntry(key, message string) {
 	ls.broadcast(key, entry)
 }
 
-// AddCommandEntry records command input in the stream
+// Records an executed console command in the stream
 func (ls *LogStreamer) AddCommandEntry(key, command string, timestamp time.Time) {
 	stream := ls.getOrCreateStream(key)
 
@@ -364,7 +490,7 @@ func (ls *LogStreamer) AddCommandEntry(key, command string, timestamp time.Time)
 	ls.broadcast(key, entry)
 }
 
-// AddCommandOutput records command output in the stream (after execution)
+// Records console command output or failure in the stream
 func (ls *LogStreamer) AddCommandOutput(key, output string, success bool, timestamp time.Time) {
 	stream := ls.getOrCreateStream(key)
 
@@ -372,7 +498,7 @@ func (ls *LogStreamer) AddCommandOutput(key, output string, success bool, timest
 
 	stream.mu.Lock()
 
-	// Adds output entry, ANSI reset prevents color bleed
+	// Wrap output in ANSI resets to prevent color bleed
 	if output != "" {
 		output = "\u001b[0m" + output + "\u001b[0m"
 		lines := strings.Split(strings.TrimSpace(output), "\n")
@@ -391,7 +517,6 @@ func (ls *LogStreamer) AddCommandOutput(key, output string, success bool, timest
 			}
 		}
 	} else if !success {
-		// Add error message if command failed with no output
 		entry := &v1.LogEntry{
 			Timestamp: timestamppb.New(timestamp),
 			Message:   "Command failed to execute",
@@ -411,7 +536,7 @@ func (ls *LogStreamer) AddCommandOutput(key, output string, success bool, timest
 	}
 }
 
-// GetLogs gets buffered logs for a key
+// Returns up to tail buffered log entries for key
 func (ls *LogStreamer) GetLogs(key string, tail int) []*v1.LogEntry {
 	ls.mu.RLock()
 	stream, exists := ls.streams[key]
@@ -436,7 +561,7 @@ func (ls *LogStreamer) GetLogs(key string, tail int) []*v1.LogEntry {
 	return result
 }
 
-// ClearLogs clears buffered logs for a key
+// Clears buffered log entries for key
 func (ls *LogStreamer) ClearLogs(key string) {
 	ls.mu.RLock()
 	stream, exists := ls.streams[key]
@@ -449,12 +574,12 @@ func (ls *LogStreamer) ClearLogs(key string) {
 	}
 }
 
-// Creates a channel receiving new entries for a key
+// Subscribes to live log entries for key
 func (ls *LogStreamer) Subscribe(key string) chan *v1.LogEntry {
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
 
-	ch := make(chan *v1.LogEntry, 100) // Buffered channel
+	ch := make(chan *v1.LogEntry, 100)
 
 	if ls.subscribers[key] == nil {
 		ls.subscribers[key] = make(map[chan *v1.LogEntry]bool)
@@ -464,7 +589,7 @@ func (ls *LogStreamer) Subscribe(key string) chan *v1.LogEntry {
 	return ch
 }
 
-// Unsubscribe removes and closes a subscriber channel for a key
+// Removes and closes a subscriber channel for key
 func (ls *LogStreamer) Unsubscribe(key string, ch chan *v1.LogEntry) {
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
@@ -481,9 +606,9 @@ func (ls *LogStreamer) Unsubscribe(key string, ch chan *v1.LogEntry) {
 	}
 }
 
-// Sends a log entry to all key subscribers
+// Delivers a log entry to all active subscribers
 func (ls *LogStreamer) broadcast(key string, entry *v1.LogEntry) {
-	// Lock held through sends so Unsubscribe cannot close mid send
+	// Hold lock while sending to race-guard channel close
 	ls.subMu.RLock()
 	defer ls.subMu.RUnlock()
 
@@ -491,7 +616,7 @@ func (ls *LogStreamer) broadcast(key string, entry *v1.LogEntry) {
 		select {
 		case ch <- entry:
 		default:
-			// Channel full, skip this entry for this subscriber
+			// Drop entry if subscriber channel buffer is full
 		}
 	}
 }

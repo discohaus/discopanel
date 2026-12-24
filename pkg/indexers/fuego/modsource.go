@@ -7,13 +7,12 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers"
 )
 
-// Implements ModSourcer
 var _ indexers.ModSourcer = (*FuegoIndexer)(nil)
 
-// Caps fuzzy search hits tried per query
+// Maximum search results checked per mod lookup
 const maxSourceHits = 3
 
-// Finds candidate jars for a mod id, best first
+// Searches CurseForge for candidate jars matching a mod query
 func (f *FuegoIndexer) SourceMod(ctx context.Context, q indexers.ModQuery) ([]indexers.ModCandidate, error) {
 	lt := queryLoaderType(q.Loaders)
 	if lt == ModLoaderAny {
@@ -49,7 +48,7 @@ func (f *FuegoIndexer) SourceMod(ctx context.Context, q indexers.ModQuery) ([]in
 		}
 	}
 
-	// Addons point at the wanted mod as a dependency
+	// Check required dependencies since search hits may be addons
 	if len(depIDs) > 0 {
 		if mods, err := f.client.GetModsByIDs(ctx, depIDs); err == nil {
 			for i := range mods {
@@ -68,7 +67,7 @@ func (f *FuegoIndexer) SourceMod(ctx context.Context, q indexers.ModQuery) ([]in
 	return out, nil
 }
 
-// First mappable loader facet wins
+// Returns the first loader matching a CurseForge loader type
 func queryLoaderType(loaders []string) ModLoaderType {
 	for _, l := range loaders {
 		if lt := loaderType(l); lt != ModLoaderAny {

@@ -33,7 +33,7 @@ type AuthService struct {
 	moduleManager *module.Manager
 	log           *logger.Logger
 
-	// Serializes registration so first admin and invites race free
+	// Serializes user registration to avoid first-admin and invite races
 	registerMu sync.Mutex
 }
 
@@ -94,7 +94,6 @@ func (s *AuthService) Login(ctx context.Context, req *connect.Request[v1.LoginRe
 }
 
 func (s *AuthService) Logout(ctx context.Context, req *connect.Request[v1.LogoutRequest]) (*connect.Response[v1.LogoutResponse], error) {
-	// Extract token from Authorization header
 	token := ""
 	if authHeader := req.Header().Get("Authorization"); authHeader != "" {
 		token, _ = strings.CutPrefix(authHeader, "Bearer ")
@@ -118,7 +117,7 @@ func (s *AuthService) Register(ctx context.Context, req *connect.Request[v1.Regi
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
 
-	// Failed counts never pass as an empty user table
+	// Fail registration if user count query errors
 	userCount, err := s.store.CountUsers(ctx)
 	if err != nil {
 		s.log.Error("Failed to count users: %v", err)
@@ -129,7 +128,6 @@ func (s *AuthService) Register(ctx context.Context, req *connect.Request[v1.Regi
 	var invite *v1.RegistrationInvite
 
 	if msg.InviteCode != nil && *msg.InviteCode != "" {
-		// Validate invite
 		invite, err = s.store.GetRegistrationInviteByCode(ctx, *msg.InviteCode)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("invalid invite code"))
@@ -156,7 +154,7 @@ func (s *AuthService) Register(ctx context.Context, req *connect.Request[v1.Regi
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("username and password are required"))
 	}
 
-	// Use claims atomically so max_uses cannot oversubscribe
+	// Consume invite atomically to enforce max uses
 	if invite != nil {
 		claimed, cerr := s.store.ClaimInviteUse(ctx, invite.Id)
 		if cerr != nil {
@@ -179,9 +177,16 @@ func (s *AuthService) Register(ctx context.Context, req *connect.Request[v1.Regi
 		return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("registration failed"))
 	}
 
-	// First user gets admin, invite gives invite roles, else default
+	// Assign admin to first user, invite roles, or defaults
 	if isFirstUser {
-		_ = s.store.AssignRole(ctx, user.Id, "admin", v1.RoleSource_ROLE_SOURCE_LOCAL)
+		// Always grant admin role to first account
+		if err := s.store.AssignRole(ctx, user.Id, "admin", v1.RoleSource_ROLE_SOURCE_LOCAL); err != nil {
+			s.log.Error("Failed to grant admin to the first user: %v", err)
+			if derr := s.store.DeleteUser(ctx, user.Id); derr != nil {
+				s.log.Error("Failed to remove the first user after the grant failed: %v", derr)
+			}
+			return nil, connect.NewError(connect.CodeInternal, errors.New("registration failed"))
+		}
 	} else if invite != nil && len(invite.Roles) > 0 {
 		for _, roleName := range invite.Roles {
 			_ = s.store.AssignRole(ctx, user.Id, roleName, v1.RoleSource_ROLE_SOURCE_INVITE)
@@ -206,29 +211,33 @@ func (s *AuthService) GetCurrentUser(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
 	}
 
-	// Auth disabled means synthetic admin has no db row
-	if !s.authManager.IsAnyAuthEnabled() {
+	// Return synthetic or scoped identities without loading database user
+	if !s.authManager.IsAnyAuthEnabled() || auth.IsModule(authUser) || auth.IsAnonymous(authUser) {
 		var permissions []*v1.Permission
+		seen := make(map[string]bool)
 		for _, role := range authUser.Roles {
-			permissions = append(permissions, s.enforcer.GetPermissionsForRole(role)...)
+			for _, p := range s.enforcer.GetPermissionsForRole(role) {
+				key := fmt.Sprintf("%d:%d:%s", p.Resource, p.Action, p.ObjectId)
+				if !seen[key] {
+					seen[key] = true
+					permissions = append(permissions, p)
+				}
+			}
 		}
 
 		return connect.NewResponse(&v1.GetCurrentUserResponse{
-			User:        authUser,
+			User:        authUser.Redact(),
 			Permissions: permissions,
 		}), nil
 	}
 
-	// Fetch user from db
 	dbUser, err := s.store.GetUser(ctx, authUser.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to get user"))
 	}
 
-	// Fetch roles from db
 	roles, _ := s.store.GetUserRoleNames(ctx, authUser.Id)
 
-	// Collect permissions from all user roles via the RBAC enforcer
 	var permissions []*v1.Permission
 	seen := make(map[string]bool)
 	for _, role := range roles {
@@ -248,10 +257,25 @@ func (s *AuthService) GetCurrentUser(ctx context.Context, req *connect.Request[v
 	}), nil
 }
 
-func (s *AuthService) ChangePassword(ctx context.Context, req *connect.Request[v1.ChangePasswordRequest]) (*connect.Response[v1.ChangePasswordResponse], error) {
+// Rejects missing, anonymous, synthetic, or module-scoped callers
+func requirePersonalUser(ctx context.Context) (*v1.User, error) {
 	user := auth.GetUserFromContext(ctx)
 	if user == nil {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
+	}
+	if auth.IsModule(user) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("module tokens cannot manage personal credentials"))
+	}
+	if auth.IsAnonymous(user) || user.AuthProvider == v1.AuthProvider_AUTH_PROVIDER_NONE {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("authenticated user account required"))
+	}
+	return user, nil
+}
+
+func (s *AuthService) ChangePassword(ctx context.Context, req *connect.Request[v1.ChangePasswordRequest]) (*connect.Response[v1.ChangePasswordResponse], error) {
+	user, err := requirePersonalUser(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	msg := req.Msg
@@ -259,7 +283,13 @@ func (s *AuthService) ChangePassword(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("old and new passwords are required"))
 	}
 
-	if err := s.authManager.ChangePassword(ctx, user.Id, msg.OldPassword, msg.NewPassword); err != nil {
+	currentToken := ""
+	if authHeader := req.Header().Get("Authorization"); authHeader != "" {
+		currentToken, _ = strings.CutPrefix(authHeader, "Bearer ")
+		currentToken, _ = strings.CutPrefix(currentToken, "bearer ")
+	}
+
+	if err := s.authManager.ChangePasswordKeepSession(ctx, user.Id, msg.OldPassword, msg.NewPassword, currentToken); err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
 			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("incorrect current password"))
 		}
@@ -327,7 +357,6 @@ func (s *AuthService) UpdateAuthSettings(ctx context.Context, req *connect.Reque
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to update auth settings"))
 	}
 
-	// Return the updated config
 	configResp, err := s.GetAuthConfig(ctx, connect.NewRequest(&v1.GetAuthConfigRequest{}))
 	if err != nil {
 		return nil, err
@@ -341,7 +370,6 @@ func (s *AuthService) UpdateAuthSettings(ctx context.Context, req *connect.Reque
 func (s *AuthService) CreateInvite(ctx context.Context, req *connect.Request[v1.CreateInviteRequest]) (*connect.Response[v1.CreateInviteResponse], error) {
 	msg := req.Msg
 
-	// Validate roles exist
 	if len(msg.Roles) > 0 {
 		existingRoles, err := s.store.ListRoles(ctx)
 		if err != nil {
@@ -358,14 +386,12 @@ func (s *AuthService) CreateInvite(ctx context.Context, req *connect.Request[v1.
 		}
 	}
 
-	// Generate crypto-random code
 	codeBytes := make([]byte, 32)
 	if _, err := rand.Read(codeBytes); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to generate invite code"))
 	}
 	code := base64.RawURLEncoding.EncodeToString(codeBytes)
 
-	// Hash PIN if provided
 	var pinHash string
 	if msg.Pin != nil && *msg.Pin != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(*msg.Pin), bcrypt.DefaultCost)
@@ -375,14 +401,12 @@ func (s *AuthService) CreateInvite(ctx context.Context, req *connect.Request[v1.
 		pinHash = string(hash)
 	}
 
-	// Calculate expiration
 	var expiresAt *time.Time
 	if msg.ExpiresInHours != nil && *msg.ExpiresInHours > 0 {
 		t := time.Now().Add(time.Duration(*msg.ExpiresInHours) * time.Hour)
 		expiresAt = &t
 	}
 
-	// Get creator from context
 	authUser := auth.GetUserFromContext(ctx)
 	createdBy := ""
 	if authUser != nil {
@@ -475,9 +499,9 @@ func (s *AuthService) ValidateInvite(ctx context.Context, req *connect.Request[v
 }
 
 func (s *AuthService) CreateAPIToken(ctx context.Context, req *connect.Request[v1.CreateAPITokenRequest]) (*connect.Response[v1.CreateAPITokenResponse], error) {
-	user := auth.GetUserFromContext(ctx)
-	if user == nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
+	user, err := requirePersonalUser(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	msg := req.Msg
@@ -498,9 +522,9 @@ func (s *AuthService) CreateAPIToken(ctx context.Context, req *connect.Request[v
 }
 
 func (s *AuthService) ListAPITokens(ctx context.Context, req *connect.Request[v1.ListAPITokensRequest]) (*connect.Response[v1.ListAPITokensResponse], error) {
-	user := auth.GetUserFromContext(ctx)
-	if user == nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
+	user, err := requirePersonalUser(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	tokens, err := s.store.ListApiTokensByUser(ctx, user.Id)
@@ -520,9 +544,9 @@ func (s *AuthService) ListAPITokens(ctx context.Context, req *connect.Request[v1
 }
 
 func (s *AuthService) DeleteAPIToken(ctx context.Context, req *connect.Request[v1.DeleteAPITokenRequest]) (*connect.Response[v1.DeleteAPITokenResponse], error) {
-	user := auth.GetUserFromContext(ctx)
-	if user == nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
+	user, err := requirePersonalUser(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	if req.Msg.Id == "" {
@@ -557,7 +581,7 @@ func (s *AuthService) UseRecoveryKey(ctx context.Context, req *connect.Request[v
 	}), nil
 }
 
-// Rebuilds module containers so each carries a fresh token
+// Recreates module containers to issue fresh API tokens
 func (s *AuthService) reissueModuleTokens() {
 	if s.moduleManager == nil {
 		return
@@ -569,7 +593,7 @@ func (s *AuthService) reissueModuleTokens() {
 	}
 }
 
-// Optional deadline as a proto timestamp
+// Converts optional expiration time to proto timestamp
 func expiresAtPb(t *time.Time) *timestamppb.Timestamp {
 	if t == nil {
 		return nil

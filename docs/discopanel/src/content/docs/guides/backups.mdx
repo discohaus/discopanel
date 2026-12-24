@@ -13,7 +13,7 @@ DiscoPanel has built-in server backups via the **Backup** task type. Backups run
 2. Click **New Task** and select the **Backup** task type.
 3. Configure what to back up and how long to keep backups (see below).
 4. Pick a schedule - a cron expression (e.g. `0 0 * * *` for daily at midnight), a fixed interval, or a one-time run.
-5. Create the task. You can also trigger it immediately with the **Run Now** button.
+5. Create the task. You can also trigger it immediately with the **Run now** button.
 
 ![A backup task](../../../assets/screenshots/task-backup.png)
 
@@ -36,7 +36,9 @@ The folder button next to the field browses the server's files and appends whate
 Paths that don't exist yet (for example, a dimension that hasn't generated) are skipped and noted in the task output rather than failing the backup.
 
 <Aside type="note">
-If the server is running, DiscoPanel pauses world saving (`save-off`), flushes pending writes to disk (`save-all flush`), creates the archive, and then re-enables saving (`save-on`) - so the backup is consistent and your server keeps running. Servers that are offline can be backed up too. Just disable **Require server online** in the task's Advanced section.
+If the server is running, DiscoPanel pauses world saving (`save-off`), flushes pending writes to disk (`save-all flush`), creates the archive, and then re-enables saving (`save-on`) - so the backup is consistent and your server keeps running.
+
+Servers that are offline can be backed up too. A backup started by the **Server Stop** event or by **Run now** is never skipped for the server being offline, even with **Require server online** switched on, so a backup on stop works without touching that switch. For a scheduled backup (cron, interval, or once) of a stopped server, turn off **Require server online** in the task's Advanced section.
 </Aside>
 
 ## Backup options

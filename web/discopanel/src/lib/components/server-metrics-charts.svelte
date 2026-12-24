@@ -18,7 +18,7 @@
 		{ key: '7d', label: '7D', hours: 168 }
 	] as const;
 
-	// Only server lifecycle kinds show as markers
+	// Server lifecycle events shown as chart markers
 	const markerKinds: ServerActionKind[] = [
 		ServerActionKind.SERVER_CREATE,
 		ServerActionKind.SERVER_START,
@@ -51,7 +51,7 @@
 		}
 	}
 
-	// Samples are filtered on ingest so timestamp always exists
+	// Ingest filters out samples without timestamps
 	function sampleTs(s: MetricsSample): Date {
 		return timestampDate(s.timestamp!);
 	}
@@ -89,12 +89,12 @@
 		return `${ts.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} ${a.message}`;
 	}
 
-	// Tick charts show only after tick data is observed
+	// Show tick charts once tick data arrives
 	let tickCapable = $derived(
 		server.tps > 0 || server.mspt > 0 || samples.some((s) => s.tps > 0 || s.mspt > 0)
 	);
 
-	// Heap chart appears once the agent has reported JVM heap
+	// Show heap chart once agent reports JVM heap
 	let heapCapable = $derived(
 		(server.agentConnected && server.heapUsedMb > 0) || samples.some((s) => s.heapUsedMb > 0)
 	);
@@ -137,7 +137,7 @@
 		samples = [...samples.filter((s) => sampleTs(s).getTime() >= cutoff), sample];
 	}
 
-	// Reload history and swap subscriptions per server
+	// Reload metrics and resubscribe when server changes
 	let subscribedId = '';
 	$effect(() => {
 		if (server.id === subscribedId) return;
@@ -164,7 +164,11 @@
 	let tpsPoints = $derived(samples.map((s) => ({ ts: sampleTs(s), value: s.tps })));
 	let msptPoints = $derived(samples.map((s) => ({ ts: sampleTs(s), value: s.mspt })));
 	let playerPoints = $derived(samples.map((s) => ({ ts: sampleTs(s), value: s.players })));
-	let cpuPoints = $derived(samples.map((s) => ({ ts: sampleTs(s), value: s.cpuPercent })));
+	// Normalize per-core CPU usage to total host percentage
+	let cpuCores = $derived(server.cpuCores > 0 ? server.cpuCores : 1);
+	let cpuPoints = $derived(
+		samples.map((s) => ({ ts: sampleTs(s), value: s.cpuPercent / cpuCores }))
+	);
 	let memoryPoints = $derived(samples.map((s) => ({ ts: sampleTs(s), value: s.memoryMb })));
 	let heapPoints = $derived(samples.map((s) => ({ ts: sampleTs(s), value: s.heapUsedMb })));
 </script>
@@ -246,7 +250,7 @@
 					format={(v) => Math.round(v).toString()}
 				/>
 				<MetricsChart
-					title="CPU"
+					title={server.cpuCores > 0 ? `CPU (of ${server.cpuCores} cores)` : 'CPU'}
 					color="var(--metric-cpu)"
 					points={cpuPoints}
 					format={(v) => v.toFixed(0)}

@@ -1,4 +1,4 @@
-// Reads and writes panel to runtime spec files
+// Reads and writes runtime specification files inside server directories
 package runtimespec
 
 import (
@@ -11,22 +11,22 @@ import (
 )
 
 const (
-	// Directory inside server data dir holding provisioner state
+	// Subdirectory under server data dir for runtime state
 	StateDir = ".discopanel"
 
 	// Launch spec file consumed by runtime entrypoint
 	LaunchFileName = "launch.json"
 
-	// Records what the provisioner installed, for idempotency
+	// Manifest file recording installed provisioner artifacts
 	ManifestFileName = "manifest.json"
 
-	// Agent connection spec telling runtime how to reach panel
+	// Agent connection spec file for runtime containers
 	AgentFileName = "agent.json"
 
-	// Newest launch spec format this code writes and understands
+	// Current launch spec schema version
 	LaunchSpecVersion = 1
 
-	// Newest agent spec format this code writes and understands
+	// Current agent spec schema version
 	AgentSpecVersion = 1
 )
 
@@ -42,7 +42,7 @@ func ManifestPath(dataDir string) string {
 	return filepath.Join(dataDir, StateDir, ManifestFileName)
 }
 
-// Loads agent spec, nil when absent
+// Reads agent spec or returns nil if missing
 func ReadAgentSpec(dataDir string) (*v1.AgentSpec, error) {
 	data, err := os.ReadFile(AgentPath(dataDir))
 	if err != nil {
@@ -58,7 +58,7 @@ func ReadAgentSpec(dataDir string) (*v1.AgentSpec, error) {
 	return &spec, nil
 }
 
-// Persists agent spec, file kept unreadable by group or world
+// Writes agent spec atomically with owner-only file permissions
 func WriteAgentSpec(dataDir string, spec *v1.AgentSpec) error {
 	if err := os.MkdirAll(filepath.Join(dataDir, StateDir), 0755); err != nil {
 		return err
@@ -70,7 +70,7 @@ func WriteAgentSpec(dataDir string, spec *v1.AgentSpec) error {
 	if err != nil {
 		return err
 	}
-	// Rename replaces the root-owned file container protection leaves
+	// Write temp file and rename to replace root-owned files
 	tmp, err := os.CreateTemp(filepath.Join(dataDir, StateDir), "agent-*.tmp")
 	if err != nil {
 		return err
@@ -119,7 +119,7 @@ func WriteLaunchSpec(dataDir string, spec *v1.LaunchSpec) error {
 	return os.WriteFile(LaunchPath(dataDir), data, 0644)
 }
 
-// Loads provision manifest, nil when absent
+// Reads provision manifest or returns nil if missing
 func ReadManifest(dataDir string) (*v1.Manifest, error) {
 	data, err := os.ReadFile(ManifestPath(dataDir))
 	if err != nil {

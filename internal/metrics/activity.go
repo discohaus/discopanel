@@ -12,18 +12,18 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Structured details attached to one ledger event
+// Key-value metadata attached to a ledger event
 type Attrs map[string]string
 
 type sourceKey struct{}
 type traceKey struct{}
 
-// Tags the context with the acting user or subsystem
+// Stores the acting user or subsystem in context
 func WithSource(ctx context.Context, source string) context.Context {
 	return context.WithValue(ctx, sourceKey{}, source)
 }
 
-// Reads the acting party, untagged contexts read as panel
+// Returns acting source from context or panel by default
 func SourceFrom(ctx context.Context) string {
 	if source, ok := ctx.Value(sourceKey{}).(string); ok && source != "" {
 		return source
@@ -31,7 +31,7 @@ func SourceFrom(ctx context.Context) string {
 	return "panel"
 }
 
-// Stamps a fresh trace id unless one already exists
+// Generates a trace ID if context lacks one
 func WithTrace(ctx context.Context) context.Context {
 	if TraceFrom(ctx) != "" {
 		return ctx
@@ -39,7 +39,7 @@ func WithTrace(ctx context.Context) context.Context {
 	return WithTraceID(ctx, newTraceID())
 }
 
-// Ties the context to a known operation id
+// Stores an explicit trace ID in context
 func WithTraceID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, traceKey{}, id)
 }
@@ -72,19 +72,19 @@ func NewRecorder(store *storage.Store, log *logger.Logger) *Recorder {
 	return &Recorder{store: store, log: log}
 }
 
-// Wires the server console echo used by Announce
+// Sets console sink used to echo announced actions
 func (r *Recorder) SetConsoleSink(sink func(serverID, line string)) {
 	r.mu.Lock()
 	r.console = sink
 	r.mu.Unlock()
 }
 
-// Writes one ledger event, survives a cancelled caller context
+// Appends an event to the activity ledger
 func (r *Recorder) Record(ctx context.Context, serverID string, kind v1.ServerActionKind, attrs Attrs, format string, args ...any) {
 	r.record(ctx, serverID, kind, attrs, fmt.Sprintf(format, args...))
 }
 
-// Records and echoes the line into the server console
+// Records an action and echoes it to server console
 func (r *Recorder) Announce(ctx context.Context, serverID string, kind v1.ServerActionKind, attrs Attrs, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	r.mu.RLock()

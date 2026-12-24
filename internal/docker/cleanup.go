@@ -10,7 +10,6 @@ import (
 
 // Removes containers no longer tracked in the database
 func (c *Client) CleanupOrphanedContainers(ctx context.Context, trackedContainerIDs map[string]bool, log *logger.Logger) error {
-	// List all containers managed by discopanel
 	filterArgs := filters.NewArgs()
 	filterArgs.Add("label", "discopanel.managed=true")
 
@@ -23,11 +22,9 @@ func (c *Client) CleanupOrphanedContainers(ctx context.Context, trackedContainer
 	}
 
 	for _, cont := range containers {
-		// Check if this container is tracked in the database
 		if !trackedContainerIDs[cont.ID] {
 			log.Info("Found orphaned container %s (%s), removing...", cont.ID[:12], cont.Names[0])
 
-			// Stop container if running
 			if cont.State == "running" {
 				timeout := 30
 				if err := c.docker.ContainerStop(ctx, cont.ID, container.StopOptions{
@@ -37,7 +34,6 @@ func (c *Client) CleanupOrphanedContainers(ctx context.Context, trackedContainer
 				}
 			}
 
-			// Remove container
 			if err := c.docker.ContainerRemove(ctx, cont.ID, container.RemoveOptions{
 				Force: true,
 			}); err != nil {

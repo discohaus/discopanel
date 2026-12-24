@@ -36,7 +36,6 @@
 	let saving = $state(false);
 	let config = $state<GetAuthConfigResponse | null>(null);
 
-	// Editable form state
 	let localAuthEnabled = $state(true);
 	let allowRegistration = $state(false);
 	let anonymousAccess = $state(false);

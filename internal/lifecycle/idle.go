@@ -16,7 +16,7 @@ type idleState struct {
 	hadPlayers bool
 }
 
-// Launches the autopause/autostop policy loop
+// Starts the autopause and autostop loop
 func (m *Manager) StartIdleWatcher() {
 	m.idleMu.Lock()
 	if m.stopWatch != nil {
@@ -44,7 +44,7 @@ func (m *Manager) StartIdleWatcher() {
 	m.log.Info("lifecycle: idle watcher started (autopause/autostop)")
 }
 
-// Stops the autopause/autostop policy loop
+// Stops the autopause and autostop loop
 func (m *Manager) StopIdleWatcher() {
 	m.idleMu.Lock()
 	if m.stopWatch != nil {
@@ -61,7 +61,7 @@ func (m *Manager) resetIdle(serverID string) {
 	m.idleMu.Unlock()
 }
 
-// Tracked idle state, new entries start at the seed
+// Returns tracked idle state initialized with seed time
 func (m *Manager) idleStateFor(serverID string, seed time.Time) *idleState {
 	st, ok := m.idle[serverID]
 	if !ok {
@@ -71,7 +71,7 @@ func (m *Manager) idleStateFor(serverID string, seed time.Time) *idleState {
 	return st
 }
 
-// Restarts the idle clock, player history survives
+// Resets idle timer while keeping player history
 func (m *Manager) touchIdle(serverID string) {
 	now := time.Now()
 	m.idleMu.Lock()
@@ -79,7 +79,7 @@ func (m *Manager) touchIdle(serverID string) {
 	m.idleMu.Unlock()
 }
 
-// Applies autopause/autostop policies to running servers
+// Checks running and paused servers for idle timeouts
 func (m *Manager) checkIdleServers() {
 	ctx, cancel := context.WithTimeout(context.Background(), idleCheckInterval)
 	defer cancel()
@@ -113,7 +113,7 @@ func (m *Manager) checkIdleServers() {
 
 		now := time.Now()
 
-		// Paused servers autostop once the clock since pause runs out
+		// Autostop paused servers after idle timeout expires
 		if status == v1.ServerStatus_SERVER_STATUS_PAUSED {
 			if !autostop {
 				continue
@@ -139,7 +139,7 @@ func (m *Manager) checkIdleServers() {
 			players, known = m.players.PlayersOnline(server.Id)
 		}
 		if !known {
-			// Without player data, never take idle actions
+			// Skip idle checks when player count is unknown
 			continue
 		}
 
@@ -175,12 +175,12 @@ func (m *Manager) checkIdleServers() {
 	}
 }
 
-// Autopause budget by player history
+// Returns autopause timeout based on player history
 func (m *Manager) autopauseTimeout(cfg *v1.ServerProperties, hadPlayers bool) time.Duration {
 	return m.timeoutFor(intOrDefault(cfg.AutopauseTimeoutEst, 3600), intOrDefault(cfg.AutopauseTimeoutInit, 600), hadPlayers)
 }
 
-// Autostop budget by player history
+// Returns autostop timeout based on player history
 func (m *Manager) autostopTimeout(cfg *v1.ServerProperties, hadPlayers bool) time.Duration {
 	return m.timeoutFor(intOrDefault(cfg.AutostopTimeoutEst, 3600), intOrDefault(cfg.AutostopTimeoutInit, 1800), hadPlayers)
 }

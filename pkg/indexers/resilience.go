@@ -13,13 +13,13 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// Fallback pacing for indexers declaring no rate
+// Default rate limit when an indexer declares none
 const (
 	defaultPerSec = 5
 	defaultBurst  = 5
 )
 
-// Retry tuning, vars so tests can shrink them
+// Default retry, cache, and size limit settings
 var (
 	maxAttempts      = 4
 	baseBackoff      = 500 * time.Millisecond
@@ -32,7 +32,7 @@ var (
 	maxStates        = 8
 )
 
-// Pacing, dedupe, and validator state for one indexer credential
+// Shared rate limiter, singleflight, and ETag cache per credential
 type sharedState struct {
 	limiter *rate.Limiter
 	flights singleflight.Group
@@ -53,7 +53,7 @@ type etagEntry struct {
 	body []byte
 }
 
-// Bytes an entry charges against the cache budget
+// Returns approximate memory footprint of a cache entry
 func (e *etagEntry) size() int {
 	return len(e.url) + len(e.etag) + len(e.body)
 }
@@ -64,7 +64,7 @@ var (
 	statesLRU = list.New()
 )
 
-// Returns shared state per credential, evicting stale credentials
+// Returns shared state for a credential with LRU eviction
 func stateFor(indexer, credential string) *sharedState {
 	statesMu.Lock()
 	defer statesMu.Unlock()
@@ -91,7 +91,7 @@ func stateFor(indexer, credential string) *sharedState {
 	return s
 }
 
-// Blocks until any active rate limit cooldown passes
+// Waits until any active rate-limit cooldown expires
 func (s *sharedState) waitCooldown(ctx context.Context) error {
 	for {
 		s.mu.Lock()
@@ -110,7 +110,7 @@ func (s *sharedState) waitCooldown(ctx context.Context) error {
 	}
 }
 
-// Pauses every request on this credential after a 429
+// Sets a shared cooldown after an HTTP 429 response
 func (s *sharedState) startCooldown(d time.Duration) {
 	if d <= 0 {
 		return
@@ -126,7 +126,7 @@ func (s *sharedState) startCooldown(d time.Duration) {
 	s.mu.Unlock()
 }
 
-// Returns remembered validator and body for url
+// Looks up cached ETag and response body for url
 func (s *sharedState) cachedETag(url string) (string, []byte, bool) {
 	s.etagMu.Lock()
 	defer s.etagMu.Unlock()
@@ -139,7 +139,7 @@ func (s *sharedState) cachedETag(url string) (string, []byte, bool) {
 	return e.etag, e.body, true
 }
 
-// Remembers validator and body for url within byte budget
+// Stores an ETag and response body within cache budget
 func (s *sharedState) storeETag(url, etag string, body []byte) {
 	if etag == "" || len(body) > maxCachedBody {
 		return
@@ -168,7 +168,7 @@ func (s *sharedState) storeETag(url, etag string, body []byte) {
 	}
 }
 
-// Parses Retry-After as seconds or an http date
+// Parses Retry-After header as seconds or HTTP date
 func retryAfter(h http.Header) time.Duration {
 	v := h.Get("Retry-After")
 	if v == "" {
@@ -183,7 +183,7 @@ func retryAfter(h http.Header) time.Duration {
 	return 0
 }
 
-// Jittered exponential delay for the given attempt
+// Computes jittered exponential backoff for retry attempt
 func backoffDelay(attempt int) time.Duration {
 	d := baseBackoff << attempt
 	if d > maxBackoff {
@@ -192,7 +192,7 @@ func backoffDelay(attempt int) time.Duration {
 	return d + rand.N(d/2+1)
 }
 
-// Sleeps for d unless ctx ends first
+// Sleeps for duration d or until ctx cancels
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()

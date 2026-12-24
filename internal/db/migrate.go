@@ -25,12 +25,10 @@ import (
 //go:embed migrations/*.sql migrations/atlas.sum
 var migrationFiles embed.FS
 
-// Model schema the loader wrote, the live target
-//
 //go:embed schema.sql
-var desiredSchema string
+var desiredSchema string // Target schema generated from GORM models
 
-// Brings the database onto the embedded migration head
+// Runs pending embedded migrations against the database
 func (s *Store) migrate(ctx context.Context) error {
 	sqlDB, err := s.db.DB()
 	if err != nil {
@@ -61,7 +59,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
-	if tables[revisionTable] { // Rowless revision table counts as untracked
+	if tables[revisionTable] { // Treat empty revision table as untracked
 		var n int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM "`+revisionTable+`"`).Scan(&n); err != nil {
 			return err
@@ -97,7 +95,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	if conform == nil && len(pending) == 0 {
-		// Matching untracked database only needs its baseline row
+		// Record baseline row for matching untracked database
 		if baseline != nil {
 			if _, err := adopt(ctx, drv, dir, conn, baseline, operator); err != nil {
 				return err
@@ -105,7 +103,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		return s.checkDrift(ctx, conn)
 	}
-	// Gate protects existing data, fresh databases always initialize
+	// Block auto-migration on existing databases when disabled
 	if !s.cfg.Database.AutoMigrate && len(tables) > 0 {
 		var names []string
 		if conform != nil {
@@ -138,8 +136,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	return s.checkDrift(ctx, conn)
 }
 
-// Picks the file an untracked database already matches
-// Nil means fresh or already tracked, so the executor decides
+// Selects baseline migration for an untracked existing database
 func chainEntry(tables map[string]bool, files []migrate.File) (migrate.File, error) {
 	if len(tables) == 0 || tables[revisionTable] {
 		return nil, nil
@@ -177,7 +174,7 @@ func filesAfter(files []migrate.File, version string) []migrate.File {
 	return out
 }
 
-// Copies the embedded migration files into an atlas memory dir
+// Loads embedded SQL migrations into an Atlas memory directory
 func migrationDir() (*migrate.MemDir, error) {
 	dir := &migrate.MemDir{}
 	entries, err := fs.ReadDir(migrationFiles, "migrations")
@@ -196,7 +193,7 @@ func migrationDir() (*migrate.MemDir, error) {
 	return dir, nil
 }
 
-// Lists files the executor still has to run
+// Returns migration files not yet applied
 func pendingFiles(ctx context.Context, drv migrate.Driver, dir migrate.Dir, conn schema.ExecQuerier, opts ...migrate.ExecutorOption) ([]migrate.File, error) {
 	ex, err := migrate.NewExecutor(drv, dir, revisionStore{conn}, opts...)
 	if err != nil {
@@ -237,7 +234,7 @@ func applyFile(ctx context.Context, conn *sql.Conn, dir migrate.Dir, f migrate.F
 	})
 }
 
-// Runs fn in a migration transaction, commits when it succeeds
+// Executes callback inside a migration transaction
 func inMigrationTx(ctx context.Context, conn *sql.Conn, fn func(*sqlclient.Tx, migrate.Driver) error) error {
 	tx, err := beginMigrationTx(ctx, conn)
 	if err != nil {
@@ -253,8 +250,7 @@ func inMigrationTx(ctx context.Context, conn *sql.Conn, fn func(*sqlclient.Tx, m
 	return tx.Commit()
 }
 
-// Pauses foreign keys around the transaction and restores them after
-// Hooks sweep orphans so commit skips the atlas violation diff
+// Begins migration transaction with foreign keys temporarily disabled
 func beginMigrationTx(ctx context.Context, conn *sql.Conn) (*sqlclient.Tx, error) {
 	var on sql.NullBool
 	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&on); err != nil {
@@ -285,8 +281,7 @@ func beginMigrationTx(ctx context.Context, conn *sql.Conn) (*sqlclient.Tx, error
 	}, nil
 }
 
-// Plans reshaping an untracked database onto one chain version
-// Nil plan means the schema already matches
+// Computes schema diff to conform an untracked database
 func conformPlan(ctx context.Context, drv migrate.Driver, files []migrate.File, version string) (*migrate.Plan, error) {
 	var stmts []string
 	for _, f := range files {
@@ -317,7 +312,7 @@ func conformPlan(ctx context.Context, drv migrate.Driver, files []migrate.File, 
 	return drv.PlanChanges(ctx, "conform", changes)
 }
 
-// Executes a conform plan inside one migration transaction
+// Applies schema conform changes in one transaction
 func applyPlan(ctx context.Context, conn *sql.Conn, plan *migrate.Plan) error {
 	return inMigrationTx(ctx, conn, func(tx *sqlclient.Tx, _ migrate.Driver) error {
 		for _, c := range plan.Changes {
@@ -330,12 +325,12 @@ func applyPlan(ctx context.Context, conn *sql.Conn, plan *migrate.Plan) error {
 	})
 }
 
-// Records the baseline row and lists the files after it
+// Records baseline revision and returns remaining pending migrations
 func adopt(ctx context.Context, drv migrate.Driver, dir migrate.Dir, conn *sql.Conn, baseline migrate.File, opts ...migrate.ExecutorOption) ([]migrate.File, error) {
 	if err := ensureRevisionTable(ctx, conn); err != nil {
 		return nil, err
 	}
-	// Pending writes the baseline row before listing the rest
+	// Pending inserts baseline row before returning remaining files
 	opts = append(opts, migrate.WithBaselineVersion(baseline.Version()))
 	pending, err := pendingFiles(ctx, drv, dir, conn, opts...)
 	if err != nil {
@@ -345,7 +340,7 @@ func adopt(ctx context.Context, drv migrate.Driver, dir migrate.Dir, conn *sql.C
 	return pending, nil
 }
 
-// Builds a throwaway memory database from DDL and inspects it
+// Loads DDL into memory SQLite for schema inspection
 func inspectStatements(ctx context.Context, stmts []string) (*schema.Realm, error) {
 	mem, err := sql.Open("sqlite3", ":memory:")
 	if err != nil {
@@ -365,7 +360,7 @@ func inspectStatements(ctx context.Context, stmts []string) (*schema.Realm, erro
 	return drv.InspectRealm(ctx, nil)
 }
 
-// Compares the live schema against the loader written model schema
+// Checks live database schema against generated GORM schema
 func (s *Store) checkDrift(ctx context.Context, conn *sql.Conn) error {
 	stmts, err := migrate.NewLocalFile("schema.sql", []byte(desiredSchema)).Stmts()
 	if err != nil {
@@ -397,7 +392,7 @@ func (s *Store) checkDrift(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-// Renders diff changes one line each for logs
+// Formats schema diff entries into log lines
 func describeChanges(changes []schema.Change) []string {
 	var out []string
 	for _, c := range changes {
@@ -454,7 +449,7 @@ func describeTableChange(c schema.Change) string {
 	}
 }
 
-// Snapshots the database file before schema work touches it
+// Creates a SQLite backup before running migrations
 func (s *Store) backupBeforeMigrate(ctx context.Context, conn *sql.Conn, fresh bool) error {
 	path := databaseFile(s.cfg.Database.Path)
 	if fresh || path == "" {
@@ -468,7 +463,7 @@ func (s *Store) backupBeforeMigrate(ctx context.Context, conn *sql.Conn, fresh b
 	return nil
 }
 
-// Strips DSN decoration, empty for memory databases
+// Extracts file path from SQLite DSN
 func databaseFile(dsn string) string {
 	path := strings.TrimPrefix(dsn, "file:")
 	if i := strings.Index(path, "?"); i >= 0 {

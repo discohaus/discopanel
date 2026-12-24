@@ -1,6 +1,6 @@
 import AnsiToHtml from 'ansi-to-html';
 
-// slight adjustments to the normal mc colors to make them more readable on light background
+// Adjusted Minecraft colors for light backgrounds
 const LIGHT_BG_COLORS: Record<number, string> = {
 	0: '#000000', // §0 - black
 	1: '#AA0000', // §4 - dark_red
@@ -20,9 +20,9 @@ const LIGHT_BG_COLORS: Record<number, string> = {
 	15: '#000000' // §f - white
 };
 
-// Correct mapping for ansi-to-html (expects indices 0-15 matching standard ANSI palette)
+// Standard ANSI palette indices 0-15 for dark backgrounds
 const DARK_BG_COLORS: Record<number, string> = {
-	0: '#FFFFFF', // §0 - black (mapped to white for visibility on dark surfaces)
+	0: '#FFFFFF', // §0 - black (white on dark backgrounds)
 	1: '#AA0000', // §4 - dark_red
 	2: '#00AA00', // §2 - dark_green
 	3: '#FFAA00', // §6 - gold
@@ -40,7 +40,7 @@ const DARK_BG_COLORS: Record<number, string> = {
 	15: '#FFFFFF' // §f - white
 };
 
-// Builds a converter whose colors match the active theme
+// Creates an ANSI converter for the active theme
 export function themedAnsiConverter(mode: string | undefined) {
 	const light = mode === 'light';
 	return new AnsiToHtml({
@@ -55,7 +55,7 @@ export function themedAnsiConverter(mode: string | undefined) {
 
 export function parseMinecraftColors(text: string): string {
 	const codes: Record<string, string> = {
-		// Color codes mapping §0-§f to ANSI standard 0-15
+		// Map Minecraft color codes §0-§f to ANSI codes
 		'0': '\x1b[30m',
 		'1': '\x1b[34m',
 		'2': '\x1b[32m',

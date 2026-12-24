@@ -1,4 +1,3 @@
-// Data rewrites carrying v2 rows into the v3 schema
 package db
 
 import (
@@ -18,20 +17,20 @@ import (
 	"gorm.io/gorm"
 )
 
-// Description of the file whose state v3 beta databases hold
+// Migration name matching untracked v3 beta databases
 const intakeDesc = "v3_intake"
 
-// Hooks run inside the transaction right after their file
+// Post-migration hooks executed within the migration transaction
 var migrationHooks = map[string]func(*gorm.DB) error{
 	"v3_prepare": intakeV2,
 }
 
 const globalSettingsID = "global-settings"
 
-// Builtin templates v3 no longer ships
+// Retired built-in module template IDs
 var retiredBuiltins = []string{"builtin-mc-backup", "builtin-rcon-web"}
 
-// Carries v2 rows onto v3 meanings before v3_intake reshapes tables
+// Converts v2 row values before v3_intake alters tables
 func intakeV2(tx *gorm.DB) error {
 	steps := []struct {
 		name string
@@ -64,7 +63,7 @@ func quoteIdent(ident string) string {
 	return "`" + ident + "`"
 }
 
-// Resolver from a v2 string onto an enum number
+// Resolves v2 enum strings to protobuf enum numbers
 func named[E interface {
 	protoreflect.Enum
 	~int32
@@ -78,7 +77,7 @@ func named[E interface {
 	}
 }
 
-// Rewrites enum column onto proto numbers
+// Converts string enum values to integer protobuf values
 func mapEnumColumn(tx *gorm.DB, table, column string, resolve func(string) (int32, bool), fallback int32) error {
 	col := quoteIdent(column)
 	tbl := quoteIdent(table)
@@ -104,7 +103,7 @@ func mapEnumColumn(tx *gorm.DB, table, column string, resolve func(string) (int3
 	return nil
 }
 
-// Turns empty string json columns into real nulls
+// Replaces empty JSON strings with SQL NULL
 func jsonEmptyToNull(tx *gorm.DB, table string, columns ...string) error {
 	tbl := quoteIdent(table)
 	for _, column := range columns {
@@ -116,7 +115,7 @@ func jsonEmptyToNull(tx *gorm.DB, table string, columns ...string) error {
 	return nil
 }
 
-// Rewrites port json protocols from strings onto numbers
+// Converts port JSON protocol strings to enum numbers
 func reshapePorts(tx *gorm.DB, table, column string) error {
 	tbl := quoteIdent(table)
 	col := quoteIdent(column)
@@ -168,7 +167,7 @@ func reshapePorts(tx *gorm.DB, table, column string) error {
 	return nil
 }
 
-// Megabytes parsed from an itc style memory string
+// Parses memory string like 2G or 512M into megabytes
 func parseMemMB(s string) int32 {
 	s = strings.TrimSpace(strings.ToUpper(s))
 	if s == "" {
@@ -195,7 +194,7 @@ func parseMemMB(s string) int32 {
 	return int32(n * mult)
 }
 
-// Carries a v2 tag onto the runtime tag vocabulary
+// Maps v2 Docker image tags to v3 runtime tags
 func mapRuntimeTag(tag string) string {
 	if javaversions.ValidTag(tag) {
 		return tag
@@ -208,7 +207,7 @@ func mapRuntimeTag(tag string) string {
 	return ""
 }
 
-// Rewrites one docker_image column onto runtime tags
+// Updates docker_image values to valid v3 runtime tags
 func normalizeRuntimeTags(tx *gorm.DB, table string) error {
 	var tags []string
 	q := fmt.Sprintf("SELECT DISTINCT docker_image FROM %s WHERE docker_image IS NOT NULL AND docker_image != ''", table)
@@ -233,7 +232,7 @@ func normalizeRuntimeTags(tx *gorm.DB, table string) error {
 	return nil
 }
 
-// Gives roleless users a role, first becomes admin
+// Assigns default roles to users without any role
 func backfillUserRoles(tx *gorm.DB) error {
 	var users []struct {
 		ID       string
@@ -264,7 +263,7 @@ func backfillUserRoles(tx *gorm.DB) error {
 	return nil
 }
 
-// Deletes child rows whose parents no longer exist
+// Deletes orphaned child rows before enabling foreign keys
 func sweepOrphans(tx *gorm.DB) error {
 	sweeps := []struct {
 		table string
@@ -293,7 +292,7 @@ func sweepOrphans(tx *gorm.DB) error {
 	return nil
 }
 
-// Normalizes server rows while still in v2 shape
+// Normalizes server enum and JSON columns before v3 migration
 func normalizeServers(tx *gorm.DB) error {
 	if err := mapEnumColumn(tx, "servers", "mod_loader", named[v1.ModLoader](nil), int32(v1.ModLoader_MOD_LOADER_UNSPECIFIED)); err != nil {
 		return err
@@ -311,7 +310,7 @@ func normalizeServers(tx *gorm.DB) error {
 		return err
 	}
 
-	// Single hostname becomes a one element list
+	// Wrap legacy single hostname in a JSON array
 	var rows []struct {
 		ID       string
 		Hostname string
@@ -341,7 +340,7 @@ func normalizeServers(tx *gorm.DB) error {
 	return reshapePorts(tx, "servers", "additional_ports")
 }
 
-// Fills computed server columns from the old config rows
+// Populates server heap and icon fields from v2 configs
 func backfillServers(tx *gorm.DB) error {
 	var rows []struct {
 		ID       string
@@ -385,13 +384,13 @@ func normalizeUsers(tx *gorm.DB) error {
 	return mapEnumColumn(tx, "users", "auth_provider", named[v1.AuthProvider](nil), int32(v1.AuthProvider_AUTH_PROVIDER_LOCAL))
 }
 
-// Maps role sources, migration era rows count as local
+// Maps role sources and treats migration rows as local
 func normalizeUserRoles(tx *gorm.DB) error {
 	aliases := map[string]int32{"migration": int32(v1.RoleSource_ROLE_SOURCE_LOCAL)}
 	return mapEnumColumn(tx, "user_roles", "source", named[v1.RoleSource](aliases), int32(v1.RoleSource_ROLE_SOURCE_LOCAL))
 }
 
-// Casts modpack java versions onto integers
+// Converts modpack Java versions to integers
 func normalizeModpacks(tx *gorm.DB) error {
 	if err := tx.Exec("UPDATE indexed_modpacks SET java_version = 0 WHERE java_version IS NULL OR java_version = ''").Error; err != nil {
 		return err
@@ -406,7 +405,7 @@ func normalizeModpackFiles(tx *gorm.DB) error {
 	return mapEnumColumn(tx, "indexed_modpack_files", "release_type", named[v1.ReleaseType](nil), int32(v1.ReleaseType_RELEASE_TYPE_UNSPECIFIED))
 }
 
-// Maps task enums and fans configs into typed columns
+// Normalizes task enums and splits config into typed columns
 func normalizeTasks(tx *gorm.DB) error {
 	if err := mapEnumColumn(tx, "scheduled_tasks", "task_type", named[v1.TaskType](nil), int32(v1.TaskType_TASK_TYPE_UNSPECIFIED)); err != nil {
 		return err
@@ -421,7 +420,7 @@ func normalizeTasks(tx *gorm.DB) error {
 		return err
 	}
 
-	// Config json lands in the column its type owns
+	// Move legacy JSON config to its type-specific column
 	targets := map[int32]string{
 		int32(v1.TaskType_TASK_TYPE_COMMAND): "command_config",
 		int32(v1.TaskType_TASK_TYPE_BACKUP):  "backup_config",
@@ -454,7 +453,7 @@ func normalizeTasks(tx *gorm.DB) error {
 	return nil
 }
 
-// Maps execution enums, startup runs count as scheduled
+// Normalizes task execution enums and maps startup to scheduled
 func normalizeExecutions(tx *gorm.DB) error {
 	if err := mapEnumColumn(tx, "task_executions", "status", named[v1.ExecutionStatus](nil), int32(v1.ExecutionStatus_EXECUTION_STATUS_UNSPECIFIED)); err != nil {
 		return err
@@ -463,7 +462,7 @@ func normalizeExecutions(tx *gorm.DB) error {
 	return mapEnumColumn(tx, "task_executions", "trigger", named[v1.TaskTrigger](aliases), int32(v1.TaskTrigger_TASK_TRIGGER_SCHEDULED))
 }
 
-// Retires dead builtins and normalizes template rows
+// Retires removed built-in templates and normalizes template rows
 func normalizeTemplates(tx *gorm.DB) error {
 	for _, id := range retiredBuiltins {
 		var refs int64
@@ -493,7 +492,7 @@ func normalizeTemplates(tx *gorm.DB) error {
 	return reshapePorts(tx, "module_templates", "ports")
 }
 
-// Normalizes module instance rows in place
+// Normalizes module status enums and JSON columns
 func normalizeModules(tx *gorm.DB) error {
 	if err := mapEnumColumn(tx, "modules", "status", named[v1.ModuleStatus](nil), int32(v1.ModuleStatus_MODULE_STATUS_STOPPED)); err != nil {
 		return err

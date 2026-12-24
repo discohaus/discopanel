@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/discohaus/discopanel/internal/auth"
 	storage "github.com/discohaus/discopanel/internal/db"
 	"github.com/discohaus/discopanel/internal/docker"
 	"github.com/discohaus/discopanel/internal/lifecycle"
 	"github.com/discohaus/discopanel/internal/metrics"
+	"github.com/discohaus/discopanel/internal/rbac"
 	"github.com/discohaus/discopanel/pkg/config"
 	"github.com/discohaus/discopanel/pkg/logger"
 	"github.com/discohaus/discopanel/pkg/minecraft"
+	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/discohaus/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
 	"github.com/discohaus/discopanel/pkg/protometa"
@@ -33,7 +37,7 @@ type PropertiesService struct {
 	log       *logger.Logger
 }
 
-// Creates new config service
+// Creates a new properties service
 func NewPropertiesService(store *storage.Store, cfg *config.Config, docker *docker.Client, lifecycleManager *lifecycle.Manager, rec *metrics.Recorder, log *logger.Logger) *PropertiesService {
 	return &PropertiesService{
 		store:     store,
@@ -45,30 +49,26 @@ func NewPropertiesService(store *storage.Store, cfg *config.Config, docker *dock
 	}
 }
 
-// Gets server config
+// Returns categorized properties for a server
 func (s *PropertiesService) GetServerProperties(ctx context.Context, req *connect.Request[v1.GetServerPropertiesRequest]) (*connect.Response[v1.GetServerPropertiesResponse], error) {
 	msg := req.Msg
 
-	// Get server to ensure it exists
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Ensure config is synced with server
 	if err := s.store.SyncServerPropertiesWithServer(ctx, server); err != nil {
 		s.log.Error("Failed to sync server config: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to sync server properties"))
 	}
 
-	// Get the synced config
 	config, err := s.store.GetServerProperties(ctx, msg.ServerId)
 	if err != nil {
 		s.log.Error("Failed to get server config: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to get server properties"))
 	}
 
-	// Convert to categorized format
 	categories, err := buildPropertyCategories(config, serverFileProps(server))
 	if err != nil {
 		s.log.Error("Failed to build config categories: %v", err)
@@ -80,17 +80,15 @@ func (s *PropertiesService) GetServerProperties(ctx context.Context, req *connec
 	}), nil
 }
 
-// Updates server config
+// Updates server properties and restarts running servers if changed
 func (s *PropertiesService) UpdateServerProperties(ctx context.Context, req *connect.Request[v1.UpdateServerPropertiesRequest]) (*connect.Response[v1.UpdateServerPropertiesResponse], error) {
 	msg := req.Msg
 
-	// Get server info
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get existing config
 	config, err := s.store.GetServerProperties(ctx, msg.ServerId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -101,32 +99,37 @@ func (s *PropertiesService) UpdateServerProperties(ctx context.Context, req *con
 		}
 	}
 
-	// Apply updates w/ reflection
-	before := proto.Clone(config)
+	before := proto.Clone(config).(*v1.ServerProperties)
 	if err := applyPropertyUpdates(config, msg.Updates); err != nil {
 		s.log.Error("Failed to apply config updates: %v", err)
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if negativeIDChanged(before.Uid, config.Uid) || negativeIDChanged(before.Gid, config.Gid) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("uid and gid must be non-negative"))
+	}
+	if rootIDChanged(before.Uid, config.Uid) || rootIDChanged(before.Gid, config.Gid) {
+		if !s.isAdmin(ctx) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("setting uid or gid to 0 needs administrator rights"))
+		}
+	}
 	changed := !proto.Equal(before, config)
 
-	// Save updated config
 	if err := s.store.UpdateServerProperties(ctx, config); err != nil {
 		s.log.Error("Failed to save server config: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to save server properties"))
 	}
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_PROPERTIES_UPDATE, metrics.Attrs{"changed": strconv.Itoa(len(msg.Updates))}, "updated server properties (%d changed)", len(msg.Updates))
 
-	// Unchanged values must not bounce a running server
+	// Skip restarting running servers when no values changed
 	if changed && server.ContainerId != "" && s.lifecycle != nil {
 		s.applyPropertiesToRunningServer(ctx, server)
 	}
 
-	// Reconciles proxy route right away without server start
+	// Sync proxy route immediately even if server is stopped
 	if s.lifecycle != nil {
 		s.lifecycle.SyncProxyRoute(ctx, msg.ServerId)
 	}
 
-	// Return updated config
 	categories, err := buildPropertyCategories(config, serverFileProps(server))
 	if err != nil {
 		s.log.Error("Failed to build config categories: %v", err)
@@ -201,7 +204,43 @@ func (s *PropertiesService) applyPropertiesToRunningServer(reqCtx context.Contex
 	}
 }
 
-// Maps updates onto fields by json name
+// Reports whether a UID or GID changed to root
+func rootIDChanged(before, after *int32) bool {
+	if after == nil || *after != 0 {
+		return false
+	}
+	return before == nil || *before != 0
+}
+
+// Reports whether a UID or GID changed to negative
+func negativeIDChanged(before, after *int32) bool {
+	if after == nil || *after >= 0 {
+		return false
+	}
+	return before == nil || *before != *after
+}
+
+// Reports whether the caller holds global admin settings permission
+func (s *PropertiesService) isAdmin(ctx context.Context) bool {
+	user := auth.GetUserFromContext(ctx)
+	if user == nil {
+		return false
+	}
+	if slices.Contains(user.Roles, "admin") {
+		return true
+	}
+	if s.store == nil {
+		return false
+	}
+	enforcer, err := rbac.NewEnforcer(s.store.DB())
+	if err != nil {
+		return false
+	}
+	allowed, err := enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SETTINGS, optionsv1.ActionType_ACTION_TYPE_UPDATE, "*")
+	return err == nil && allowed
+}
+
+// Applies key-value property updates to proto fields by JSON name
 func applyPropertyUpdates(config proto.Message, updates map[string]string) error {
 	m := config.ProtoReflect()
 	fields := m.Descriptor().Fields()
@@ -217,7 +256,7 @@ func applyPropertyUpdates(config proto.Message, updates map[string]string) error
 	return nil
 }
 
-// Reads one settings field by its property key
+// Reads a single settings field by its JSON key
 func propertyValueByKey(config proto.Message, key string) string {
 	m := config.ProtoReflect()
 	fd := m.Descriptor().Fields().ByJSONName(key)
@@ -228,7 +267,7 @@ func propertyValueByKey(config proto.Message, key string) string {
 	return value
 }
 
-// Reads live file values for unmanaged default display
+// Loads server.properties from disk for unmanaged default display
 func serverFileProps(server *v1.Server) minecraft.PropertiesFile {
 	props, err := minecraft.LoadPropertiesFile(server.DataPath)
 	if err != nil {
@@ -258,7 +297,7 @@ func buildPropertyCategories(config proto.Message, fileProps minecraft.Propertie
 
 		env := p.Meta.Env
 		if env == "" {
-			// Falls back to prop key for display
+			// Fall back to property key for display
 			env = p.Meta.Prop
 		}
 		label := p.Meta.Label
@@ -284,7 +323,7 @@ func buildPropertyCategories(config proto.Message, fileProps minecraft.Propertie
 			prop.DefaultValue = &def
 		}
 
-		// Unmanaged keys show their current file value instead
+		// Show live server.properties value for unmanaged unset keys
 		if !set && p.Meta.Prop != "" {
 			if current, ok := fileProps[p.Meta.Prop]; ok {
 				prop.DefaultValue = &current
@@ -293,7 +332,7 @@ func buildPropertyCategories(config proto.Message, fileProps minecraft.Propertie
 
 		if p.Meta.Input == "select" {
 			prop.Options = p.Meta.Options
-			// Pack loader choices derive from the loader registry
+			// Populate pack loader dropdown from loader registry
 			if key == "modrinthLoader" {
 				prop.Options = minecraft.PackLoaderNames()
 			}
@@ -302,7 +341,6 @@ func buildPropertyCategories(config proto.Message, fileProps minecraft.Propertie
 		categories[categoryIndex].Properties = append(categories[categoryIndex].Properties, prop)
 	}
 
-	// Filter empty
 	var nonEmptyCategories []*v1.PropertyCategory
 	for _, cat := range categories {
 		if len(cat.Properties) > 0 {

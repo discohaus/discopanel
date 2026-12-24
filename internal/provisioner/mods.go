@@ -1,4 +1,4 @@
-// Sources single mod jars through the indexers
+// Downloads single mod jars from registered indexers
 package provisioner
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/protometa"
 )
 
-// Indexer registered without the mod sourcing capability
+// Returned when an indexer cannot source single mods
 var errNotModSourcer = errors.New("indexer does not source single mods")
 
 // Downloads the first indexer jar declaring modID into stageDir
@@ -46,7 +46,7 @@ func (p *Provisioner) SourceMod(ctx context.Context, server *v1.Server, cfg *v1.
 	return "", errors.Join(errs...)
 }
 
-// Tries one indexer's candidates, the first gated jar wins
+// Downloads and validates candidate jars from one indexer
 func (p *Provisioner) sourceFromIndexer(ctx context.Context, cfg *v1.ServerProperties, info indexers.IndexerInfo, stageDir string, q indexers.ModQuery, versionRange, dialect string) (string, error) {
 	apiKey, err := p.indexerCredential(ctx, cfg, info)
 	if err != nil {
@@ -91,7 +91,7 @@ func (p *Provisioner) sourceFromIndexer(ctx context.Context, cfg *v1.ServerPrope
 	return "", errors.Join(errs...)
 }
 
-// Indexer key from the server row first, then global settings
+// Reads indexer API key from server or global settings
 func (p *Provisioner) indexerCredential(ctx context.Context, cfg *v1.ServerProperties, info indexers.IndexerInfo) (string, error) {
 	if info.CredentialProperty == "" {
 		return "", nil
@@ -107,7 +107,7 @@ func (p *Provisioner) indexerCredential(ctx context.Context, cfg *v1.ServerPrope
 	return p.store.IndexerCredential(ctx, info.CredentialProperty)
 }
 
-// Removes the jar unless it declares modID inside versionRange
+// Deletes downloaded jar if mod ID or version mismatches
 func gateModJar(dest, origin, modID, versionRange, dialect string) error {
 	meta, err := minecraft.ReadModJar(dest)
 	if err != nil || !meta.HasModID(modID) {

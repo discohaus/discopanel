@@ -7,8 +7,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/mcdata"
 )
 
-// Columns run oldest legacy group to newest
-// 754 755 757 759 761 762 763 764 765
+// Maps legacy protocol numbers to block table columns
 func modernCol(protocol int32) int {
 	switch protocol {
 	case 754:
@@ -34,7 +33,7 @@ func modernCol(protocol int32) int {
 	}
 }
 
-// Palette stand ins for blocks born later
+// Fallback blocks for versions lacking newer block types
 var legacySubstitutes = []struct {
 	base  string
 	sub   string
@@ -47,8 +46,7 @@ var legacySubstitutes = []struct {
 	{"waxed_oxidized_cut_copper", "warped_planks", 755},
 }
 
-// Single state ids for the legacy palette
-// Values come straight from vanilla block reports
+// Single-state block IDs for legacy protocol columns
 var modernSingles = map[string][9]int32{
 	"air":                          {0, 0, 0, 0, 0, 0, 0, 0, 0},
 	"bedrock":                      {33, 33, 33, 74, 76, 79, 79, 79, 79},
@@ -69,13 +67,13 @@ var modernSingles = map[string][9]int32{
 	"soul_lantern":                 {14897, 15143, 15143, 16098, 17882, 18351, 18369, 18510, 18510},
 	"soul_torch":                   {4008, 4077, 4077, 4317, 5693, 5855, 5859, 5859, 5858},
 	"warped_planks":                {15054, 15300, 15300, 16255, 18039, 18508, 18526, 18667, 18667},
-	// Freestanding post state, the hub uses no others
+	// Freestanding wall post state ID
 	"polished_blackstone_brick_wall": {16351, 16597, 16597, 17552, 19336, 19805, 19823, 19964, 19964},
-	// Upward facing state, the hub uses no others
+	// Upward-facing amethyst cluster state ID
 	"amethyst_cluster": {0, 17675, 17675, 18630, 20414, 20883, 20901, 21042, 21042},
 }
 
-// First stained glass id, colors run consecutive
+// Base state ID for stained glass color sequence
 var modernGlassBase = [9]int32{4095, 4164, 4164, 4404, 5780, 5942, 5946, 5946, 5945}
 
 // Vanilla color order shared by glass and wool
@@ -85,7 +83,7 @@ var vanillaColors = []string{
 	"brown", "green", "red", "black",
 }
 
-// Multi state bases for the hub palette
+// Base state IDs for multi-state hub blocks
 var modernBases = map[string][9]int32{
 	"nether_portal":         {4014, 4083, 4083, 4323, 5699, 5861, 5865, 5865, 5864},
 	"quartz_pillar":         {6744, 6946, 6946, 7357, 8841, 9093, 9097, 9237, 9237},
@@ -94,7 +92,7 @@ var modernBases = map[string][9]int32{
 	"warped_wall_sign":      {15735, 15981, 15981, 16936, 18720, 19189, 19207, 19348, 19348},
 }
 
-// Offset within a multi state block for one state
+// Returns state ID offset for block properties
 func modernStateOffset(base, state string) int32 {
 	switch base {
 	case "nether_portal":
@@ -142,7 +140,7 @@ func modernStateOffset(base, state string) int32 {
 	}
 }
 
-// Small positive int to text without imports
+// Formats a non-negative integer as decimal text
 func itoa(v int32) string {
 	if v == 0 {
 		return "0"
@@ -155,7 +153,7 @@ func itoa(v int32) string {
 	return string(digits)
 }
 
-// Default state suffix for multi state palette blocks
+// Default block state properties for multi-state blocks
 var defaultStates = map[string]string{
 	"nether_portal":         "axis=x",
 	"quartz_pillar":         "axis=y",
@@ -164,7 +162,7 @@ var defaultStates = map[string]string{
 	"warped_wall_sign":      "facing=north",
 }
 
-// Palette spelling with the state suffix filled and trimmed
+// Normalizes block name and sorts state properties
 func canonicalState(block string) string {
 	base, state := SplitState(NormalizeBlock(block))
 	if state == "" {
@@ -182,7 +180,7 @@ func canonicalState(block string) string {
 	return base + "[" + strings.Join(pairs, ",") + "]"
 }
 
-// State id for one grid block name
+// Looks up block state ID for a protocol
 func ModernStateID(protocol int32, block string) (int32, bool) {
 	if protocol >= dataFloor {
 		p := mcdata.Lookup(protocol)
@@ -220,7 +218,7 @@ func ModernStateID(protocol int32, block string) (int32, bool) {
 	return 0, false
 }
 
-// Every block state spelling the hub grid can place
+// Returns all block states used by hub worlds
 func PaletteStates() []string {
 	var out []string
 	for name := range modernSingles {

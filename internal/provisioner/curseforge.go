@@ -1,4 +1,4 @@
-// CurseForge pack acquisition and manifest format install
+// CurseForge modpack resolution and manifest installation
 package provisioner
 
 import (
@@ -25,7 +25,7 @@ const (
 	cfChannelAlpha   = 3
 )
 
-// Names the release channels present in a file list
+// Returns release channel names present in files
 func cfChannelsOf(files []fuego.File) []string {
 	names := []struct {
 		id   int
@@ -43,12 +43,12 @@ func cfChannelsOf(files []fuego.File) []string {
 	return out
 }
 
-// The manifest.json found inside CurseForge pack zips
+// Schema for manifest.json inside CurseForge modpack archives
 type cfManifest struct {
 	Minecraft struct {
 		Version    string `json:"version"`
 		ModLoaders []struct {
-			ID      string `json:"id"` // Example "forge-47.2.0"
+			ID      string `json:"id"` // Format like forge-47.2.0
 			Primary bool   `json:"primary"`
 		} `json:"modLoaders"`
 	} `json:"minecraft"`
@@ -86,7 +86,7 @@ func resolveCurseForgePayloads(p *Provisioner, ctx context.Context, server *v1.S
 	}
 	desired.versionID = strconv.Itoa(file.ID)
 
-	// Author server packs go first, client file backs them
+	// Try server packs before falling back to client pack
 	files := append(p.serverPackCandidates(ctx, client, pack, server, file), file)
 	seen := map[int]bool{}
 	var payloads []packPayload
@@ -105,7 +105,7 @@ func resolveCurseForgePayloads(p *Provisioner, ctx context.Context, server *v1.S
 	return payloads, nil
 }
 
-// Resolves the url for a pack file and downloads it
+// Resolves download URL and fetches a pack file
 func (p *Provisioner) downloadCurseForgeFile(ctx context.Context, client *fuego.Client, server *v1.Server, pack *fuego.Modpack, file *fuego.File) (string, error) {
 	dlURL, err := p.resolveModFileURL(ctx, client, pack.ID, file)
 	if err != nil {
@@ -120,8 +120,7 @@ func (p *Provisioner) downloadCurseForgeFile(ctx context.Context, client *fuego.
 	return zipPath, nil
 }
 
-// Builds a fuego client from server or global API key
-// Through the index the key is optional, the hub answers with its own
+// Creates CurseForge client using server, global, or hub key
 func (p *Provisioner) curseForgeClient(ctx context.Context, cfg *v1.ServerProperties) (*fuego.Client, error) {
 	apiKey := strVal(cfg.CfApiKey)
 	if apiKey == "" {
@@ -135,7 +134,7 @@ func (p *Provisioner) curseForgeClient(ctx context.Context, cfg *v1.ServerProper
 	return fuego.NewClient(apiKey, p.cfg.Server.UserAgent), nil
 }
 
-// Picks pinned id, main file, or newest release file
+// Selects pinned file ID, main file, or newest release
 func (p *Provisioner) resolveCurseForgeFile(ctx context.Context, client *fuego.Client, pack *fuego.Modpack, fileID string) (*fuego.File, error) {
 	if fileID != "" {
 		id, err := strconv.Atoi(fileID)
@@ -172,17 +171,17 @@ func (p *Provisioner) resolveCurseForgeFile(ctx context.Context, client *fuego.C
 	return newest, nil
 }
 
-// Ready made server packs linked from the client file
+// Finds server packs linked from a CurseForge file
 func (p *Provisioner) serverPackCandidates(ctx context.Context, client *fuego.Client, pack *fuego.Modpack, server *v1.Server, file *fuego.File) []*fuego.File {
 	var out []*fuego.File
-	// Official CurseForge server pack linkage
+	// Check official server pack link first
 	if file.ServerPackFileID != nil && *file.ServerPackFileID > 0 {
 		if sp, err := client.GetFile(ctx, pack.ID, *file.ServerPackFileID); err == nil {
 			p.progress(server, "using server pack %s", sp.FileName)
 			out = append(out, sp)
 		}
 	}
-	// Some authors ship the server pack as the alternate file
+	// Check alternate file for author server pack
 	if file.AlternateFileID > 0 {
 		if alt, err := client.GetFile(ctx, pack.ID, file.AlternateFileID); err == nil && isServerPack(alt) {
 			out = append(out, alt)
@@ -200,7 +199,7 @@ func isServerPack(f *fuego.File) bool {
 	return strings.Contains(name, "server")
 }
 
-// Finds manifest.json at zip root or one dir deep
+// Reads manifest.json at archive root or one directory deep
 func readCFManifest(reader *zip.Reader) (*cfManifest, string) {
 	for _, f := range reader.File {
 		name := f.Name
@@ -226,7 +225,7 @@ func readCFManifest(reader *zip.Reader) (*cfManifest, string) {
 	return nil, ""
 }
 
-// Loader facts a CurseForge manifest declares
+// Extracts loader metadata from a CurseForge manifest
 func cfManifestEvidence(manifest *cfManifest) packEvidence {
 	loaderID := ""
 	for _, ml := range manifest.Minecraft.ModLoaders {
@@ -237,7 +236,7 @@ func cfManifestEvidence(manifest *cfManifest) packEvidence {
 	return loaderIDEvidence(loaderID, manifest.Minecraft.Version)
 }
 
-// Performs manifest driven install of overrides, mods, and loader
+// Installs overrides, mods, and loader from CurseForge manifest
 func (p *Provisioner) installFromCFManifest(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, reader *zip.ReadCloser, manifest *cfManifest, prefix string, opts packInstallOpts) (*Result, error) {
 	client, err := p.curseForgeClient(ctx, cfg)
 	if err != nil {
@@ -250,7 +249,6 @@ func (p *Provisioner) installFromCFManifest(ctx context.Context, server *v1.Serv
 	excludes := p.packRuleExcludes(server, cfg, opts)
 	forceIncludes := packForceIncludes(cfg)
 
-	// Apply overrides
 	overrides := manifest.Overrides
 	if overrides == "" {
 		overrides = "overrides"
@@ -259,7 +257,6 @@ func (p *Provisioner) installFromCFManifest(ctx context.Context, server *v1.Serv
 		return nil, fmt.Errorf("failed to apply pack overrides: %w", err)
 	}
 
-	// Bulk-fetch file and mod metadata
 	fileIDs := make([]int, 0, len(manifest.Files))
 	modIDs := make([]int, 0, len(manifest.Files))
 	for _, f := range manifest.Files {
@@ -290,8 +287,7 @@ func (p *Provisioner) installFromCFManifest(ctx context.Context, server *v1.Serv
 		}
 	}
 
-	// Resolve wanted files up front then download concurrently
-	// Client flagged mods still download, the sweep decides
+	// Queue wanted files and flag client mods for sweep
 	type cfDownload struct {
 		projectID int
 		file      fuego.File
@@ -314,7 +310,7 @@ func (p *Provisioner) installFromCFManifest(ctx context.Context, server *v1.Serv
 		}
 		classDir := cfClassDir(mod.ClassID)
 		if clientReason != "" {
-			// Non-mod client files cannot be loader deps
+			// Skip client-only non-mod files immediately
 			if classDir != "mods" {
 				p.progress(server, "skipping %s %s", clientReason, file.FileName)
 				continue
@@ -372,8 +368,7 @@ func (p *Provisioner) installFromCFManifest(ctx context.Context, server *v1.Serv
 	return p.installPackRuntime(ctx, server, cfg, cfManifestEvidence(manifest))
 }
 
-// Applies exclude and include rules plus client-only heuristic
-// Client heuristics flag for the sweep instead of skipping
+// Evaluates include/exclude rules and flags client-only mods for sweep
 func cfFileWanted(file *fuego.File, mod *fuego.Modpack, projectID int, excludes, forceIncludes []string) (bool, string) {
 	idStr := strconv.Itoa(projectID)
 	slug := strings.ToLower(mod.Slug)
@@ -388,12 +383,12 @@ func cfFileWanted(file *fuego.File, mod *fuego.Modpack, projectID int, excludes,
 		return false, ""
 	}
 
-	// Known client mods flag even without API environment flags
+	// Flag known client mods even without API tags
 	if knownClientMod(slug) || knownClientMod(fileName) {
 		return true, "known client-only mod"
 	}
 
-	// CurseForge marks environment support inside gameVersions
+	// Check CurseForge Client and Server tags in gameVersions
 	hasClient := slices.Contains(file.GameVersions, "Client")
 	hasServer := slices.Contains(file.GameVersions, "Server")
 	if hasClient && !hasServer {
@@ -405,13 +400,13 @@ func cfFileWanted(file *fuego.File, mod *fuego.Modpack, projectID int, excludes,
 // Maps a CurseForge class to its install directory
 func cfClassDir(classID int) string {
 	switch classID {
-	case 12: // Resource packs
+	case 12:
 		return "resourcepacks"
-	case 6552: // Shader packs
+	case 6552:
 		return "shaderpacks"
-	case 5: // Bukkit plugins
+	case 5:
 		return "plugins"
-	case 6945: // Data packs
+	case 6945:
 		return "datapacks"
 	default:
 		return "mods"

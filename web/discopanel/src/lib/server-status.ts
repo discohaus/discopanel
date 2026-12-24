@@ -10,7 +10,6 @@ export interface StatusMeta {
 	transitional: boolean;
 }
 
-// Local UI tone and transition flag per status
 const STATUS_UI: Record<ServerStatus, { tone: StatusTone; transitional: boolean }> = {
 	[ServerStatus.UNSPECIFIED]: { tone: 'idle', transitional: false },
 	[ServerStatus.CREATING]: { tone: 'busy', transitional: true },

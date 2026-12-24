@@ -22,13 +22,22 @@ import (
 
 var (
 	ErrEmptyCommand   = errors.New("command is required")
+	ErrInvalidCommand = errors.New("command contains invalid control characters")
 	ErrEmptyMessage   = errors.New("message is required")
 	ErrServerNotFound = errors.New("server not found")
 	ErrNoContainer    = errors.New("server has no container")
 	ErrNotRunning     = errors.New("server is not running")
 )
 
-// Runtime agent hub's console path, used when RCON cannot serve
+// Rejects commands with newline or null bytes
+func validateCommand(cmd string) error {
+	if strings.ContainsAny(cmd, "\r\n\x00") {
+		return ErrInvalidCommand
+	}
+	return nil
+}
+
+// Agent console interface used when RCON is unavailable
 type ConsoleAgent interface {
 	Connected(serverID string) bool
 	SendConsole(ctx context.Context, serverID, command string) error
@@ -52,29 +61,32 @@ func NewSender(store *storage.Store, dockerClient *docker.Client, cfg *config.Co
 	}
 }
 
-// Wires agent hub after construction due to dependency order
+// Sets agent hub after construction
 func (s *Sender) SetAgent(agent ConsoleAgent) {
 	s.agent = agent
 }
 
-// Wires ledger and console echo after construction
+// Sets activity recorder and log streamer
 func (s *Sender) SetJournal(rec *metrics.Recorder, streamer *logger.LogStreamer) {
 	s.rec = rec
 	s.streamer = streamer
 }
 
-// Dials, authenticates, and sends one RCON command bounded by ctx
+// Sends one RCON command bounded by context deadline
 func SendCommand(ctx context.Context, RCONHost string, RCONPort int, RCONPassword string, command string) (string, error) {
+	if err := validateCommand(command); err != nil {
+		return "", err
+	}
 	var dialer net.Dialer
 	sock, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(RCONHost, strconv.Itoa(RCONPort)))
 	if err != nil {
 		return "", fmt.Errorf("failed to establish connection: %w", err)
 	}
-	// Reads and writes stop at the context deadline
+	// Enforce context deadline on socket I/O
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = sock.SetDeadline(deadline)
 	}
-	// Cancellation closes the socket so the reader goroutine ends too
+	// Close socket on cancellation to unblock reader
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -85,7 +97,7 @@ func SendCommand(ctx context.Context, RCONHost string, RCONPort int, RCONPasswor
 		}
 	}()
 
-	// Failed logins close the socket inside NewConn
+	// NewConn closes the socket on auth failure
 	conn, err := rcon.NewConn(sock, RCONPassword, rcon.CharSetLatin1)
 	if err != nil {
 		return "", ctxOrErr(ctx, err)
@@ -96,26 +108,26 @@ func SendCommand(ctx context.Context, RCONHost string, RCONPort int, RCONPasswor
 	if err != nil {
 		return "", ctxOrErr(ctx, err)
 	}
-	// A dead socket ends the reader silently, treat as failure
+	// Treat closed connection before response as error
 	if conn.IsClosed() {
 		return "", ctxOrErr(ctx, errors.New("rcon connection closed before the response completed"))
 	}
 	return output, nil
 }
 
-// Prefers the context's own error once it has fired
+// Returns context error if cancelled or expired
 func ctxOrErr(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	// Socket deadlines fire a hair before the context timer does
+	// Socket deadline may trigger slightly before context timer
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}
 	return err
 }
 
-// Loads a server and refuses anything not running
+// Loads server and verifies its container is running
 func (s *Sender) runningServer(ctx context.Context, serverID string) (*v1.Server, error) {
 	server, err := s.store.GetServer(ctx, serverID)
 	if err != nil {
@@ -131,10 +143,13 @@ func (s *Sender) runningServer(ctx context.Context, serverID string) (*v1.Server
 	return server, nil
 }
 
-// Gates, echoes, sends, and records one console command
+// Validates, sends, logs, and records one console command
 func (s *Sender) Run(ctx context.Context, serverID, cmd string, silent bool) (string, error) {
 	if cmd == "" {
 		return "", ErrEmptyCommand
+	}
+	if err := validateCommand(cmd); err != nil {
+		return "", err
 	}
 	server, err := s.runningServer(ctx, serverID)
 	if err != nil {
@@ -156,7 +171,7 @@ func (s *Sender) Run(ctx context.Context, serverID, cmd string, silent bool) (st
 	return output, err
 }
 
-// Shows a chat line in game without echo or ledger
+// Sends an in-game chat message without logging
 func (s *Sender) Chat(ctx context.Context, serverID, sender, message string) error {
 	if strings.TrimSpace(message) == "" {
 		return ErrEmptyMessage
@@ -168,7 +183,7 @@ func (s *Sender) Chat(ctx context.Context, serverID, sender, message string) err
 	if err != nil {
 		return err
 	}
-	// Supervisor tellraw skips RCON and its connection spam
+	// Prefer agent chat to avoid RCON connection log spam
 	if s.agent != nil && s.agent.Connected(server.Id) {
 		return s.agent.SendChat(ctx, server.Id, sender, message)
 	}
@@ -176,8 +191,11 @@ func (s *Sender) Chat(ctx context.Context, serverID, sender, message string) err
 	return err
 }
 
-// Falls back to agent console, stdin has no captured response
+// Sends command via agent stdin without response output
 func (s *Sender) sendViaAgent(ctx context.Context, serverID, command string) (string, error) {
+	if err := validateCommand(command); err != nil {
+		return "", err
+	}
 	if err := s.agent.SendConsole(ctx, serverID, command); err != nil {
 		return "", err
 	}
@@ -185,6 +203,9 @@ func (s *Sender) sendViaAgent(ctx context.Context, serverID, command string) (st
 }
 
 func (s *Sender) SendCommand(ctx context.Context, serverID string, command string) (string, error) {
+	if err := validateCommand(command); err != nil {
+		return "", err
+	}
 	server, err := s.store.GetServer(ctx, serverID)
 
 	if err != nil {
@@ -208,7 +229,7 @@ func (s *Sender) SendCommand(ctx context.Context, serverID string, command strin
 		return "", fmt.Errorf("rcon is disabled for this server")
 	}
 
-	// Decoded global row backs any unset per server values
+	// Fall back to global RCON settings when unset
 	rconPort := 25575
 	var rconPassword string
 	if global, _, gerr := s.store.GetGlobalSettings(ctx); gerr == nil && global != nil {
@@ -234,12 +255,11 @@ func (s *Sender) SendCommand(ctx context.Context, serverID string, command strin
 		return "", fmt.Errorf("failed to resolve container ip: %w", err)
 	}
 
-	// Run command in dedicated context with timeout
 	rconCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	output, err := SendCommand(rconCtx, ip, rconPort, rconPassword, command)
 	if err != nil {
-		// RCON preferred but a booting server falls back to stdin
+		// Fall back to agent stdin when RCON fails
 		if agentAvailable {
 			return s.sendViaAgent(ctx, serverID, command)
 		}

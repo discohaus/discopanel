@@ -20,7 +20,7 @@
 		xl: 'size-16 rounded-xl text-2xl'
 	} as const;
 
-	// Fixed tile palette keyed by name hash keeps avatars stable
+	// Palette hues hashed by server name for stable colors
 	const HUES = [292, 340, 210, 160, 45, 265, 190, 25];
 
 	function hashHue(input: string): number {

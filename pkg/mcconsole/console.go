@@ -22,7 +22,7 @@ var (
 	minecraftColorRegex = regexp.MustCompile(`(?i)[§&][0-9a-fk-or]`)
 )
 
-// Death message stems after the victim name
+// Vanilla death message phrases following player name
 var deathPhrases = []string{
 	"was slain by", "was shot by", "was fireballed by", "was pummeled by",
 	"was pricked to death", "was stung to death", "was squashed by",
@@ -41,7 +41,7 @@ var deathPhrases = []string{
 	"didn't want to live in the same world as",
 }
 
-// Strips the log prefix, false when the line has none
+// Strips log prefix and reports whether one matched
 func StripLogPrefix(line string) (string, bool) {
 	if prefix := logPrefixPattern.FindString(line); prefix != "" {
 		return line[len(prefix):], true
@@ -52,28 +52,28 @@ func StripLogPrefix(line string) (string, bool) {
 	return "", false
 }
 
-// Removes all Minecraft color codes and formatting from a string
+// Strips Minecraft color and formatting codes
 func StripMinecraftColors(input string) string {
 	return minecraftColorRegex.ReplaceAllString(input, "")
 }
 
-// One player event parsed out of console output
+// Player event parsed from console output
 type ConsoleEvent struct {
 	Type   agentv1.PlayerEventType
 	Player string
 	UUID   string
 	Detail string
-	// Online count after a join or leave, negative otherwise
+	// Online count for join/leave events or -1 otherwise
 	Online int
 }
 
-// One online player from an authoritative roster source
+// Online player entry for roster sync
 type RosterPlayer struct {
 	Name string
 	UUID string
 }
 
-// Tracks the online roster from console lines
+// Tracks online players from console log lines
 type ConsoleTracker struct {
 	mu     sync.Mutex
 	online map[string]bool
@@ -87,7 +87,7 @@ func NewConsoleTracker() *ConsoleTracker {
 	}
 }
 
-// Parses one raw console line, nil when nothing happened
+// Parses a raw console line into an event
 func (t *ConsoleTracker) Handle(raw string) *ConsoleEvent {
 	msg, ok := StripLogPrefix(strings.TrimRight(raw, "\r"))
 	if !ok {
@@ -96,7 +96,7 @@ func (t *ConsoleTracker) Handle(raw string) *ConsoleEvent {
 	return t.HandleMessage(msg)
 }
 
-// Parses one line with its prefix already stripped
+// Parses a log message with prefix stripped
 func (t *ConsoleTracker) HandleMessage(msg string) *ConsoleEvent {
 	if m := uuidPattern.FindStringSubmatch(msg); m != nil {
 		t.SetUUID(m[1], m[2])
@@ -126,7 +126,7 @@ func (t *ConsoleTracker) HandleMessage(msg string) *ConsoleEvent {
 	return nil
 }
 
-// Finds an online player the death message names first
+// Matches an online player name starting a death message
 func (t *ConsoleTracker) matchDeath(msg string) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -144,7 +144,7 @@ func (t *ConsoleTracker) matchDeath(msg string) (string, bool) {
 	return "", false
 }
 
-// Records a join or leave, nil when nothing changed
+// Updates player online state and returns state change
 func (t *ConsoleTracker) SetOnline(player string, online bool) *ConsoleEvent {
 	t.mu.Lock()
 	if t.online[player] == online {
@@ -166,7 +166,7 @@ func (t *ConsoleTracker) SetOnline(player string, online bool) *ConsoleEvent {
 	return t.event(kind, player, "", count)
 }
 
-// Applies an authoritative roster, returns the resulting changes
+// Reconciles tracked roster with authoritative player list
 func (t *ConsoleTracker) Sync(players []RosterPlayer) []*ConsoleEvent {
 	current := make(map[string]bool, len(players))
 	for _, p := range players {
@@ -207,7 +207,7 @@ func (t *ConsoleTracker) Sync(players []RosterPlayer) []*ConsoleEvent {
 	return events
 }
 
-// Remembers a player's uuid, blanks are ignored
+// Stores a player UUID if non-empty
 func (t *ConsoleTracker) SetUUID(player, uuid string) {
 	if player == "" || uuid == "" {
 		return
@@ -229,7 +229,7 @@ func (t *ConsoleTracker) Online(player string) bool {
 	return t.online[player]
 }
 
-// Lists online players in name order
+// Returns sorted list of online player names
 func (t *ConsoleTracker) Roster() []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -245,7 +245,7 @@ func (t *ConsoleTracker) event(kind agentv1.PlayerEventType, player, detail stri
 	return &ConsoleEvent{Type: kind, Player: player, UUID: t.UUID(player), Detail: detail, Online: online}
 }
 
-// Builds the tellraw command that shows a chat line
+// Formats a tellraw chat broadcast command
 func TellrawCommand(sender, message string) string {
 	var component strings.Builder
 	enc := json.NewEncoder(&component)

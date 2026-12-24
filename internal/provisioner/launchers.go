@@ -15,7 +15,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/protometa"
 )
 
-// Finds one entry at the zip root or one dir deep
+// Finds a zip entry at root or one directory deep
 func findZipEntry(reader *zip.Reader, name string) (*zip.File, string) {
 	for _, f := range reader.File {
 		entry := f.Name
@@ -31,7 +31,7 @@ func findZipEntry(reader *zip.Reader, name string) (*zip.File, string) {
 	return nil, ""
 }
 
-// Reads one zip entry fully up to a byte cap
+// Reads zip entry bytes up to limit
 func readZipFileLimit(f *zip.File, limit int64) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {
@@ -41,9 +41,9 @@ func readZipFileLimit(f *zip.File, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(rc, limit))
 }
 
-// Reads a named root or one deep entry's bytes
+// Reads a zip entry at root or one directory deep
 func readZipEntry(reader *zip.Reader, name string) ([]byte, string) {
-	// ATLauncher instance files embed whole mod listings
+	// Cap at 16 MB for large ATLauncher manifests
 	const capBytes = 16 << 20
 	f, prefix := findZipEntry(reader, name)
 	if f == nil || f.UncompressedSize64 > capBytes {
@@ -56,7 +56,7 @@ func readZipEntry(reader *zip.Reader, name string) ([]byte, string) {
 	return data, prefix
 }
 
-// Reports whether any entry lives under prefix
+// Reports whether the zip has entries under prefix
 func zipHasPrefix(reader *zip.Reader, prefix string) bool {
 	for _, f := range reader.File {
 		if strings.HasPrefix(f.Name, prefix) && f.Name != prefix {
@@ -66,13 +66,13 @@ func zipHasPrefix(reader *zip.Reader, prefix string) bool {
 	return false
 }
 
-// Launcher metadata and client junk skipped from extracts
+// Launcher directories excluded during archive extraction
 var instanceJunkDirs = []string{
 	"logs/", "screenshots/", "crash-reports/", "natives/",
 	"cache/", ".fabric/", ".mixin.out/", "assets/", "icons/",
 }
 
-// Skips launcher metadata and client junk during extraction
+// Reports whether a relative path is launcher metadata
 func instanceJunk(rel string) bool {
 	lower := strings.ToLower(rel)
 	for _, dir := range instanceJunkDirs {
@@ -96,7 +96,7 @@ func (p *Provisioner) installFromInstanceRoot(ctx context.Context, server *v1.Se
 	return p.installPackRuntime(ctx, server, cfg, ev)
 }
 
-// Strips mc and loader name prefixes from version pins
+// Strips Minecraft and loader prefixes from version strings
 func cleanLoaderVersion(version, mc, loaderName string) string {
 	if mc != "" {
 		version = strings.TrimPrefix(version, mc+"-")
@@ -107,7 +107,7 @@ func cleanLoaderVersion(version, mc, loaderName string) string {
 	return version
 }
 
-// ATLauncher serializes its instance under a launcher key
+// Schema for ATLauncher instance.json files
 type atlInstance struct {
 	ID       string `json:"id"`
 	Launcher *struct {
@@ -130,7 +130,7 @@ func parseATLInstance(data []byte) *atlInstance {
 	return &inst
 }
 
-// Loader facts an ATLauncher instance declares
+// Extracts loader metadata from an ATLauncher instance
 func atlEvidence(inst *atlInstance) packEvidence {
 	ev := packEvidence{}
 	if minecraft.IsReleaseVersion(inst.ID) {
@@ -142,7 +142,7 @@ func atlEvidence(inst *atlInstance) packEvidence {
 	return ev
 }
 
-// FTB app instances carry numeric pack and version ids
+// Extracts pack and version IDs from FTB app JSON
 func parseFTBAppInstance(data []byte) (int, int, bool) {
 	var inst struct {
 		ID        int             `json:"id"`
@@ -158,7 +158,7 @@ func parseFTBAppInstance(data []byte) (int, int, bool) {
 	return inst.ID, inst.VersionID, true
 }
 
-// Manifest shipped inside FTB new source server files
+// Schema for FTB server .manifest.json files
 type ftbServerManifest struct {
 	ID             int    `json:"id"`
 	Name           string `json:"name"`
@@ -173,7 +173,7 @@ type ftbServerManifest struct {
 	} `json:"modPackTargets"`
 }
 
-// Finds .manifest.json at zip root or one dir deep
+// Reads .manifest.json at archive root or one directory deep
 func readFTBServerManifest(reader *zip.Reader) (*ftbServerManifest, string) {
 	data, prefix := readZipEntry(reader, ".manifest.json")
 	if data == nil {
@@ -186,7 +186,7 @@ func readFTBServerManifest(reader *zip.Reader) (*ftbServerManifest, string) {
 	return &m, prefix
 }
 
-// Loader facts an FTB server manifest declares
+// Extracts loader metadata from an FTB server manifest
 func ftbServerManifestEvidence(m *ftbServerManifest) packEvidence {
 	if m.ModPackTargets == nil {
 		return packEvidence{}
@@ -207,7 +207,7 @@ func (p *Provisioner) installFromFTBServerManifest(ctx context.Context, server *
 	return p.installPackRuntime(ctx, server, cfg, ftbServerManifestEvidence(manifest))
 }
 
-// Components pin loader and game versions in MultiMC packs
+// Schema for MultiMC mmc-pack.json component versions
 type mmcPack struct {
 	Components []struct {
 		UID     string `json:"uid"`
@@ -215,7 +215,7 @@ type mmcPack struct {
 	} `json:"components"`
 }
 
-// Loader owning each known MultiMC component uid
+// Maps MultiMC component UIDs to mod loaders
 var mmcComponentLoaders = map[string]v1.ModLoader{
 	"net.minecraftforge":         v1.ModLoader_MOD_LOADER_FORGE,
 	"net.neoforged":              v1.ModLoader_MOD_LOADER_NEOFORGE,
@@ -223,7 +223,7 @@ var mmcComponentLoaders = map[string]v1.ModLoader{
 	"org.quiltmc.quilt-loader":   v1.ModLoader_MOD_LOADER_QUILT,
 }
 
-// Finds mmc-pack.json at zip root or one dir deep
+// Reads mmc-pack.json at archive root or one directory deep
 func readMMCPack(reader *zip.Reader) (*mmcPack, string) {
 	data, prefix := readZipEntry(reader, "mmc-pack.json")
 	if data == nil {
@@ -236,7 +236,7 @@ func readMMCPack(reader *zip.Reader) (*mmcPack, string) {
 	return &pack, prefix
 }
 
-// Loader facts MultiMC components declare
+// Extracts loader metadata from MultiMC components
 func mmcEvidence(pack *mmcPack) packEvidence {
 	mc, loader, version := "", v1.ModLoader_MOD_LOADER_UNSPECIFIED, ""
 	for _, c := range pack.Components {
@@ -288,7 +288,7 @@ func (p *Provisioner) installFromMMCPack(ctx context.Context, server *v1.Server,
 	return p.installPackRuntime(ctx, server, cfg, mmcEvidence(pack))
 }
 
-// Legacy GDLauncher instances describe their loader in config.json
+// Schema for legacy GDLauncher config.json files
 type gdlConfig struct {
 	Loader *struct {
 		LoaderType    string `json:"loaderType"`
@@ -297,7 +297,7 @@ type gdlConfig struct {
 	} `json:"loader"`
 }
 
-// Finds a GDLauncher config.json at root or one dir deep
+// Reads GDLauncher config.json at root or one directory deep
 func readGDLConfig(reader *zip.Reader) (*gdlConfig, string) {
 	data, prefix := readZipEntry(reader, "config.json")
 	if data == nil {
@@ -310,19 +310,19 @@ func readGDLConfig(reader *zip.Reader) (*gdlConfig, string) {
 	return &gdl, prefix
 }
 
-// Loader facts a GDLauncher config declares
+// Extracts loader metadata from a GDLauncher config
 func gdlEvidence(gdl *gdlConfig) packEvidence {
 	return loaderEvidence(gdl.Loader.LoaderType, gdl.Loader.LoaderVersion, gdl.Loader.McVersion)
 }
 
-// Reports whether the zip carries a Technic pack layout
+// Reports whether zip uses a Technic pack layout
 func hasTechnicLayout(reader *zip.Reader) bool {
 	for _, entry := range reader.File {
 		name := strings.TrimPrefix(entry.Name, "./")
 		if name == "bin/modpack.jar" {
 			return true
 		}
-		// One wrapping dir deep still counts
+		// Allow one wrapping directory above bin/modpack.jar
 		if strings.Count(name, "/") == 2 && strings.HasSuffix(name, "/bin/modpack.jar") {
 			return true
 		}
@@ -330,7 +330,7 @@ func hasTechnicLayout(reader *zip.Reader) bool {
 	return false
 }
 
-// Reads forge facts from an extracted Technic modpack.jar
+// Extracts Forge version from an extracted Technic modpack.jar
 func technicEvidence(dataPath string) packEvidence {
 	jarPath := filepath.Join(dataPath, "bin", "modpack.jar")
 	r, err := zip.OpenReader(jarPath)
@@ -359,7 +359,7 @@ func technicEvidence(dataPath string) packEvidence {
 			if !ok {
 				continue
 			}
-			// Versions read mc dash forge with optional suffix
+			// Format is mc-forge with an optional trailing suffix
 			mc, forgeVersion := splitMCPrefix(version)
 			if mc == "" {
 				continue

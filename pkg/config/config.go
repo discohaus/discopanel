@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,10 +15,10 @@ import (
 	"github.com/spf13/viper"
 )
 
-// Version stamped into release binaries through ldflags
+// Build version set via ldflags
 var Version = ""
 
-// Panel version from env or the stamped build
+// Returns APP_VERSION env or build Version
 func AppVersion() string {
 	if v := os.Getenv("APP_VERSION"); v != "" {
 		return v
@@ -42,39 +43,39 @@ type Config struct {
 	Index       IndexConfig       `mapstructure:"index" json:"index"`
 }
 
-// Hourly heartbeat to the discohaus hub
+// Hourly heartbeat settings for discohaus hub
 type TelemetryConfig struct {
-	Enabled bool `mapstructure:"enabled" json:"enabled"` // False forces the heartbeat off and locks the ui switch
+	Enabled bool `mapstructure:"enabled" json:"enabled"` // Disables heartbeat and locks the UI toggle when false
 }
 
-// Where support bundles, heartbeats, and reachability checks go
+// Support service endpoint settings
 type SupportConfig struct {
-	BaseURL string `mapstructure:"base_url" json:"base_url"` // Support service origin, SUPPORT_BASE_URL overrides it
+	BaseURL string `mapstructure:"base_url" json:"base_url"` // Support service base URL overridden by SUPPORT_BASE_URL
 }
 
-// Where modpack, loader, and version manifests are fetched from
+// Upstream index proxy settings
 type IndexConfig struct {
-	BaseURL string `mapstructure:"base_url" json:"base_url"` // Upstream index origin, DISCOHAUS_INDEX_BASE_URL overrides it
-	Enabled bool   `mapstructure:"enabled" json:"enabled"`   // Routes every upstream through the index
+	BaseURL string `mapstructure:"base_url" json:"base_url"` // Upstream index URL overridden by DISCOHAUS_INDEX_BASE_URL
+	Enabled bool   `mapstructure:"enabled" json:"enabled"`   // Route upstream requests through the index
 }
 
-// Hub set env on hosted panels, wins over the file
+// Hosted panel env overrides that take priority over config
 const (
 	SupportBaseEnv = "SUPPORT_BASE_URL"
 	IndexBaseEnv   = "DISCOHAUS_INDEX_BASE_URL"
 	TenantTokenEnv = "DISCOHAUS_TENANT_TOKEN"
 )
 
-// Hub origins when nothing overrides them
+// Default hub service base URLs
 const (
 	DefaultSupportBaseURL = "https://support.discohaus.app"
 	DefaultIndexBaseURL   = "https://index.discohaus.app"
 )
 
-// Startup self checks and release probing
+// Startup diagnostics and release check settings
 type DiagnosticsConfig struct {
-	RunOnStartup bool `mapstructure:"run_on_startup" json:"run_on_startup"` // Runs every check once the panel is up
-	VersionCheck bool `mapstructure:"version_check" json:"version_check"`   // Probes GitHub for newer releases
+	RunOnStartup bool `mapstructure:"run_on_startup" json:"run_on_startup"` // Run diagnostic checks on startup
+	VersionCheck bool `mapstructure:"version_check" json:"version_check"`   // Check GitHub for newer releases
 }
 
 type AuthConfig struct {
@@ -114,7 +115,7 @@ type ServerConfig struct {
 	ReadHeaderTimeout int    `mapstructure:"read_header_timeout" json:"read_header_timeout"`
 	IdleTimeout       int    `mapstructure:"idle_timeout" json:"idle_timeout"`
 	UserAgent         string `mapstructure:"user_agent" json:"user_agent"`
-	MemoryLimit       string `mapstructure:"memory_limit" json:"memory_limit"` // Go heap ceiling, auto follows the cgroup, off disables
+	MemoryLimit       string `mapstructure:"memory_limit" json:"memory_limit"` // Go memory limit accepting auto, off, or byte size
 }
 
 type DockerConfig struct {
@@ -137,22 +138,22 @@ type StorageConfig struct {
 
 type ProxyConfig struct {
 	Enabled              bool           `mapstructure:"enabled" json:"enabled"`
-	PublicIp             string         `mapstructure:"public_ip" json:"public_ip"`     // Public address for hostname suggestions
-	BaseURL              string         `mapstructure:"base_url" json:"base_url"`       // Seeds the base domain when the db has none
-	ListenPort           int            `mapstructure:"listen_port" json:"listen_port"` // Primary listen port
+	PublicIp             string         `mapstructure:"public_ip" json:"public_ip"` // Public address for hostname suggestions
+	BaseURL              string         `mapstructure:"base_url" json:"base_url"`   // Default base domain when database has none
+	ListenPort           int            `mapstructure:"listen_port" json:"listen_port"`
 	PortRangeMin         int            `mapstructure:"port_range_min" json:"port_range_min"`
-	TrustedEdge          bool           `mapstructure:"trusted_edge" json:"trusted_edge"`                     // Honor forwarded headers from an upstream edge
+	TrustedEdge          bool           `mapstructure:"trusted_edge" json:"trusted_edge"`                     // Trust forwarded headers from an upstream proxy
 	IngressProxyProtocol bool           `mapstructure:"ingress_proxy_protocol" json:"ingress_proxy_protocol"` // Parse PROXY protocol v1/v2 on ingress listeners
-	TrustedProxies       []string       `mapstructure:"trusted_proxies" json:"trusted_proxies"`               // Optional CIDR whitelist for PROXY protocol upstream addresses
+	TrustedProxies       []string       `mapstructure:"trusted_proxies" json:"trusted_proxies"`               // Allowlist of IPs or CIDRs for PROXY protocol peers
 	TLS                  ProxyTLSConfig `mapstructure:"tls" json:"tls"`
 }
 
-// File configured certificates the proxy terminates with
+// Static TLS certificates for the proxy
 type ProxyTLSConfig struct {
 	Certificates []TLSCertificate `mapstructure:"certificates" json:"certificates"`
 }
 
-// One pem pair on disk, traefik style
+// Paths to a PEM certificate and key pair
 type TLSCertificate struct {
 	CertFile string `mapstructure:"cert_file" json:"cert_file"`
 	KeyFile  string `mapstructure:"key_file" json:"key_file"`
@@ -163,7 +164,7 @@ type ModuleConfig struct {
 	PortRangeMin int  `mapstructure:"port_range_min" json:"port_range_min"`
 	PortRangeMax int  `mapstructure:"port_range_max" json:"port_range_max"`
 
-	// Seeds and runs the global crash doctor module
+	// Enable the global crash doctor module
 	DoctorEnabled bool `mapstructure:"doctor_enabled" json:"doctor_enabled"`
 }
 
@@ -190,20 +191,19 @@ type LoggingConfig struct {
 }
 
 type UploadConfig struct {
-	SessionTTL       int   `mapstructure:"session_ttl" json:"session_ttl"`               // Minutes, default 240 (4 hours)
-	DefaultChunkSize int   `mapstructure:"default_chunk_size" json:"default_chunk_size"` // Bytes, default 5MB, client overriden
-	MaxChunkSize     int   `mapstructure:"max_chunk_size" json:"max_chunk_size"`         // Bytes, default 10MB, server overriden
-	MaxUploadSize    int64 `mapstructure:"max_upload_size" json:"max_upload_size"`       // Bytes, default 0 (unlimited)
+	SessionTTL       int   `mapstructure:"session_ttl" json:"session_ttl"`               // Session TTL in minutes (default 240)
+	DefaultChunkSize int   `mapstructure:"default_chunk_size" json:"default_chunk_size"` // Default chunk size in bytes (5MB)
+	MaxChunkSize     int   `mapstructure:"max_chunk_size" json:"max_chunk_size"`         // Maximum chunk size in bytes (10MB)
+	MaxUploadSize    int64 `mapstructure:"max_upload_size" json:"max_upload_size"`       // Maximum upload size in bytes (0 unlimited)
 }
 
 func Load(configPath string) (*Config, error) {
 	v := viper.New()
 
-	// Set config name and type
 	v.SetConfigName("config")
 	v.SetConfigType("yaml")
 
-	// Explicit path wins, a directory joins the search list
+	// Load explicit file or add directory to search path
 	if configPath != "" {
 		if info, err := os.Stat(configPath); err == nil && info.IsDir() {
 			v.AddConfigPath(configPath)
@@ -215,28 +215,25 @@ func Load(configPath string) (*Config, error) {
 	v.AddConfigPath("./config")
 	v.AddConfigPath("/etc/discopanel")
 
-	// Set defaults
 	setDefaults(v)
 
-	// Enable environment variables
 	v.SetEnvPrefix("DISCOPANEL")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 	bindEnvKeys(v, reflect.TypeFor[Config](), "")
 	_ = v.BindEnv("storage.data_dir", "DISCOPANEL_STORAGE_DATA_DIR", "DISCOPANEL_DATA_DIR")
 
-	// Read config file
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
 			return nil, fmt.Errorf("error reading config file: %w", err)
 		}
-		// Config file not found, uses defaults and environment
+		// Ignore missing config file and use defaults
 	}
 
-	// Flatten nested maps like docker.labels into map[string]string
+	// Flatten nested docker.labels map into dotted keys
 	flattenMapSetting(v, "docker.labels")
 
-	// Decodes config, handling JSON strings from env
+	// Decode config including JSON strings from env vars
 	var cfg Config
 	if err := v.Unmarshal(&cfg, func(dc *mapstructure.DecoderConfig) {
 		dc.DecodeHook = mapstructure.ComposeDecodeHookFunc(
@@ -248,17 +245,16 @@ func Load(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("error unmarshaling config: %w", err)
 	}
 
-	// Hub supplied origins win over the file and the prefixed env
+	// Hub env vars override file and prefixed env
 	if base := os.Getenv(SupportBaseEnv); base != "" {
 		cfg.Support.BaseURL = base
 	}
-	// Hub supplied index routes upstreams through it
+	// Enable index routing when index env var is set
 	if base := os.Getenv(IndexBaseEnv); base != "" {
 		cfg.Index.BaseURL = base
 		cfg.Index.Enabled = true
 	}
 
-	// Validate and expand paths
 	if err := validateConfig(&cfg); err != nil {
 		return nil, fmt.Errorf("config validation error: %w", err)
 	}
@@ -267,7 +263,6 @@ func Load(configPath string) (*Config, error) {
 }
 
 func setDefaults(v *viper.Viper) {
-	// Server defaults
 	v.SetDefault("server.port", "8080")
 	v.SetDefault("server.host", "0.0.0.0")
 	v.SetDefault("server.read_header_timeout", 15)
@@ -275,14 +270,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.user_agent", "DiscoPanel/1.0 (github.com/discohaus/discopanel)")
 	v.SetDefault("server.memory_limit", MemoryLimitAuto)
 
-	// Database defaults
 	v.SetDefault("database.path", "./data/discopanel.db")
 	v.SetDefault("database.auto_migrate", true)
 	v.SetDefault("database.max_connections", 25)
 	v.SetDefault("database.max_idle_conns", 5)
 	v.SetDefault("database.conn_max_lifetime", 300)
 
-	// Docker defaults
 	v.SetDefault("docker.sync_interval", 5)
 	v.SetDefault("docker.host", "unix:///var/run/docker.sock")
 	v.SetDefault("docker.version", "")
@@ -291,9 +284,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("docker.agent_url", "")
 	v.SetDefault("docker.dns", "")
 	v.SetDefault("docker.labels", map[string]string{})
-	v.SetDefault("docker.log_driver", "local")
+	v.SetDefault("docker.log_driver", "") // Empty selects local on Docker or json-file on Podman
 
-	// Storage defaults
 	dataDir, err := filepath.Abs("./data")
 	if err != nil {
 		panic("Unable to find data dir")
@@ -302,14 +294,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("storage.backup_dir", "./backups")
 	v.SetDefault("storage.temp_dir", "./tmp")
 
-	// Proxy defaults
 	v.SetDefault("proxy.enabled", true)
 	v.SetDefault("proxy.public_ip", "")
 	v.SetDefault("proxy.base_url", "")
 	v.SetDefault("proxy.listen_port", 25565)
 	v.SetDefault("proxy.port_range_min", 25565)
 
-	// Module defaults
 	v.SetDefault("module.enabled", true)
 	v.SetDefault("module.port_range_min", 8100)
 	v.SetDefault("module.port_range_max", 8199)
@@ -317,15 +307,13 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("minecraft.reset_global", false)
 
-	// Logging defaults
 	v.SetDefault("logging.enabled", true)
 	v.SetDefault("logging.file_path", "./data/discopanel.log")
-	v.SetDefault("logging.max_size", 10)   // 10 MB
-	v.SetDefault("logging.max_backups", 5) // Keeps 5
-	v.SetDefault("logging.max_age", 30)    // 30 days
-	v.SetDefault("logging.compress", true) // Compresses rotated logs
+	v.SetDefault("logging.max_size", 10) // 10 MB
+	v.SetDefault("logging.max_backups", 5)
+	v.SetDefault("logging.max_age", 30) // 30 days
+	v.SetDefault("logging.compress", true)
 
-	// Auth defaults
 	v.SetDefault("auth.session_timeout", 86400)
 	v.SetDefault("auth.anonymous_access", false)
 	v.SetDefault("auth.jwt_secret", "")
@@ -347,25 +335,21 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("auth.local.enabled", true)
 	v.SetDefault("auth.local.allow_registration", false)
 
-	// Diagnostics defaults
 	v.SetDefault("diagnostics.run_on_startup", true)
 	v.SetDefault("diagnostics.version_check", true)
 
-	// Hub defaults
 	v.SetDefault("telemetry.enabled", true)
 	v.SetDefault("support.base_url", DefaultSupportBaseURL)
 	v.SetDefault("index.base_url", DefaultIndexBaseURL)
 	v.SetDefault("index.enabled", true)
 
-	// Upload defaults
-	v.SetDefault("upload.session_ttl", 240)                // 4 hours (in minutes)
-	v.SetDefault("upload.default_chunk_size", 5*1024*1024) // 5MB
-	v.SetDefault("upload.max_chunk_size", 10*1024*1024)    // 10MB
-	v.SetDefault("upload.max_upload_size", 0)              // Unlimited
+	v.SetDefault("upload.session_ttl", 240) // 4 hours in minutes
+	v.SetDefault("upload.default_chunk_size", 5*1024*1024)
+	v.SetDefault("upload.max_chunk_size", 10*1024*1024)
+	v.SetDefault("upload.max_upload_size", 0) // Unlimited
 }
 
 func validateConfig(cfg *Config) error {
-	// Expand paths to absolute
 	var err error
 	cfg.Database.Path, err = filepath.Abs(cfg.Database.Path)
 	if err != nil {
@@ -387,7 +371,7 @@ func validateConfig(cfg *Config) error {
 		return fmt.Errorf("invalid temp directory: %w", err)
 	}
 
-	// Heap ceiling must parse before the runtime sees it
+	// Validate memory limit syntax at startup
 	if _, _, err := ParseMemoryLimit(cfg.Server.MemoryLimit); err != nil {
 		return err
 	}
@@ -396,17 +380,16 @@ func validateConfig(cfg *Config) error {
 		cfg.Server.MemoryLimit = MemoryLimitAuto
 	}
 
-	// Validate port ranges
 	if cfg.Module.PortRangeMin >= cfg.Module.PortRangeMax {
 		return fmt.Errorf("module port range min must be less than max")
 	}
 
-	// Zero interval would panic every ticker consumer
+	// Prevent zero interval from panicking tickers
 	if cfg.Docker.SyncInterval < 1 {
 		cfg.Docker.SyncInterval = 5
 	}
 
-	// Hub origins must be plain http origins
+	// Validate and normalize hub base URLs
 	cfg.Support.BaseURL, err = normalizeOrigin("support.base_url", cfg.Support.BaseURL, DefaultSupportBaseURL)
 	if err != nil {
 		return err
@@ -416,24 +399,78 @@ func validateConfig(cfg *Config) error {
 		return err
 	}
 
-	// Validate custom Docker labels do not use reserved namespace 'discopanel.'
+	// Reject custom Docker labels using reserved discopanel prefix
 	for k := range cfg.Docker.Labels {
 		if strings.HasPrefix(k, "discopanel.") {
 			return fmt.Errorf("custom docker labels cannot begin with 'discopanel.', namespace reserved for internal management, invalid key: %s", k)
 		}
 	}
 
+	// Validate PROXY protocol trusted proxy allowlist
+	if len(cfg.Proxy.TrustedProxies) > 0 {
+		normalized, err := normalizeTrustedProxies(cfg.Proxy.TrustedProxies)
+		if err != nil {
+			return fmt.Errorf("proxy.trusted_proxies: %w", err)
+		}
+		cfg.Proxy.TrustedProxies = normalized
+	}
+	if cfg.Proxy.IngressProxyProtocol && len(cfg.Proxy.TrustedProxies) == 0 {
+		return fmt.Errorf("proxy.trusted_proxies must not be empty when proxy.ingress_proxy_protocol is enabled")
+	}
+
 	return nil
 }
 
-// Modes server.memory_limit resolves to
+// Parses and normalizes trusted proxy IPs and CIDRs
+func normalizeTrustedProxies(entries []string) ([]string, error) {
+	out := make([]string, 0, len(entries))
+	seen := make(map[netip.Prefix]bool, len(entries))
+	for _, raw := range entries {
+		p, err := parseTrustedProxy(raw)
+		if err != nil {
+			return nil, err
+		}
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p.String())
+	}
+	return out, nil
+}
+
+// Parses a single trusted proxy IP or CIDR entry
+func parseTrustedProxy(raw string) (netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Prefix{}, fmt.Errorf("trusted proxy entry cannot be empty")
+	}
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: %w", raw, err)
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		return p.Masked(), nil
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil || addr.Zone() != "" {
+		return netip.Prefix{}, fmt.Errorf("invalid IP %q", raw)
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+// Supported server.memory_limit modes
 const (
 	MemoryLimitAuto  = "auto"
 	MemoryLimitOff   = "off"
 	MemoryLimitFixed = "fixed"
 )
 
-// Parses server.memory_limit, bytes only set for fixed sizes
+// Parses server.memory_limit into a mode and byte count
 func ParseMemoryLimit(raw string) (string, int64, error) {
 	value := strings.ToLower(strings.TrimSpace(raw))
 	switch value {
@@ -449,7 +486,7 @@ func ParseMemoryLimit(raw string) (string, int64, error) {
 	return MemoryLimitFixed, size, nil
 }
 
-// Trims an origin, empty takes the default, a bare host takes https
+// Normalizes and validates an HTTP origin URL
 func normalizeOrigin(key, raw, fallback string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
@@ -485,7 +522,7 @@ func jsonStringToMapHook() mapstructure.DecodeHookFuncType {
 	}
 }
 
-// Binds every mapstructure key so env only settings reach Unmarshal
+// Binds all struct keys so viper reads env-only settings
 func bindEnvKeys(v *viper.Viper, t reflect.Type, prefix string) {
 	for field := range t.Fields() {
 		field := field
@@ -505,20 +542,22 @@ func bindEnvKeys(v *viper.Viper, t reflect.Type, prefix string) {
 	}
 }
 
-// Flattens a nested viper setting into a flat map
+// Flattens a nested viper map into dotted keys
 func flattenMapSetting(v *viper.Viper, key string) {
 	val := v.Get(key)
 	if val == nil {
 		return
 	}
 
-	m, ok := val.(map[string]any)
-	if !ok {
+	flat := make(map[string]string)
+	switch m := val.(type) {
+	case map[string]any:
+		flattenMap(m, "", flat)
+	case map[any]any:
+		flattenAnyMap(m, "", flat)
+	default:
 		return
 	}
-
-	flat := make(map[string]string)
-	flattenMap(m, "", flat)
 	v.Set(key, flat)
 }
 
@@ -528,11 +567,33 @@ func flattenMap(src map[string]any, prefix string, dst map[string]string) {
 		if prefix != "" {
 			key = prefix + "." + k
 		}
-		switch val := v.(type) {
-		case map[string]any:
-			flattenMap(val, key, dst)
-		default:
-			dst[key] = fmt.Sprintf("%v", val)
+		flattenValue(key, v, dst)
+	}
+}
+
+func flattenAnyMap(src map[any]any, prefix string, dst map[string]string) {
+	for k, v := range src {
+		if k == nil {
+			continue
 		}
+		ks := fmt.Sprintf("%v", k)
+		key := ks
+		if prefix != "" {
+			key = prefix + "." + ks
+		}
+		flattenValue(key, v, dst)
+	}
+}
+
+func flattenValue(key string, v any, dst map[string]string) {
+	switch val := v.(type) {
+	case nil:
+		dst[key] = ""
+	case map[string]any:
+		flattenMap(val, key, dst)
+	case map[any]any:
+		flattenAnyMap(val, key, dst)
+	default:
+		dst[key] = fmt.Sprintf("%v", val)
 	}
 }

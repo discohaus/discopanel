@@ -6,7 +6,7 @@ import (
 	"net"
 )
 
-// Indexer error kinds
+// Categories of indexer request failures
 type ErrorKind int
 
 const (
@@ -16,7 +16,7 @@ const (
 	ErrNetwork                    // DNS failure, timeout, connection refused
 	ErrAPI                        // Other non-2xx status codes
 	ErrDecode                     // JSON decode failures
-	ErrTooLarge                   // Body over the caller's size cap
+	ErrTooLarge                   // Response body exceeds size limit
 )
 
 func (k ErrorKind) String() string {
@@ -72,7 +72,7 @@ func (e *IndexerError) Unwrap() error {
 	return e.Err
 }
 
-// Classifies status code into an error kind
+// Creates an error classified by HTTP status code
 func NewAPIError(indexer string, statusCode int, url string, body string) *IndexerError {
 	kind := ErrAPI
 	switch {
@@ -92,7 +92,7 @@ func NewAPIError(indexer string, statusCode int, url string, body string) *Index
 	}
 }
 
-// IndexerError for network-level failures like dns
+// Creates an error for DNS and transport failures
 func NewNetworkError(indexer string, url string, err error) *IndexerError {
 	wrapped := err
 	var dnsErr *net.DNSError
@@ -107,7 +107,7 @@ func NewNetworkError(indexer string, url string, err error) *IndexerError {
 	}
 }
 
-// Builds the error for a body over the cap
+// Creates an error when response exceeds maxBytes
 func NewTooLargeError(indexer string, url string, limit int64) *IndexerError {
 	return &IndexerError{
 		Kind:    ErrTooLarge,
@@ -117,7 +117,7 @@ func NewTooLargeError(indexer string, url string, limit int64) *IndexerError {
 	}
 }
 
-// JSON decode failures
+// Creates an error for JSON decode failures
 func NewDecodeError(indexer string, url string, err error) *IndexerError {
 	return &IndexerError{
 		Kind:    ErrDecode,
@@ -127,7 +127,7 @@ func NewDecodeError(indexer string, url string, err error) *IndexerError {
 	}
 }
 
-// Missing API key configuration
+// Creates an auth error for missing API credentials
 func NewAuthConfigError(indexer string, msg string) *IndexerError {
 	return &IndexerError{
 		Kind:    ErrAuth,

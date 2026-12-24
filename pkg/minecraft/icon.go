@@ -12,17 +12,17 @@ import (
 //go:embed assets/avatar-64.png
 var avatarPNG []byte
 
-// Avatar art rendered once into a data uri
+// Default avatar PNG encoded once as a data URI
 var defaultFavicon = sync.OnceValue(func() string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(avatarPNG)
 })
 
-// Discopanel avatar icon for servers without one
+// Returns the default DiscoPanel server icon data URI
 func DefaultFavicon() string {
 	return defaultFavicon()
 }
 
-// Caches encoded server icons keyed by file identity
+// Caches encoded server icons by file mtime and size
 type FaviconCache struct {
 	mu      sync.Mutex
 	entries map[string]faviconEntry
@@ -34,7 +34,7 @@ type faviconEntry struct {
 	dataURI string
 }
 
-// Encodes server-icon.png as a data uri, cached by identity
+// Returns cached data URI for server-icon.png
 func (c *FaviconCache) Get(key, dataPath string) string {
 	if dataPath == "" {
 		return ""

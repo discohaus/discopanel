@@ -7,9 +7,7 @@ import (
 	agentv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/agent/v1"
 )
 
-// Collector intake for agent-pushed telemetry, takes precedence when fresh
-
-// Records session attach or detach for a server
+// Updates agent connection state for a server
 func (c *Collector) SetAgentConnected(serverID string, connected bool) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		m.AgentConnected = connected
@@ -23,7 +21,7 @@ func (c *Collector) SetAgentConnected(serverID string, connected bool) {
 	})
 }
 
-// Records that the javaagent is feeding JVM telemetry
+// Marks whether the javaagent is sending JVM metrics
 func (c *Collector) SetAgentJvmActive(serverID string, active bool) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		m.AgentJvmActive = active
@@ -51,7 +49,7 @@ func (c *Collector) ApplyAgentReady(ctx context.Context, serverID string, startu
 	c.recordHealth(server.ContainerId, info.StartedAt, true)
 }
 
-// Seeds the exit dedup floor from the durable ack stamp
+// Sets minimum exit timestamp from saved ack file
 func (c *Collector) SeedExitFloor(serverID string, floor time.Time) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		if m.LastExitedAt.Before(floor) {
@@ -60,7 +58,7 @@ func (c *Collector) SeedExitFloor(serverID string, floor time.Time) {
 	})
 }
 
-// Records a process exit report, reports false for stale replays
+// Records process exit and returns false for duplicate replays
 func (c *Collector) ApplyAgentExit(serverID string, exit *agentv1.Exited) bool {
 	exitedAt := time.Now()
 	if ms := exit.GetExitedAtUnixMs(); ms > 0 {
@@ -84,7 +82,7 @@ func (c *Collector) ApplyAgentExit(serverID string, exit *agentv1.Exited) bool {
 	return fresh
 }
 
-// Stores javaagent tick timing, authoritative TPS and MSPT
+// Stores TPS and MSPT samples from the javaagent
 func (c *Collector) ApplyAgentTick(serverID string, sample *agentv1.TickSample) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		m.Tps = sample.GetTps()
@@ -95,7 +93,7 @@ func (c *Collector) ApplyAgentTick(serverID string, sample *agentv1.TickSample) 
 	})
 }
 
-// Log windows this fresh keep MX bean GC deltas out
+// Window where gc.log metrics take priority over MXBean
 const gcLogWindowFresh = 45 * time.Second
 
 // Stores JVM telemetry from the javaagent
@@ -105,7 +103,7 @@ func (c *Collector) ApplyAgentJvm(serverID string, sample *agentv1.JvmSample) {
 		m.HeapMaxMb = sample.GetHeapMaxMb()
 		m.ThreadCount = int(sample.GetThreadCount())
 		m.ClassCount = int(sample.GetClassCount())
-		// MX bean GC only speaks while no gc.log window flows
+		// Use MXBean GC stats only when gc.log is stale
 		if gc := sample.GetGc(); gc != nil && time.Since(m.GCLogWindowAt) > gcLogWindowFresh {
 			m.GCPauseCount = gc.GetCount()
 			m.GCPauseTotalMs = gc.GetTotalMs()
@@ -115,10 +113,10 @@ func (c *Collector) ApplyAgentJvm(serverID string, sample *agentv1.JvmSample) {
 	})
 }
 
-// Stores cgroup and GC-log telemetry docker stats cannot see
+// Stores process, cgroup, PSI, and gc.log metrics from agent
 func (c *Collector) ApplyAgentProc(serverID string, sample *agentv1.ProcSample) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
-		// Java process attribution beats whole-container docker stats
+		// Prefer Java process CPU and RSS over Docker stats
 		m.CpuPercent = sample.GetCpuPercent()
 		if rss := sample.GetRssMb(); rss > 0 {
 			m.MemoryUsage = rss
@@ -149,7 +147,7 @@ func (c *Collector) ApplyAgentProc(serverID string, sample *agentv1.ProcSample) 
 	})
 }
 
-// Stores static host facts from the runtime hello
+// Stores host info sent in agent hello
 func (c *Collector) ApplyAgentHello(serverID string, hello *agentv1.Hello) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		if mode := hello.GetHostThpMode(); mode != "" {
@@ -158,7 +156,7 @@ func (c *Collector) ApplyAgentHello(serverID string, hello *agentv1.Hello) {
 	})
 }
 
-// Applies one exact join or leave event to roster
+// Updates player roster for one join or leave event
 func (c *Collector) ApplyAgentPlayerChange(serverID, player string, joined bool, playersOnline int) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		roster := make([]string, 0, len(m.PlayerSample)+1)
@@ -181,7 +179,7 @@ func (c *Collector) ApplyAgentPlayerChange(serverID, player string, joined bool,
 	})
 }
 
-// Stores the authoritative supervisor-tracked player list
+// Replaces player roster with agent-reported online players
 func (c *Collector) ApplyAgentRoster(serverID string, players []string) {
 	c.updateMetrics(serverID, func(m *ServerMetrics) {
 		m.PlayerSample = players

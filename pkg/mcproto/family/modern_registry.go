@@ -4,7 +4,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/packet"
 )
 
-// Damage types shared by every modern group
+// Vanilla damage type names for legacy registry codecs
 var modernDamageBase = []string{
 	"arrow", "bad_respawn_point", "cactus", "cramming", "dragon_breath",
 	"drown", "dry_out", "explosion", "fall", "falling_anvil",
@@ -18,8 +18,7 @@ var modernDamageBase = []string{
 	"unattributed_fireball", "wither", "wither_skull",
 }
 
-// Compound eras drop the names younger than them
-// Deltas verified against vanilla data per version
+// Returns damage type names present in the given protocol
 func modernDamageTypes(protocol int32) []string {
 	out := append([]string{}, modernDamageBase...)
 	if protocol < 766 {
@@ -31,7 +30,7 @@ func modernDamageTypes(protocol int32) []string {
 	return out
 }
 
-// Removes names younger than the target group
+// Filters excluded names out of a string slice
 func dropNames(list []string, gone ...string) []string {
 	out := list[:0]
 	for _, name := range list {
@@ -49,7 +48,7 @@ func dropNames(list []string, gone ...string) []string {
 	return out
 }
 
-// Chat type entry for compound era clients
+// Builds chat type NBT for legacy compound registries
 func chatTypeNBT() packet.Tag {
 	decoration := func(key string) packet.Tag {
 		return packet.NBTCompound{
@@ -65,7 +64,7 @@ func chatTypeNBT() packet.Tag {
 	}
 }
 
-// One registry list in the compound shape
+// Builds a single registry entry in compound codec format
 func compoundRegistry(name string, entries []string, data func(string) packet.Tag) packet.NBTField {
 	values := packet.NBTList{}
 	for i, entry := range entries {
@@ -81,19 +80,19 @@ func compoundRegistry(name string, entries []string, data func(string) packet.Ta
 	}}
 }
 
-// Vanilla overworld captured from the 1.19.4 wire
+// Vanilla overworld dimension definition for 1.19.4
 const codecDimension762JSON = `{"monster_spawn_light_level": {"type": "minecraft:uniform", "value": {"max_inclusive": 7, "min_inclusive": 0}}, "infiniburn": "#minecraft:infiniburn_overworld", "effects": "minecraft:overworld", "ultrawarm": 0, "height": 384, "logical_height": 384, "natural": 1, "min_y": -64, "bed_works": 1, "coordinate_scale": 1, "piglin_safe": 0, "has_ceiling": 0, "has_skylight": 1, "ambient_light": 0, "monster_spawn_block_light_limit": 0, "has_raids": 1, "respawn_anchor_works": 0}`
 
-// Vanilla overworld captured from the 1.19.2 wire
+// Vanilla overworld dimension definition for 1.19.2
 const codecDimension760JSON = `{"piglin_safe": 0, "natural": 1, "ambient_light": 0, "monster_spawn_block_light_limit": 0, "infiniburn": "#minecraft:infiniburn_overworld", "respawn_anchor_works": 0, "has_skylight": 1, "bed_works": 1, "effects": "minecraft:overworld", "has_raids": 1, "logical_height": 384, "coordinate_scale": 1, "monster_spawn_light_level": {"type": "minecraft:uniform", "value": {"min_inclusive": 0, "max_inclusive": 7}}, "min_y": -64, "ultrawarm": 0, "has_ceiling": 0, "height": 384}`
 
-// Vanilla overworld captured from the 1.17 wire
+// Vanilla overworld dimension definition for 1.17
 const codecDimension755JSON = `{"piglin_safe": 0, "natural": 1, "ambient_light": 0, "infiniburn": "minecraft:infiniburn_overworld", "respawn_anchor_works": 0, "has_skylight": 1, "bed_works": 1, "effects": "minecraft:overworld", "has_raids": 1, "logical_height": 256, "coordinate_scale": 1, "min_y": 0, "has_ceiling": 0, "ultrawarm": 0, "height": 256}`
 
-// Vanilla overworld captured from the 1.16.2 wire
+// Vanilla overworld dimension definition for 1.16.2
 const codecDimension754JSON = `{"bed_works": 1, "has_ceiling": 0, "coordinate_scale": 1, "piglin_safe": 0, "has_skylight": 1, "ultrawarm": 0, "infiniburn": "minecraft:infiniburn_overworld", "effects": "minecraft:overworld", "has_raids": 1, "ambient_light": 0, "logical_height": 256, "natural": 1, "respawn_anchor_works": 0}`
 
-// Overworld element for one codec era
+// Builds legacy overworld dimension NBT for a protocol
 func legacyDimensionNBT(protocol int32) packet.Tag {
 	var src string
 	switch {
@@ -113,12 +112,12 @@ func legacyDimensionNBT(protocol int32) packet.Tag {
 	return tag
 }
 
-// Plains element for one codec era
+// Builds legacy plains biome NBT for a protocol
 func legacyBiomeNBT(protocol int32) packet.Tag {
 	if protocol >= 762 {
 		return hubBiomeNBT()
 	}
-	// Older biomes name their rainfall outright
+	// Pre-1.19.4 biomes use precipitation string instead of boolean
 	out := packet.NBTCompound{
 		{Name: "precipitation", Tag: packet.NBTString("rain")},
 		{Name: "temperature", Tag: packet.NBTFloat(0.8)},
@@ -131,7 +130,7 @@ func legacyBiomeNBT(protocol int32) packet.Tag {
 		}},
 	}
 	if protocol <= 756 {
-		// Terrain era biomes still shape worldgen
+		// Pre-1.18 biomes require depth, scale, and category fields
 		out = append(out,
 			packet.NBTField{Name: "depth", Tag: packet.NBTFloat(0.125)},
 			packet.NBTField{Name: "scale", Tag: packet.NBTFloat(0.05)},
@@ -141,7 +140,7 @@ func legacyBiomeNBT(protocol int32) packet.Tag {
 	return out
 }
 
-// Chat entry with the 1.19 decoration shape
+// Builds 1.19 chat type NBT with nested decoration
 func chatType759NBT() packet.Tag {
 	decorated := func(key string) packet.Tag {
 		return packet.NBTCompound{
@@ -162,7 +161,7 @@ func chatType759NBT() packet.Tag {
 	}
 }
 
-// Registry codec compound for join game eras
+// Builds inline registry codec NBT for pre-1.20.2 join
 func dimensionCodecNBT(protocol int32) packet.Tag {
 	out := packet.NBTCompound{
 		compoundRegistry("minecraft:dimension_type", []string{"overworld"},
@@ -184,7 +183,7 @@ func dimensionCodecNBT(protocol int32) packet.Tag {
 	return out
 }
 
-// Whole registry compound for compound era configs
+// Builds combined registry NBT for 1.20.2-1.20.4 configuration
 func registryCompoundNBT(protocol int32) packet.Tag {
 	return packet.NBTCompound{
 		compoundRegistry("minecraft:dimension_type", []string{"overworld"},
@@ -197,7 +196,7 @@ func registryCompoundNBT(protocol int32) packet.Tag {
 	}
 }
 
-// Overworld dimension sized for the hub bake
+// Overworld dimension NBT matching hub height bounds
 func hubDimensionNBT() packet.Tag {
 	return packet.NBTCompound{
 		{Name: "has_skylight", Tag: packet.NBTByte(1)},
@@ -220,7 +219,7 @@ func hubDimensionNBT() packet.Tag {
 	}
 }
 
-// Plains biome with stock overworld colors
+// Plains biome NBT with vanilla overworld colors
 func hubBiomeNBT() packet.Tag {
 	return packet.NBTCompound{
 		{Name: "has_precipitation", Tag: packet.NBTByte(1)},
@@ -235,7 +234,7 @@ func hubBiomeNBT() packet.Tag {
 	}
 }
 
-// Minimal damage body, death text never shows
+// Minimal damage type NBT for non-combat hub worlds
 func damageTypeNBT(name string) packet.Tag {
 	return packet.NBTCompound{
 		{Name: "message_id", Tag: packet.NBTString(name)},
@@ -244,8 +243,8 @@ func damageTypeNBT(name string) packet.Tag {
 	}
 }
 
-// Vanilla overworld mirrored for attribute era clients
+// Overworld dimension JSON for 1.21.5+ attribute format
 const attribDimensionJSON = `{"ambient_light": 0.0, "attributes": {"minecraft:audio/ambient_sounds": {"mood": {"block_search_extent": 8, "offset": 2.0, "sound": "minecraft:ambient.cave", "tick_delay": 6000}}, "minecraft:audio/background_music": {"creative": {"max_delay": 24000, "min_delay": 12000, "sound": "minecraft:music.creative"}, "default": {"max_delay": 24000, "min_delay": 12000, "sound": "minecraft:music.game"}}, "minecraft:gameplay/bed_rule": {"can_set_spawn": "always", "can_sleep": "when_dark", "error_message": {"translate": "block.minecraft.bed.no_sleep"}}, "minecraft:gameplay/nether_portal_spawns_piglin": true, "minecraft:gameplay/respawn_anchor_works": false, "minecraft:visual/ambient_light_color": "#0a0a0a", "minecraft:visual/cloud_color": "#ccffffff", "minecraft:visual/cloud_height": 192.33, "minecraft:visual/fog_color": "#c0d8ff", "minecraft:visual/sky_color": "#78a7ff"}, "coordinate_scale": 1.0, "default_clock": "minecraft:overworld", "has_ceiling": false, "has_ender_dragon_fight": false, "has_skylight": true, "height": 384, "infiniburn": "#minecraft:infiniburn_overworld", "logical_height": 384, "min_y": -64, "monster_spawn_block_light_limit": 0, "monster_spawn_light_level": {"type": "minecraft:uniform", "max_inclusive": 7, "min_inclusive": 0}, "timelines": "#minecraft:in_overworld"}`
 
-// Vanilla plains mirrored for attribute era clients
+// Plains biome JSON for 1.21.5+ attribute format
 const attribBiomeJSON = `{"attributes": {"minecraft:visual/sky_color": "#78a7ff"}, "downfall": 0.4, "effects": {"water_color": "#3f76e4"}, "has_precipitation": true, "temperature": 0.8}`

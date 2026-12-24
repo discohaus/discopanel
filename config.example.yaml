@@ -41,7 +41,7 @@ docker:
   #   your.label.key: "your_label_value"
   #   other.label.key: "other_label_value"
   labels: '{ }'
-  log_driver: "local" # docker log driver (local, json-file)
+  log_driver: "" # Docker log driver (local or json-file, empty auto-detects)
 
 # Storage configuration
 storage:
@@ -75,7 +75,7 @@ auth:
     required_values: []  # Values required in that claim (any match allows login)
     extra_claims_url: ""  # Endpoint queried for additional claims like userinfo
     extra_claims_key: ""  # JSON key holding the claim list in that response
-    extra_claims_name: ""  # Claim name the fetched values are merged under
+    extra_claims_name: ""  # Target claim name for merged fetched values
     skip_tls_verify: false  # Skip TLS certificate verification (for self-signed certs)
 
 # Upload configuration
@@ -87,7 +87,7 @@ upload:
 
 # Diagnostics configuration
 diagnostics:
-  run_on_startup: true  # Run every self check once the panel is up
+  run_on_startup: true  # Run diagnostic checks on startup
   version_check: true  # Alert when a newer release exists
 
 # Telemetry - required for index, relay, and some support features
@@ -96,7 +96,7 @@ telemetry:
 
 # Support service, bundle uploads, heartbeat, and port reachability relay
 support:
-  base_url: "https://support.discohaus.app"  # SUPPORT_BASE_URL overrides
+  base_url: "https://support.discohaus.app"  # Overridden by SUPPORT_BASE_URL env var
 
 # Upstream index cache for modpack, loader, and version manifests
 index:
@@ -114,7 +114,7 @@ module:
 proxy:
   enabled: true
   public_ip: "" # Public address for hostname suggestions
-  base_url: "" # Base domain seed, saved network settings win
+  base_url: "" # Initial base domain (saved network settings take precedence)
   listen_port: 25565 # First run default listener port (can also use 443)
   port_range_min: 25565
   trusted_edge: false # For external proxy headers: X-Forwarded-Proto / X-Forwarded-For
@@ -131,6 +131,7 @@ proxy:
 # Minecraft server global configuration defaults
 minecraft:
   reset_global: false
+  # Default values match built-in server settings
   global_config: # Specifying any of these settings will override the global config default when it is first made, or existing if `reset_global` is `true`
     # JVM Configuration
     uid: 1000
@@ -141,7 +142,7 @@ minecraft:
     enableJmx: false
     jmxHost: ""
     enableAgent: true  # DiscoPanel telemetry agent attached to server JVM
-    useAikarFlags: false
+    useAikarFlags: true
     useMeowiceFlags: false
     useFlareFlags: false
     useSimdFlags: false
@@ -153,14 +154,14 @@ minecraft:
 
     # Server Configuration
     eula: "TRUE"
-    forceProvision: false  # Forces reprovision on next start then clears
-    motd: ""
+    forceProvision: false  # Reprovisions server on next start, then resets
+    motd: "A DiscoPanel Server"
     offlineMotd: ""  # MOTD line shown while server is offline
     difficulty: "easy"
     icon: ""
     overrideIcon: false
     maxPlayers: 20
-    maxWorldSize: 0
+    maxWorldSize: 29999984
     allowNether: true
     announcePlayerAchievements: true
     enableCommandBlock: false
@@ -172,28 +173,28 @@ minecraft:
     spawnAnimals: true
     spawnMonsters: true
     spawnNpcs: true
-    spawnProtection: 0
-    viewDistance: 0
+    spawnProtection: 16
+    viewDistance: 10
     seed: ""
     mode: "survival"
     pvp: true
-    levelType: "minecraft:default"
+    levelType: "minecraft:normal"
     generatorSettings: ""
     level: "world"
     onlineMode: true
     allowFlight: false
     serverName: ""
-    serverPort: 0
+    serverPort: 25565
     playerIdleTimeout: 0
-    syncChunkWrites: false
-    enableStatus: false
-    entityBroadcastRangePercentage: 0
-    functionPermissionLevel: 0
-    networkCompressionThreshold: 0
-    opPermissionLevel: 0
+    syncChunkWrites: true
+    enableStatus: true
+    entityBroadcastRangePercentage: 100
+    functionPermissionLevel: 2
+    networkCompressionThreshold: 256
+    opPermissionLevel: 4
     preventProxyConnections: false
-    useNativeTransport: false
-    simulationDistance: 0
+    useNativeTransport: true
+    simulationDistance: 10
     stopServerAnnounceDelay: 0
     stopDuration: 60
 
@@ -211,7 +212,7 @@ minecraft:
     enableRcon: true
     rconPassword: ""  # MUST be changed for security
     rconPort: 25575
-    broadcastRconToOps: false
+    broadcastRconToOps: true
     rconCmdsStartup: ""
     rconCmdsOnConnect: ""
     rconCmdsFirstConnect: ""
@@ -229,7 +230,7 @@ minecraft:
     autostopTimeoutInit: 1800
 
     # Proxy (requires proxy enabled)
-    enableWakeOnConnect: false  # Joining a stopped server starts it up
+    enableWakeOnConnect: false  # Start stopped server automatically when players connect
     enableOfflineStatus: false  # Answer status pings while server is stopped
     enableProxyProtocol: false  # Send PROXY protocol v2 headers to server
     proxyPreserveHostname: false  # Forward original client hostname to server
@@ -264,12 +265,12 @@ minecraft:
     customJarExec: ""
 
     # Query Protocol Configuration
-    enableQuery: false
+    enableQuery: true
     queryPort: 25565
 
     # Advanced Server Properties
     serverPropertiesEscapeUnicode: false
-    acceptsTransfers: false
+    acceptsTransfers: true
     broadcastConsoleToOps: true
     bugReportLink: ""
     enforceSecureProfile: true
@@ -301,9 +302,9 @@ minecraft:
     enforceWhitelist: false
 
     # Doctor
-    doctorEnabled: true  # Doctor watches this server and reports findings
-    doctorMode: "repair"  # Repair crashes or observe and report only
-    doctorInstallDeps: true  # Doctor may download missing mod dependencies
+    doctorEnabled: true  # Enable Doctor monitoring for this server
+    doctorMode: "repair"  # Set to "repair" or "observe"
+    doctorInstallDeps: true  # Allow Doctor to install missing mod dependencies
 
 # Logging configuration
 logging:

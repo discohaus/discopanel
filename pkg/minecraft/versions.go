@@ -14,23 +14,23 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers"
 )
 
-// The v2 manifest: piston-meta.mojang.com directly, the index's /mojang/meta prefix
+// Returns the Mojang version manifest v2 URL
 func versionManifestURL() string {
 	return hub.MojangMeta() + "/mc/game/version_manifest_v2.json"
 }
 
 const (
-	// Cache for 1 hour
+	// Manifest cache TTL
 	cacheDuration = time.Hour
 
-	// Failed refetches wait this long before trying again
+	// Minimum backoff between failed manifest refetches
 	refetchFloor = time.Minute
 
-	// Bounds one manifest or metadata fetch
+	// Timeout for manifest and metadata HTTP requests
 	pistonFetchTimeout = 30 * time.Second
 )
 
-// Shared resilience client for version manifest requests
+// Shared HTTP client for Mojang metadata endpoints
 var pistonHTTP = indexers.NewHTTPClient("mojang-meta", "", nil)
 
 type VersionManifestV2 struct {
@@ -43,7 +43,7 @@ type LatestVersions struct {
 	Snapshot string `json:"snapshot"`
 }
 
-// A single Minecraft version entry
+// Single entry in Mojang's version manifest
 type Version struct {
 	ID              string    `json:"id"`
 	Type            string    `json:"type"`
@@ -54,7 +54,7 @@ type Version struct {
 	ComplianceLevel int       `json:"complianceLevel"`
 }
 
-// Metadata for a specific version
+// Version metadata document from Mojang
 type VersionMetadata struct {
 	JavaVersion struct {
 		Component    string `json:"component"`
@@ -69,20 +69,19 @@ type VersionMetadata struct {
 	} `json:"downloads"`
 }
 
-// Manifest data
 type versionCache struct {
 	mu            sync.RWMutex
 	manifest      *VersionManifestV2
 	lastFetchTime time.Time
 	lastAttempt   time.Time
-	javaVersions  map[string]string // Cache for Java versions by MC version ID
+	javaVersions  map[string]string // cached Java major versions by MC version
 }
 
 var cache = &versionCache{
 	javaVersions: make(map[string]string),
 }
 
-// Fetches the version manifest, stale beats a failed refetch
+// Fetches version manifest and falls back to stale cache
 func fetchVersionManifest() (*VersionManifestV2, error) {
 	cache.mu.RLock()
 	stale := cache.manifest
@@ -115,7 +114,7 @@ func fetchVersionManifest() (*VersionManifestV2, error) {
 	return &manifest, nil
 }
 
-// Reported when the manifest loaded but lacks the version
+// Returned when a version is missing from Mojang's manifest
 var ErrVersionUnknown = errors.New("not in the mojang version manifest")
 
 // Returns the latest Minecraft release version
@@ -154,7 +153,7 @@ func GetAllVersions() []string {
 	return versions
 }
 
-// Returns detailed information about a specific version
+// Returns manifest entry for a specific Minecraft version
 func GetVersionInfo(version string) (*Version, error) {
 	manifest, err := fetchVersionManifest()
 	if err != nil {
@@ -170,7 +169,7 @@ func GetVersionInfo(version string) (*Version, error) {
 	return nil, fmt.Errorf("version %s: %w", version, ErrVersionUnknown)
 }
 
-// Fetches the full metadata document for a specific Minecraft version
+// Fetches full metadata for a Minecraft version
 func GetVersionMetadata(mcVersion string) (*VersionMetadata, error) {
 	versionInfo, err := GetVersionInfo(mcVersion)
 	if err != nil {
@@ -192,9 +191,8 @@ func GetVersionMetadata(mcVersion string) (*VersionMetadata, error) {
 	return &metadata, nil
 }
 
-// Fetches required Java version for a specific Minecraft version
+// Returns required Java major version for a Minecraft version
 func GetJavaVersion(mcVersion string) (string, error) {
-	// Check cache first
 	cache.mu.RLock()
 	if javaVer, ok := cache.javaVersions[mcVersion]; ok {
 		cache.mu.RUnlock()
@@ -210,10 +208,10 @@ func GetJavaVersion(mcVersion string) (string, error) {
 	return strconv.Itoa(metadata.JavaVersion.MajorVersion), nil
 }
 
-// First release shipping the management server
+// First release supporting Mojang's management protocol
 const managementProtocolRelease = "1.21.9"
 
-// Management protocol snapshot floor (25w35a introduced it)
+// First snapshot supporting Mojang's management protocol
 const (
 	managementSnapshotYear = 25
 	managementSnapshotWeek = 35
@@ -221,7 +219,7 @@ const (
 
 var snapshotIDPattern = regexp.MustCompile(`^(\d{2})w(\d{2})`)
 
-// Compares version strings numerically, ignoring pre-release suffix
+// Compares dotted numeric game versions ignoring pre-release suffixes
 func CompareGameVersions(a, b string) int {
 	as, bs := splitVersionSegments(a), splitVersionSegments(b)
 	for i := 0; i < len(as) || i < len(bs); i++ {
@@ -277,7 +275,7 @@ func SupportsManagementProtocol(mcVersion string) bool {
 	return CompareGameVersions(mcVersion, managementProtocolRelease) >= 0
 }
 
-// Reports whether a version reads as a numeric release
+// Reports whether version is a plain numeric release
 func IsReleaseVersion(v string) bool {
 	parts := strings.Split(strings.TrimSpace(v), ".")
 	if len(parts) < 2 || len(parts) > 3 {
@@ -291,7 +289,7 @@ func IsReleaseVersion(v string) bool {
 	return true
 }
 
-// Picks the highest release version, list order lies
+// Returns the highest release version from an unsorted list
 func FindMostRecentMinecraftVersion(versions []string) string {
 	best := ""
 	for _, v := range versions {
@@ -302,7 +300,7 @@ func FindMostRecentMinecraftVersion(versions []string) string {
 			best = v
 		}
 	}
-	// No release at all, the last entry beats nothing
+	// Fall back to last entry when no release exists
 	if best == "" && len(versions) > 0 {
 		return versions[len(versions)-1]
 	}

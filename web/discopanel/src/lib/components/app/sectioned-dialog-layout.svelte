@@ -32,7 +32,7 @@
 		onclose: () => void;
 		sidebarHeader?: Snippet;
 		sidebarFooter?: Snippet;
-		// Renders trailing extras inside a nav button
+		// Optional trailing content inside each nav button
 		navExtra?: Snippet<[T]>;
 		banner?: Snippet;
 		children: Snippet;
@@ -49,7 +49,7 @@
 
 <div class="flex h-full min-h-0 flex-col md:flex-row">
 	<aside class={cn('flex shrink-0 flex-col border-b md:border-r md:border-b-0', sidebarClass)}>
-		<!-- Mobile title row collapses to a close button -->
+		<!-- Mobile header with close button -->
 		<div class="flex items-center justify-between gap-3 border-b md:hidden">
 			<div class="min-w-0 flex-1">
 				{@render sidebarHeader?.()}
@@ -110,7 +110,7 @@
 		<div class="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
 			{@render children()}
 
-			<!-- Sidebar footer moves below the content when the rail goes horizontal -->
+			<!-- Mobile sidebar footer below main content -->
 			{#if sidebarFooter}
 				<div class="mt-6 md:hidden">
 					{@render sidebarFooter()}

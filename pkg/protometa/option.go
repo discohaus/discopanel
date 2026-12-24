@@ -1,4 +1,3 @@
-// Reads typed option extensions straight from proto descriptors
 package protometa
 
 import (
@@ -11,12 +10,11 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
-// Value descriptor for one enum value, nil when unknown
 func valueDesc(e protoreflect.Enum) protoreflect.EnumValueDescriptor {
 	return e.Descriptor().Values().ByNumber(e.Number())
 }
 
-// Loader facts annotated on one ModLoader value, never nil
+// Returns LoaderMeta annotation for an enum value
 func Loader(e protoreflect.Enum) *optionsv1.LoaderMeta {
 	if vd := valueDesc(e); vd != nil {
 		if m, ok := proto.GetExtension(vd.Options(), optionsv1.E_Loader).(*optionsv1.LoaderMeta); ok && m != nil {
@@ -26,7 +24,7 @@ func Loader(e protoreflect.Enum) *optionsv1.LoaderMeta {
 	return &optionsv1.LoaderMeta{}
 }
 
-// Resource providing scope objects, unspecified when not scopeable
+// Returns the scope resource type annotated on r
 func ScopeSource(r optionsv1.ResourceType) optionsv1.ResourceType {
 	if vd := valueDesc(r); vd != nil {
 		if s, ok := proto.GetExtension(vd.Options(), optionsv1.E_ScopeSource).(optionsv1.ResourceType); ok {
@@ -36,7 +34,7 @@ func ScopeSource(r optionsv1.ResourceType) optionsv1.ResourceType {
 	return optionsv1.ResourceType_RESOURCE_TYPE_UNSPECIFIED
 }
 
-// Declared values of an enum in declaration order, zero skipped
+// Returns all non-zero enum values in declaration order
 func Values[E interface {
 	protoreflect.Enum
 	~int32
@@ -52,7 +50,7 @@ func Values[E interface {
 	return out
 }
 
-// Settings categories annotated on a message, declaration order
+// Returns PropCategories annotated on a protobuf message
 func Categories(md protoreflect.MessageDescriptor) []*optionsv1.PropCategory {
 	pc, ok := proto.GetExtension(md.Options(), optionsv1.E_PropCategories).(*optionsv1.PropCategories)
 	if !ok || pc == nil {
@@ -66,7 +64,7 @@ var (
 	permCache = map[string]*optionsv1.RpcPerm{}
 )
 
-// Permission gate for one connect procedure, nil when unannotated
+// Returns cached RPC permission annotation for a Connect procedure
 func Perm(procedure string) *optionsv1.RpcPerm {
 	permMu.RLock()
 	p, ok := permCache[procedure]
@@ -81,7 +79,7 @@ func Perm(procedure string) *optionsv1.RpcPerm {
 	return p
 }
 
-// Resolves a procedure to its method descriptor annotation
+// Looks up the RPC permission annotation from global descriptors
 func lookupPerm(procedure string) *optionsv1.RpcPerm {
 	svc, method, ok := strings.Cut(strings.TrimPrefix(procedure, "/"), "/")
 	if !ok {
@@ -105,7 +103,7 @@ func lookupPerm(procedure string) *optionsv1.RpcPerm {
 	return nil
 }
 
-// Walks every annotated rpc perm across registered descriptors
+// Visits every annotated RPC permission in registered proto files
 func RangePerms(fn func(*optionsv1.RpcPerm)) {
 	protoregistry.GlobalFiles.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
 		svcs := fd.Services()

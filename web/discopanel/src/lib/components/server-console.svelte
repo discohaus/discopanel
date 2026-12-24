@@ -40,6 +40,7 @@
 	import { wsClient } from '$lib/stores/websocket.svelte';
 	import { registerRefresh } from '$lib/stores/refresh';
 	import { copyToClipboard } from '$lib/utils/clipboard';
+	import { ConfirmDialog } from '$lib/components/app';
 
 	let ansiConverter = $derived(themedAnsiConverter(mode.current));
 
@@ -58,7 +59,7 @@
 	const MAX_LOG_ENTRIES = 5000;
 	const TAIL_OPTIONS = [100, 500, 1000, 2000];
 
-	// Second channel holds everything DiscoPanel did to the server
+	// Actions channel shows DiscoPanel server events
 	let channel = $state<'server' | 'actions'>('server');
 	const CHANNELS = [
 		{ id: 'server', label: 'server', icon: Terminal },
@@ -70,7 +71,7 @@
 	let sourceFilter = $state('all');
 	let expandedId = $state<bigint | null>(null);
 
-	// Subsystems get one look, users another
+	// Style automated actions differently from user actions
 	const AUTOMATION_SOURCES = new Set([
 		'panel',
 		'runtime',
@@ -106,7 +107,7 @@
 		return rows;
 	}
 
-	// Repins so the pinned-view effect lands on the newest line
+	// Re-pin scroll to newest line when switching channels
 	function switchChannel(next: 'server' | 'actions') {
 		if (channel === next) return;
 		channel = next;
@@ -115,7 +116,7 @@
 		expandedId = null;
 	}
 
-	// Health dialog deep links pick the channel and highlight window
+	// Read channel and highlight params from URL
 	$effect(() => {
 		const ch = page.url.searchParams.get('channel');
 		const hl = page.url.searchParams.get('hl');
@@ -143,7 +144,7 @@
 				silentCallOptions
 			);
 			if (initial) {
-				// Deep links inspect history, unpin before rows render
+				// Unpin auto-scroll when jumping to a highlighted event
 				if (highlightMs > 0) autoScroll = false;
 				actions = res.actions;
 			} else if (res.actions.length > 0) {
@@ -152,7 +153,7 @@
 			actionsLoaded = true;
 			if (initial) queueMicrotask(scrollToActionAnchor);
 		} catch {
-			// Poll silently, the toggle shows the empty state
+			// Ignore background action poll errors
 		}
 	}
 
@@ -161,7 +162,7 @@
 		return timestampDate(a.timestamp).getTime() >= highlightMs;
 	}
 
-	// Lands on the highlight line, else pins to newest
+	// Scroll to highlighted action or latest entry
 	function scrollToActionAnchor() {
 		if (!scrollAreaRef) return;
 		const target = scrollAreaRef.querySelector('.action-highlight');
@@ -184,7 +185,7 @@
 		});
 	}
 
-	// Command history navigated with arrow keys
+	// Command history for arrow-key navigation
 	let history: string[] = [];
 	let historyIndex = $state(-1);
 	let draftCommand = '';
@@ -201,7 +202,7 @@
 		if (commandTimeout) clearTimeout(commandTimeout);
 	});
 
-	// Follow the active tab to hold the subscription
+	// Subscribe to WebSocket while console tab is active
 	$effect(() => {
 		if (active) {
 			untrack(() => setupWebSocket());
@@ -212,7 +213,18 @@
 
 	$effect(() => {
 		if (!active) return;
-		return registerRefresh(fetchLogs);
+		return registerRefresh(() => fetchLogs());
+	});
+
+	// Poll logs via RPC when WebSocket is disconnected
+	const FALLBACK_POLL_MS = 3000;
+	$effect(() => {
+		if (!active || streamLive || !canSend) return;
+		untrack(() => fetchLogs(true));
+		const timer = setInterval(() => {
+			if (document.visibilityState === 'visible') fetchLogs(true);
+		}, FALLBACK_POLL_MS);
+		return () => clearInterval(timer);
 	});
 
 	// Swap subscriptions when viewing a different server
@@ -284,7 +296,7 @@
 		cleanupHandlers = [];
 	}
 
-	// Keeps the view pinned on the active channel
+	// Keep scroll pinned to bottom of active channel
 	$effect(() => {
 		const count = channel === 'actions' ? visibleActions.length : logEntries.length;
 		if (count > 0 && autoScroll && scrollAreaRef) {
@@ -317,27 +329,38 @@
 		unseenLines = 0;
 	}
 
-	async function fetchLogs() {
+	let polling = false;
+
+	async function fetchLogs(background = false) {
 		if (loading || commandInFlight) return;
+		if (background && polling) return;
 		if (server.status === ServerStatus.STOPPED) return;
 
-		loading = true;
+		if (background) polling = true;
+		else loading = true;
+		const requestedId = server.id;
 		try {
 			const request = create(GetServerLogsRequestSchema, {
-				id: server.id,
+				id: requestedId,
 				tail: tailLines
 			});
-			const response = await rpcClient.server.getServerLogs(request);
+			// Suppress loading state and errors during background polls
+			const response = await rpcClient.server.getServerLogs(
+				request,
+				background ? silentCallOptions : undefined
+			);
+			// Ignore stale responses after server switch or reconnect
+			if (requestedId !== server.id || (background && streamLive)) return;
 			const logs = response.logs || [];
 			logEntries = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
 		} catch (error) {
-			console.error('Failed to fetch logs:', error);
+			if (!background) console.error('Failed to fetch logs:', error);
 		} finally {
-			loading = false;
+			if (background) polling = false;
+			else loading = false;
 		}
 	}
 
-	// Clears the in flight flag and its fallback timer
 	function clearCommandInFlight() {
 		if (commandTimeout) {
 			clearTimeout(commandTimeout);
@@ -388,7 +411,6 @@
 			});
 	});
 
-	// Command completion state
 	let completionTokens = $state<CommandToken[]>([]);
 	let selectedTokenIndex = $state(0);
 	let showCompletions = $state(false);
@@ -397,7 +419,7 @@
 			? localStorage.getItem('discopanel_completion_enabled') !== 'false'
 			: true
 	);
-	// Command the open or in flight suggestions belong to
+	// Input string matching the pending completion request
 	let pendingCompletionCmd = '';
 	let completionAnswered = false;
 
@@ -429,7 +451,7 @@
 		untrack(() => fetchCompletions(currentCmd));
 	});
 
-	// Applies suggestions only when they answer the current input
+	// Ignore completion results for outdated input
 	function handleCompletionResult(cmd: string, tokens: CommandToken[]) {
 		if (!cmd || cmd !== pendingCompletionCmd) return;
 		completionAnswered = true;
@@ -445,7 +467,7 @@
 			fetchCompletionsViaRpc(cmd);
 			return;
 		}
-		// Falls back to RPC when the socket reply never comes
+		// Fall back to RPC if WebSocket times out
 		setTimeout(() => {
 			if (pendingCompletionCmd === cmd && !completionAnswered) fetchCompletionsViaRpc(cmd);
 		}, 500);
@@ -526,7 +548,7 @@
 
 		commandInFlight = true;
 		if (commandTimeout) clearTimeout(commandTimeout);
-		// Frees the flag if the socket drops mid command
+		// Reset sending state if WebSocket drops mid-command
 		commandTimeout = setTimeout(() => clearCommandInFlight(), 10000);
 		const cmdToSend = command;
 		command = '';
@@ -537,28 +559,32 @@
 		historyIndex = -1;
 		draftCommand = '';
 
-		// Prefer the socket and fall back to rpc
-		if (wsClient.isReady) {
-			wsClient.sendCommand(server.id, cmdToSend);
-		} else {
-			try {
-				const request = create(SendCommandRequestSchema, {
-					id: server.id,
-					command: cmdToSend
-				});
-				const response = await rpcClient.server.sendCommand(request);
-				if (!response.success) {
-					notify.error(response.error || 'Failed to execute command');
-				}
-			} catch (error) {
-				console.error(
-					'Failed to send command: ' + (error instanceof Error ? error.message : 'Unknown error')
-				);
-			} finally {
-				clearCommandInFlight();
-			}
+		// Send via WebSocket or fall back to RPC
+		if (wsClient.isReady && wsClient.sendCommand(server.id, cmdToSend)) {
+			return;
 		}
+		try {
+			const request = create(SendCommandRequestSchema, {
+				id: server.id,
+				command: cmdToSend
+			});
+			const response = await rpcClient.server.sendCommand(request, silentCallOptions);
+			if (!response.success) {
+				notify.error(response.error || 'Failed to execute command');
+			}
+		} catch (error) {
+			notify.error(
+				'Failed to send command: ' + (error instanceof Error ? error.message : 'Unknown error')
+			);
+			// Restore unsent command on failure
+			if (!command) command = cmdToSend;
+		} finally {
+			clearCommandInFlight();
+		}
+		if (!streamLive) fetchLogs(true);
 	}
+
+	let clearConfirmOpen = $state(false);
 
 	async function clearLogs() {
 		try {
@@ -594,7 +620,7 @@
 			uploading = false;
 		}
 		if (!url) return;
-		// Upload worked, copying is only a bonus
+		// Show uploaded link even if clipboard copy fails
 		const copied = await copyToClipboard(url);
 		notify.success(copied ? 'mclo.gs link copied' : 'Logs uploaded, copy this link', {
 			description: url,
@@ -617,7 +643,7 @@
 	}
 
 	function handleTailChange() {
-		// Resubscribe so the socket honors the new tail
+		// Resubscribe WebSocket with updated tail line count
 		if (wsClient.isReady) {
 			wsClient.unsubscribe(server.id);
 			wsClient.subscribe(server.id, tailLines);
@@ -634,7 +660,9 @@
 				? 'Connecting to stream...'
 				: wsConnectionState === 'connected'
 					? 'Authenticating stream...'
-					: 'Stream offline, polling instead'
+					: wsConnectionState === 'unauthorized'
+						? 'Signed out, sign in again for live logs'
+						: 'Stream offline, refreshing every few seconds'
 	);
 </script>
 
@@ -644,7 +672,7 @@
 	<div
 		class="flex shrink-0 flex-col border-b border-terminal-foreground/8 bg-terminal-foreground/4 transition-colors duration-300 sm:h-9.5 sm:flex-row sm:items-stretch sm:gap-3 sm:pr-2 sm:pl-3"
 	>
-		<!-- First toolbar row on phones, inline on desktop -->
+		<!-- Separate toolbar row on mobile -->
 		<div class="flex h-9.5 min-w-0 items-center gap-2 px-3 sm:contents">
 			<div class="flex min-w-0 items-center gap-2 sm:py-2">
 				<span class="relative flex size-2 shrink-0">
@@ -680,7 +708,7 @@
 								: 'bg-terminal-foreground/30'}"
 							class:animate-pulse={streamLive}
 						></span>
-						{streamLive ? 'live' : 'polling'}
+						{streamLive ? 'live' : wsConnectionState === 'unauthorized' ? 'signed out' : 'polling'}
 					</span>
 				</Tooltip.Trigger>
 				<Tooltip.Content>{streamLabel}</Tooltip.Content>
@@ -779,8 +807,9 @@
 								<Button
 									size="icon"
 									variant="ghost"
-									onclick={clearLogs}
+									onclick={() => (clearConfirmOpen = true)}
 									disabled={logEntries.length === 0}
+									aria-label="Clear console"
 									class="size-6.5 text-terminal-foreground/45 hover:bg-terminal-foreground/10 hover:text-terminal-foreground"
 								>
 									<Trash2 class="size-3.5" />
@@ -793,7 +822,7 @@
 			</div>
 		</div>
 
-		<!-- Tab strip gets its own row on phones -->
+		<!-- Separate tab strip row on mobile -->
 		<nav
 			class="flex shrink-0 items-center gap-1 border-t border-terminal-foreground/8 px-3 py-1 sm:order-0 sm:items-end sm:border-t-0 sm:px-0 sm:pt-1.5"
 			role="tablist"
@@ -990,6 +1019,15 @@
 		</Button>
 	</div>
 </div>
+
+<ConfirmDialog
+	bind:open={clearConfirmOpen}
+	title="Clear the console?"
+	description="This wipes the stored console history for {server.name} on the panel, for everyone viewing it. Log files on disk are not affected."
+	confirmLabel="Clear console"
+	destructive
+	onConfirm={clearLogs}
+/>
 
 <style>
 	.log-line {

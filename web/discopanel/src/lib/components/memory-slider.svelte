@@ -37,7 +37,7 @@
 		return Math.round(mb / STEP) * STEP;
 	}
 
-	// Mirrors the backend heap defaults exactly
+	// Match backend default heap sizing
 	function defaultHeap(containerMb: number): { min: number; max: number } {
 		return {
 			min: Math.floor(containerMb / 2),
@@ -51,13 +51,13 @@
 		return memoryMin !== heap.min || memoryMax !== heap.max;
 	}
 
-	// Custom values from the server start unlocked
+	// Start unlocked when server uses custom heap
 	let unlocked = $state(isCustomHeap());
 	let trackEl = $state<HTMLDivElement | null>(null);
 	let trackWidth = $state(0);
 	let dragging = $state<Thumb | null>(null);
 
-	// Falls back to sane range when memory unknown
+	// Default slider max when host memory is unknown
 	let rangeMax = $derived(
 		totalMb > 0 ? totalMb : Math.max(32768, Math.ceil((memory * 2) / 1024) * 1024)
 	);
@@ -65,7 +65,7 @@
 	let occupiedPct = $derived(Math.min((occupiedMb / rangeMax) * 100, 100));
 	let overCommitted = $derived(totalMb > 0 && occupiedMb + memory > totalMb);
 
-	// Heap follows external memory changes, like modpack presets
+	// Sync heap when container memory changes externally
 	$effect(() => {
 		const containerMb = memory;
 		untrack(() => {
@@ -80,7 +80,7 @@
 		});
 	});
 
-	// Fans chips apart so stacked thumbs stay readable
+	// Separate overlapping label chips on the slider
 	let chipX = $derived.by(() => {
 		const w = trackWidth;
 		const half = CHIP_W / 2;
@@ -94,7 +94,7 @@
 		return { min: xs[0], max: xs[1], container: xs[2] };
 	});
 
-	// Keeps link clasp inside the track
+	// Clamp link icon inside slider track
 	let linkX = $derived.by(() => {
 		const mid = ((memoryMin + memory) / 2 / rangeMax) * trackWidth;
 		return Math.min(Math.max(mid, 10), Math.max(trackWidth - 10, 10));
@@ -108,7 +108,7 @@
 	function setContainer(mb: number) {
 		memory = Math.min(Math.max(snap(mb), MIN_CONTAINER), rangeMax);
 		if (unlocked) {
-			// Heap rides along so it always fits the container
+			// Clamp heap limits inside container memory
 			memoryMax = Math.min(memoryMax, memory);
 			memoryMin = Math.min(memoryMin, memoryMax);
 		} else {
@@ -145,7 +145,7 @@
 		return ratio * rangeMax;
 	}
 
-	// Chips drag by delta so nudged chips never jump
+	// Use pointer delta so offset chips drag smoothly
 	function startDrag(thumb: Thumb, jump = true) {
 		return (e: PointerEvent) => {
 			if (disabled) return;

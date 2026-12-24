@@ -70,7 +70,7 @@
 		data-side={side}
 		data-slot="sidebar"
 	>
-		<!-- This is what handles the sidebar gap on desktop -->
+		<!-- Desktop sidebar spacer -->
 		<div
 			data-slot="sidebar-gap"
 			class={cn(
@@ -89,7 +89,7 @@
 				side === 'left'
 					? 'left-0 group-data-[collapsible=offcanvas]:-left-(--sidebar-width)'
 					: 'right-0 group-data-[collapsible=offcanvas]:-right-(--sidebar-width)',
-				// Adjust the padding for floating and inset variants.
+				// Adjust padding for floating and inset variants
 				variant === 'floating' || variant === 'inset'
 					? 'p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4))+2px)]'
 					: 'group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[side=left]:border-r group-data-[side=right]:border-l',

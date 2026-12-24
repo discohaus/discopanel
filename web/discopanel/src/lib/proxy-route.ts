@@ -6,7 +6,6 @@ import {
 import { enumLabel } from '$lib/proto-meta';
 import { formatBytes } from '$lib/utils';
 
-// Human label for a route's serving state
 export function routeStateLabel(route: ProxyRoute): string {
 	switch (route.state) {
 		case ProxyRouteState.STARTING:
@@ -20,7 +19,6 @@ export function routeStateLabel(route: ProxyRoute): string {
 	}
 }
 
-// Badge classes matching the status color tokens
 export function routeStateClass(route: ProxyRoute): string {
 	switch (route.state) {
 		case ProxyRouteState.STARTING:
@@ -34,7 +32,6 @@ export function routeStateClass(route: ProxyRoute): string {
 	}
 }
 
-// Text color token for a route's serving state
 export function routeStateText(route: ProxyRoute): string {
 	switch (route.state) {
 		case ProxyRouteState.STARTING:
@@ -46,7 +43,6 @@ export function routeStateText(route: ProxyRoute): string {
 	}
 }
 
-// Compact live traffic summary for a route row
 export function routeStatsSummary(route: ProxyRoute): string {
 	const parts: string[] = [];
 	if (route.activeConnections > 0n) {

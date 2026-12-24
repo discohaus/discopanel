@@ -6,14 +6,14 @@ import (
 	"io"
 )
 
-// Streaming aes cfb8 state for one direction
+// AES-CFB8 stream cipher state for one direction
 type cfb8 struct {
 	block   cipher.Block
 	iv      []byte
 	decrypt bool
 }
 
-// Builds the cfb8 stream minecraft encrypts with
+// Creates an AES-CFB8 cipher using key as IV
 func newCFB8(key []byte, decrypt bool) (*cfb8, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -24,7 +24,7 @@ func newCFB8(key []byte, decrypt bool) (*cfb8, error) {
 	return &cfb8{block: block, iv: iv, decrypt: decrypt}, nil
 }
 
-// Transforms bytes in place one at a time
+// Encrypts or decrypts bytes one byte at a time
 func (c *cfb8) xor(dst, src []byte) {
 	scratch := make([]byte, c.block.BlockSize())
 	for i := range src {
@@ -41,13 +41,13 @@ func (c *cfb8) xor(dst, src []byte) {
 	}
 }
 
-// Decrypting reader over a wrapped stream
+// Reader that decrypts an underlying stream with AES-CFB8
 type CipherReader struct {
 	r io.Reader
 	c *cfb8
 }
 
-// Wraps a reader with cfb8 decryption
+// Wraps a reader with AES-CFB8 decryption
 func NewCipherReader(r io.Reader, key []byte) (*CipherReader, error) {
 	c, err := newCFB8(key, true)
 	if err != nil {
@@ -64,13 +64,13 @@ func (cr *CipherReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Encrypting writer over a wrapped stream
+// Writer that encrypts an underlying stream with AES-CFB8
 type CipherWriter struct {
 	w io.Writer
 	c *cfb8
 }
 
-// Wraps a writer with cfb8 encryption
+// Wraps a writer with AES-CFB8 encryption
 func NewCipherWriter(w io.Writer, key []byte) (*CipherWriter, error) {
 	c, err := newCFB8(key, false)
 	if err != nil {

@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,13 +33,13 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/discohaus/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Compile-time check that ModuleService implements the interface
 var _ discopanelv1connect.ModuleServiceHandler = (*ModuleService)(nil)
 
-// ModuleService implements the Module service
+// Manages sidecar modules, templates, and runtime overrides
 type ModuleService struct {
 	store            *storage.Store
 	docker           *docker.Client
@@ -76,7 +79,7 @@ func NewModuleService(
 	}
 }
 
-// Copies cached collector usage onto transient module fields
+// Copies cached collector usage onto module response fields
 func (s *ModuleService) applyModuleStats(m *v1.Module) {
 	if s.metricsCollector == nil || m.ContainerId == "" || m.Status != v1.ModuleStatus_MODULE_STATUS_RUNNING {
 		return
@@ -89,7 +92,7 @@ func (s *ModuleService) applyModuleStats(m *v1.Module) {
 	m.MemoryUsage = stats.MemoryUsage
 }
 
-// Looks up the username behind a module's creator id
+// Resolves username for a module creator ID
 func (s *ModuleService) resolveCreatedByUsername(ctx context.Context, userID string) string {
 	if userID == "" {
 		return ""
@@ -101,7 +104,7 @@ func (s *ModuleService) resolveCreatedByUsername(ctx context.Context, userID str
 	return user.Username
 }
 
-// Loads a module or returns the canonical not found error
+// Loads a module or returns a Connect not found error
 func getModule(ctx context.Context, store *storage.Store, id string) (*v1.Module, error) {
 	if id == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("module ID is required"))
@@ -113,7 +116,7 @@ func getModule(ctx context.Context, store *storage.Store, id string) (*v1.Module
 	return module, nil
 }
 
-// Loads a template or returns the canonical not found error
+// Loads a template or returns a Connect not found error
 func getModuleTemplate(ctx context.Context, store *storage.Store, id string) (*v1.ModuleTemplate, error) {
 	if id == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("template ID is required"))
@@ -125,7 +128,7 @@ func getModuleTemplate(ctx context.Context, store *storage.Store, id string) (*v
 	return template, nil
 }
 
-// Fills display fields and strips the nested template
+// Populates module display fields and clears nested template
 func (s *ModuleService) hydrateModule(ctx context.Context, m *v1.Module, server *v1.Server, template *v1.ModuleTemplate) {
 	m.Template = nil
 	if server == nil && m.ServerId != "" {
@@ -159,13 +162,11 @@ func (s *ModuleService) ListModuleTemplates(ctx context.Context, req *connect.Re
 	msg := req.Msg
 	var protoTemplates []*v1.ModuleTemplate
 	for _, t := range templates {
-		// Filter by type if specified
 		if msg.Type != nil && *msg.Type != v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_UNSPECIFIED {
 			if t.Type != *msg.Type {
 				continue
 			}
 		}
-		// Filter by category if specified
 		if msg.Category != nil && *msg.Category != "" && t.Category != *msg.Category {
 			continue
 		}
@@ -197,7 +198,6 @@ func (s *ModuleService) CreateModuleTemplate(ctx context.Context, req *connect.R
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("docker_image is required"))
 	}
 
-	// Check for duplicate name
 	if _, err := s.store.GetModuleTemplateByName(ctx, msg.Name); err == nil {
 		return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("template with this name already exists"))
 	}
@@ -205,10 +205,30 @@ func (s *ModuleService) CreateModuleTemplate(ctx context.Context, req *connect.R
 	if err := module.ValidateConfigFieldDefs(msg.ConfigFields); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if err := module.ValidateHTTPPath(msg.HealthCheckPath); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid health_check_path: %w", err))
+	}
+	if err := module.ValidateHTTPPath(msg.Metadata["status_path"]); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid status_path: %w", err))
+	}
 	if err := validateTemplatePorts(msg.Ports); err != nil {
 		return nil, err
 	}
-	if err := validateBindSources(ctx, s.authManager, s.config.Storage.DataDir, msg.DefaultVolumes); err != nil {
+	if err := validateBindSources(ctx, s.authManager, "", msg.DefaultVolumes, nil); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.DockerImage != "", "docker_image"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.Metadata["module_role"] != "", "module_role metadata"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager,
+		len(msg.DefaultSecurityOpt) > 0 || msg.DefaultCmd != "" || msg.DefaultInitCommand != "" || msg.DefaultUid != "" || msg.DefaultGid != "",
+		"security_opt, command, init_command, uid and gid defaults"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, hasNewExecHook(msg.DefaultHooks, nil), "exec event hooks"); err != nil {
 		return nil, err
 	}
 
@@ -216,7 +236,7 @@ func (s *ModuleService) CreateModuleTemplate(ctx context.Context, req *connect.R
 		Id:                      uuid.New().String(),
 		Name:                    msg.Name,
 		Description:             msg.Description,
-		Type:                    v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_CUSTOM, // User-created templates are always custom
+		Type:                    v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_CUSTOM,
 		DockerImage:             msg.DockerImage,
 		ConfigFields:            msg.ConfigFields,
 		DefaultEnv:              msg.DefaultEnv,
@@ -259,12 +279,11 @@ func (s *ModuleService) UpdateModuleTemplate(ctx context.Context, req *connect.R
 		return nil, err
 	}
 
-	// Don't allow modifying built-in templates' core fields
+	// Prevent modifying built-in templates
 	if template.Type == v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_BUILTIN {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("cannot modify built-in template"))
 	}
 
-	// Update fields if provided
 	if msg.Name != nil {
 		template.Name = *msg.Name
 	}
@@ -272,6 +291,9 @@ func (s *ModuleService) UpdateModuleTemplate(ctx context.Context, req *connect.R
 		template.Description = *msg.Description
 	}
 	if msg.DockerImage != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.DockerImage != template.DockerImage, "docker_image"); err != nil {
+			return nil, err
+		}
 		template.DockerImage = *msg.DockerImage
 	}
 	if len(msg.ConfigFields) > 0 {
@@ -284,12 +306,15 @@ func (s *ModuleService) UpdateModuleTemplate(ctx context.Context, req *connect.R
 		template.DefaultEnv = msg.DefaultEnv
 	}
 	if msg.DefaultVolumes != nil {
-		if err := validateBindSources(ctx, s.authManager, s.config.Storage.DataDir, msg.DefaultVolumes); err != nil {
+		if err := validateBindSources(ctx, s.authManager, "", msg.DefaultVolumes, template.DefaultVolumes); err != nil {
 			return nil, err
 		}
 		template.DefaultVolumes = msg.DefaultVolumes
 	}
 	if msg.HealthCheckPath != nil {
+		if err := module.ValidateHTTPPath(*msg.HealthCheckPath); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid health_check_path: %w", err))
+		}
 		template.HealthCheckPath = *msg.HealthCheckPath
 	}
 	if msg.HealthCheckPort != nil {
@@ -323,24 +348,45 @@ func (s *ModuleService) UpdateModuleTemplate(ctx context.Context, req *connect.R
 		template.SuggestedDependencies = msg.SuggestedDependencies
 	}
 	if len(msg.DefaultHooks) > 0 {
+		if err := requireAdminChange(ctx, s.authManager, hasNewExecHook(msg.DefaultHooks, template.DefaultHooks), "exec event hooks"); err != nil {
+			return nil, err
+		}
 		template.DefaultHooks = msg.DefaultHooks
 	}
 	if len(msg.Metadata) > 0 {
+		if err := module.ValidateHTTPPath(msg.Metadata["status_path"]); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid status_path: %w", err))
+		}
+		if err := requireAdminChange(ctx, s.authManager, msg.Metadata["module_role"] != template.Metadata["module_role"], "module_role metadata"); err != nil {
+			return nil, err
+		}
 		template.Metadata = msg.Metadata
 	}
 	if msg.DefaultCmd != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.DefaultCmd != template.DefaultCmd, "command default"); err != nil {
+			return nil, err
+		}
 		template.DefaultCmd = *msg.DefaultCmd
 	}
 	if len(msg.DefaultAccessUrls) > 0 {
 		template.DefaultAccessUrls = msg.DefaultAccessUrls
 	}
 	if msg.DefaultUid != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.DefaultUid != template.DefaultUid, "uid default"); err != nil {
+			return nil, err
+		}
 		template.DefaultUid = *msg.DefaultUid
 	}
 	if msg.DefaultGid != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.DefaultGid != template.DefaultGid, "gid default"); err != nil {
+			return nil, err
+		}
 		template.DefaultGid = *msg.DefaultGid
 	}
 	if msg.DefaultInitCommand != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.DefaultInitCommand != template.DefaultInitCommand, "init_command default"); err != nil {
+			return nil, err
+		}
 		template.DefaultInitCommand = *msg.DefaultInitCommand
 	}
 	if msg.DefaultInitCommandDelay != nil {
@@ -350,6 +396,9 @@ func (s *ModuleService) UpdateModuleTemplate(ctx context.Context, req *connect.R
 		template.DefaultRestartAfterInit = *msg.DefaultRestartAfterInit
 	}
 	if len(msg.DefaultSecurityOpt) > 0 {
+		if err := requireAdminChange(ctx, s.authManager, !slices.Equal(msg.DefaultSecurityOpt, template.DefaultSecurityOpt), "security_opt default"); err != nil {
+			return nil, err
+		}
 		template.DefaultSecurityOpt = msg.DefaultSecurityOpt
 	}
 
@@ -369,7 +418,7 @@ func (s *ModuleService) DeleteModuleTemplate(ctx context.Context, req *connect.R
 		return nil, err
 	}
 
-	// Don't allow deleting built-in templates
+	// Prevent deleting built-in templates
 	if template.Type == v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_BUILTIN {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("cannot delete built-in template"))
 	}
@@ -421,7 +470,7 @@ func (s *ModuleService) ListModules(ctx context.Context, req *connect.Request[v1
 
 	fullStats := msg.FullStats != nil && *msg.FullStats
 	if fullStats {
-		// Live docker state serves the response, never the row
+		// Query live Docker state instead of stored status
 		var wg sync.WaitGroup
 		for _, m := range modules {
 			if m.ContainerId == "" {
@@ -474,7 +523,7 @@ func (s *ModuleService) GetModule(ctx context.Context, req *connect.Request[v1.G
 		return nil, err
 	}
 
-	// Get actual status from Docker and update if different
+	// Refresh module status from Docker if changed
 	if module.ContainerId != "" {
 		actualStatus, err := s.moduleManager.StatusForModule(ctx, module)
 		if err == nil && actualStatus != module.Status {
@@ -491,7 +540,7 @@ func (s *ModuleService) GetModule(ctx context.Context, req *connect.Request[v1.G
 	}), nil
 }
 
-// Proxied ports make no sense while the proxy is off
+// Rejects proxied module ports while proxy is disabled
 func (s *ModuleService) rejectProxiedPortsWhileDisabled(ports []*v1.NetworkPort) error {
 	if s.proxyManager.Enabled() {
 		return nil
@@ -504,7 +553,7 @@ func (s *ModuleService) rejectProxiedPortsWhileDisabled(ports []*v1.NetworkPort)
 	return nil
 }
 
-// Validates hostname overrides on a port list in place
+// Validates and normalizes hostname overrides on module ports
 func normalizeModulePorts(ports []*v1.NetworkPort, fallbackHostnames []string) error {
 	for _, port := range ports {
 		if port == nil {
@@ -531,7 +580,7 @@ func normalizeModulePorts(ports []*v1.NetworkPort, fallbackHostnames []string) e
 	return nil
 }
 
-// Rejects impossible catch all flags on template ports
+// Rejects invalid catch-all flags on template port definitions
 func validateTemplatePorts(ports []*v1.NetworkPort) error {
 	for _, port := range ports {
 		if port == nil {
@@ -556,35 +605,50 @@ func (s *ModuleService) CreateModule(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("template_id is required"))
 	}
 
-	// Verify server exists
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Verify template exists
 	template, err := getModuleTemplate(ctx, s.store, msg.TemplateId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Global templates run panel wide, never per server
+	// Global templates run panel-wide and cannot attach to servers
 	if template.Global {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this module runs panel wide and cannot attach to a server"))
 	}
 
-	// Cert uploads only land where the template mounts them
+	// Reject certificates when template defines no cert mount path
 	certPem := strings.TrimSpace(msg.CertPem)
 	keyPem := strings.TrimSpace(msg.KeyPem)
 	if err := validateModuleCert(template, certPem, keyPem); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	if err := validateBindSources(ctx, s.authManager, s.config.Storage.DataDir, msg.VolumeOverrides); err != nil {
+	if err := validateBindSources(ctx, s.authManager, server.DataPath, msg.VolumeOverrides, template.DefaultVolumes); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.CmdOverride != "", "command override"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.InitCommand != "" && msg.InitCommand != template.DefaultInitCommand, "init_command"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.Uid != "" && msg.Uid != template.DefaultUid, "uid"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.Gid != "" && msg.Gid != template.DefaultGid, "gid"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, msg.LogDriver != "", "log_driver"); err != nil {
+		return nil, err
+	}
+	if err := requireAdminChange(ctx, s.authManager, hasNewExecHook(msg.EventHooks, template.DefaultHooks), "exec event hooks"); err != nil {
 		return nil, err
 	}
 
-	// Use ports from request, or fall back to template defaults
 	ports := msg.Ports
 	if len(ports) == 0 {
 		ports = template.Ports
@@ -592,7 +656,7 @@ func (s *ModuleService) CreateModule(ctx context.Context, req *connect.Request[v
 
 	moduleID := uuid.New().String()
 
-	// Registry checkout guards every port until the row persists
+	// Reserve module ports until database record is saved
 	netClaim, err := s.preparePorts(ctx, moduleID, ports, server.ProxyHostnames)
 	if err != nil {
 		return nil, err
@@ -631,12 +695,11 @@ func (s *ModuleService) CreateModule(ctx context.Context, req *connect.Request[v
 		LogDriver:             msg.LogDriver,
 	}
 
-	// Manager mints a scoped token at container create
+	// Record creator so manager can mint scoped module tokens
 	if user := auth.GetUserFromContext(ctx); user != nil {
 		module.CreatedByUserId = user.Id
 	}
 
-	// Use template defaults for access URLs if not provided
 	if len(module.AccessUrls) == 0 {
 		module.AccessUrls = template.DefaultAccessUrls
 	}
@@ -645,7 +708,7 @@ func (s *ModuleService) CreateModule(ctx context.Context, req *connect.Request[v
 		if template.DefaultMemory > 0 {
 			module.Memory = template.DefaultMemory
 		} else {
-			module.Memory = 512 // Default 512MB
+			module.Memory = 512
 		}
 	}
 
@@ -678,7 +741,7 @@ func (s *ModuleService) CreateModule(ctx context.Context, req *connect.Request[v
 		}
 	}
 
-	// Deny gate runs before anything persists
+	// Validate module configuration before saving to database
 	if err := s.moduleManager.GateModuleConfig(ctx, module, template); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -688,11 +751,10 @@ func (s *ModuleService) CreateModule(ctx context.Context, req *connect.Request[v
 	}
 	netClaim.Confirm()
 
-	// Reconcile starts any auto created listener sockets
+	// Sync proxy routes and start auto-managed listener sockets
 	syncRoutes(ctx, s.proxyManager, s.log, "after module create")
 	s.rec.Record(ctx, module.ServerId, v1.ServerActionKind_SERVER_ACTION_KIND_MODULE_CREATE, metrics.Attrs{"module": module.Name, "template": template.Name}, "created module %s", module.Name)
 
-	// Create container in background
 	bgCtx := detach(ctx)
 	go func() {
 		if err := s.moduleManager.CreateAndStartModule(bgCtx, module.Id, msg.StartImmediately); err != nil {
@@ -713,7 +775,6 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 		return nil, err
 	}
 
-	// Update fields if provided
 	if msg.Name != nil {
 		module.Name = *msg.Name
 	}
@@ -721,7 +782,13 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 		module.EnvOverrides = msg.EnvOverrides
 	}
 	if msg.VolumeOverrides != nil {
-		if err := validateBindSources(ctx, s.authManager, s.config.Storage.DataDir, msg.VolumeOverrides); err != nil {
+		dataPath := ""
+		if module.ServerId != "" {
+			if server, err := s.store.GetServer(ctx, module.ServerId); err == nil {
+				dataPath = server.DataPath
+			}
+		}
+		if err := validateBindSources(ctx, s.authManager, dataPath, msg.VolumeOverrides, module.VolumeOverrides); err != nil {
 			return nil, err
 		}
 		module.VolumeOverrides = msg.VolumeOverrides
@@ -743,7 +810,7 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 	}
 	var netClaim *proxy.NetClaim
 	if len(msg.Ports) > 0 {
-		// Global modules carry no server hostname context
+		// Global modules have no parent server hostnames
 		var hostnames []string
 		if module.ServerId != "" {
 			server, err := s.store.GetServer(ctx, module.ServerId)
@@ -753,7 +820,7 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 			hostnames = server.ProxyHostnames
 		}
 
-		// Registry checkout guards the new ports until persist
+		// Reserve updated ports until database record is saved
 		claim, err := s.preparePorts(ctx, module.Id, msg.Ports, hostnames)
 		if err != nil {
 			return nil, err
@@ -778,24 +845,39 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 		module.HealthCheckRetries = *msg.HealthCheckRetries
 	}
 	if len(msg.EventHooks) > 0 {
+		if err := requireAdminChange(ctx, s.authManager, hasNewExecHook(msg.EventHooks, module.EventHooks), "exec event hooks"); err != nil {
+			return nil, err
+		}
 		module.EventHooks = msg.EventHooks
 	}
 	if len(msg.Metadata) > 0 {
 		module.Metadata = msg.Metadata
 	}
 	if msg.CmdOverride != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.CmdOverride != module.CmdOverride, "command override"); err != nil {
+			return nil, err
+		}
 		module.CmdOverride = *msg.CmdOverride
 	}
 	if len(msg.AccessUrls) > 0 {
 		module.AccessUrls = msg.AccessUrls
 	}
 	if msg.Uid != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.Uid != module.Uid, "uid"); err != nil {
+			return nil, err
+		}
 		module.Uid = *msg.Uid
 	}
 	if msg.Gid != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.Gid != module.Gid, "gid"); err != nil {
+			return nil, err
+		}
 		module.Gid = *msg.Gid
 	}
 	if msg.InitCommand != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.InitCommand != module.InitCommand, "init_command"); err != nil {
+			return nil, err
+		}
 		module.InitCommand = *msg.InitCommand
 	}
 	if msg.InitCommandDelay != nil {
@@ -805,6 +887,9 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 		module.RestartAfterInit = *msg.RestartAfterInit
 	}
 	if msg.LogDriver != nil {
+		if err := requireAdminChange(ctx, s.authManager, *msg.LogDriver != module.LogDriver, "log_driver"); err != nil {
+			return nil, err
+		}
 		module.LogDriver = *msg.LogDriver
 	}
 
@@ -813,7 +898,7 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 		return nil, err
 	}
 
-	// Cert swaps only land where the template mounts them
+	// Reject certificates when template defines no cert mount path
 	if msg.CertPem != nil || msg.KeyPem != nil {
 		certPem := strings.TrimSpace(msg.GetCertPem())
 		keyPem := strings.TrimSpace(msg.GetKeyPem())
@@ -824,7 +909,7 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 		module.KeyPem = keyPem
 	}
 
-	// Deny gate runs on the fully merged state
+	// Validate merged module configuration before saving to database
 	if err := s.moduleManager.GateModuleConfig(ctx, module, template); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -834,10 +919,10 @@ func (s *ModuleService) UpdateModule(ctx context.Context, req *connect.Request[v
 	}
 	netClaim.Confirm()
 
-	// Reconcile keeps routes matching the saved ports
+	// Sync proxy routes with updated module ports
 	syncRoutes(ctx, s.proxyManager, s.log, "after module update")
 
-	// Config hash decides whether the container must rebuild
+	// Recreate container if configuration hash changed
 	if needsRecreate, err := s.moduleManager.NeedsRecreate(ctx, module.Id); err == nil && needsRecreate {
 		go func() {
 			bgCtx := context.Background()
@@ -860,7 +945,7 @@ func (s *ModuleService) DeleteModule(ctx context.Context, req *connect.Request[v
 	}
 	module, _ := s.store.GetModule(ctx, msg.Id)
 
-	// System modules only ever disable, never delete
+	// Prevent deleting global system modules
 	if module != nil && module.ServerId == "" {
 		if template, terr := s.store.GetModuleTemplate(ctx, module.TemplateId); terr == nil &&
 			template.Type == v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_BUILTIN {
@@ -933,7 +1018,7 @@ func (s *ModuleService) RecreateModule(ctx context.Context, req *connect.Request
 	return connect.NewResponse(&v1.RecreateModuleResponse{Status: status}), nil
 }
 
-// Current stored status for op responses
+// Returns current stored status for module lifecycle responses
 func (s *ModuleService) moduleStatus(ctx context.Context, id string) v1.ModuleStatus {
 	if module, err := s.store.GetModule(ctx, id); err == nil {
 		return module.Status
@@ -941,7 +1026,7 @@ func (s *ModuleService) moduleStatus(ctx context.Context, id string) v1.ModuleSt
 	return v1.ModuleStatus_MODULE_STATUS_UNSPECIFIED
 }
 
-// Runs one lifecycle op and answers with stored status
+// Runs a module lifecycle operation and returns updated status
 func (s *ModuleService) moduleOp(ctx context.Context, id, verb, past string, kind v1.ServerActionKind, run func(context.Context, string) error) (v1.ModuleStatus, error) {
 	module, err := getModule(ctx, s.store, id)
 	if err != nil {
@@ -993,7 +1078,7 @@ func (s *ModuleService) GetNextAvailableModulePort(ctx context.Context, req *con
 		return nil, connect.NewError(connect.CodeResourceExhausted, err)
 	}
 
-	// Registry snapshot backs the client side hints
+	// Fetch used ports snapshot for UI port hints
 	protoUsedPorts, err := usedPortsProto(ctx, s.proxyManager)
 	if err != nil {
 		return nil, err
@@ -1005,7 +1090,7 @@ func (s *ModuleService) GetNextAvailableModulePort(ctx context.Context, req *con
 	}), nil
 }
 
-// Builds the alias context one RPC asked about
+// Builds alias resolution context for module configuration RPCs
 func (s *ModuleService) aliasContext(ctx context.Context, serverID, moduleID *string, withSiblings bool) *alias.Context {
 	aliasCtx := alias.NewContext()
 	aliasCtx.Config = s.config
@@ -1038,7 +1123,7 @@ func (s *ModuleService) aliasContext(ctx context.Context, serverID, moduleID *st
 	return aliasCtx
 }
 
-// GetAvailableAliases returns all available aliases for module/template configuration
+// Returns all available aliases for module and template config
 func (s *ModuleService) GetAvailableAliases(ctx context.Context, req *connect.Request[v1.GetAvailableAliasesRequest]) (*connect.Response[v1.GetAvailableAliasesResponse], error) {
 	aliasCtx := s.aliasContext(ctx, req.Msg.ServerId, req.Msg.ModuleId, false)
 	return connect.NewResponse(&v1.GetAvailableAliasesResponse{
@@ -1046,7 +1131,7 @@ func (s *ModuleService) GetAvailableAliases(ctx context.Context, req *connect.Re
 	}), nil
 }
 
-// Get all aliases with resolved values for ctx
+// Returns available aliases with resolved values for given context
 func (s *ModuleService) GetResolvedAliases(ctx context.Context, req *connect.Request[v1.GetResolvedAliasesRequest]) (*connect.Response[v1.GetResolvedAliasesResponse], error) {
 	aliasCtx := s.aliasContext(ctx, req.Msg.ServerId, req.Msg.ModuleId, true)
 	return connect.NewResponse(&v1.GetResolvedAliasesResponse{Aliases: alias.GetResolvedAliases(aliasCtx)}), nil
@@ -1054,7 +1139,7 @@ func (s *ModuleService) GetResolvedAliases(ctx context.Context, req *connect.Req
 
 // Runtime input prompts
 
-// Wire shape of a module health port prompt
+// JSON payload format for module health port prompts
 type modulePromptWire struct {
 	ID          string `json:"id"`
 	Title       string `json:"title"`
@@ -1068,7 +1153,7 @@ type modulePromptWire struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// Maps sidecar prompt kind onto config field type
+// Maps sidecar prompt kind string to config field type
 func promptKind(kind string) v1.ModuleConfigFieldType {
 	switch kind {
 	case "password":
@@ -1080,7 +1165,17 @@ func promptKind(kind string) v1.ModuleConfigFieldType {
 	}
 }
 
-// Resolves the base URL of a running module's health port
+// Returns an HTTP client that refuses redirects
+func noRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// Resolves base HTTP URL for a module health port
 func (s *ModuleService) moduleHTTPBase(ctx context.Context, module *v1.Module) (string, error) {
 	if module.ContainerId == "" {
 		return "", errors.New("module is not running")
@@ -1100,25 +1195,25 @@ func (s *ModuleService) moduleHTTPBase(ctx context.Context, module *v1.Module) (
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("http://%s:%d", ip, port), nil
+	return "http://" + net.JoinHostPort(ip, strconv.Itoa(int(port))), nil
 }
 
-// Fetches the pending prompt from one module, nil when idle
+// Fetches pending input prompt from a running module
 func (s *ModuleService) fetchModulePrompt(ctx context.Context, module *v1.Module) (*v1.ModulePrompt, error) {
 	base, err := s.moduleHTTPBase(ctx, module)
 	if err != nil {
-		// Not running or no endpoint means nothing pending
+		// Return nil when module is stopped or lacks endpoint
 		return nil, nil
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := noRedirectClient(5 * time.Second)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/prompt", nil)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		// Module may not implement prompts, treat as nothing pending
+		// Treat missing prompt endpoint as no pending prompt
 		return nil, nil
 	}
 	defer resp.Body.Close()
@@ -1183,7 +1278,7 @@ func (s *ModuleService) ListModulePrompts(ctx context.Context, req *connect.Requ
 		if mod.ContainerId == "" {
 			continue
 		}
-		// Only prompt capable templates get probed
+		// Only probe modules whose template supports input prompts
 		template, terr := s.store.GetModuleTemplate(ctx, mod.TemplateId)
 		if terr != nil || template.Metadata["supports_prompts"] != "true" {
 			continue
@@ -1206,12 +1301,12 @@ func (s *ModuleService) ListModulePrompts(ctx context.Context, req *connect.Requ
 	}
 	wg.Wait()
 
-	// Stable order keeps the UI from reshuffling between polls
+	// Sort prompts by module ID for stable UI ordering
 	sort.Slice(pending, func(i, j int) bool { return pending[i].ModuleId < pending[j].ModuleId })
 	return connect.NewResponse(&v1.ListModulePromptsResponse{Prompts: pending}), nil
 }
 
-// Renders one decoded snapshot value as a display string
+// Formats a decoded JSON snapshot value as a string
 func snapshotValue(v any) string {
 	switch val := v.(type) {
 	case nil:
@@ -1232,25 +1327,29 @@ func snapshotValue(v any) string {
 }
 
 func (s *ModuleService) GetModuleStatusSnapshot(ctx context.Context, req *connect.Request[v1.GetModuleStatusSnapshotRequest]) (*connect.Response[v1.GetModuleStatusSnapshotResponse], error) {
-	module, err := getModule(ctx, s.store, req.Msg.Id)
+	mod, err := getModule(ctx, s.store, req.Msg.Id)
 	if err != nil {
 		return nil, err
 	}
 
 	unavailable := connect.NewResponse(&v1.GetModuleStatusSnapshotResponse{Available: false})
 
-	// Only templates declaring a status path get probed
-	template, err := s.store.GetModuleTemplate(ctx, module.TemplateId)
+	// Only probe templates that declare a valid status path
+	template, err := s.store.GetModuleTemplate(ctx, mod.TemplateId)
 	if err != nil || template.Metadata["status_path"] == "" {
 		return unavailable, nil
 	}
-	base, err := s.moduleHTTPBase(ctx, module)
+	statusPath := template.Metadata["status_path"]
+	if err := module.ValidateHTTPPath(statusPath); err != nil {
+		return unavailable, nil
+	}
+	base, err := s.moduleHTTPBase(ctx, mod)
 	if err != nil {
 		return unavailable, nil
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+template.Metadata["status_path"], nil)
+	client := noRedirectClient(5 * time.Second)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+statusPath, nil)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -1263,7 +1362,7 @@ func (s *ModuleService) GetModuleStatusSnapshot(ctx context.Context, req *connec
 		return unavailable, nil
 	}
 
-	// UseNumber keeps SteamID64 sized values exact
+	// Preserve 64-bit integer precision for SteamID64 values
 	decoder := json.NewDecoder(resp.Body)
 	decoder.UseNumber()
 	var wire map[string]any
@@ -1297,7 +1396,7 @@ func (s *ModuleService) AnswerModulePrompt(ctx context.Context, req *connect.Req
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := noRedirectClient(5 * time.Second)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/prompt", bytes.NewReader(body))
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -1318,43 +1417,36 @@ func (s *ModuleService) AnswerModulePrompt(ctx context.Context, req *connect.Req
 	return connect.NewResponse(&v1.AnswerModulePromptResponse{Accepted: true}), nil
 }
 
-// Alias prefixes non admins may bind sources from
-var sanctionedSourceAliases = []string{
-	"{{server.data_path}}",
-	"{{module.data_path}}",
-	"{{config.storage.data_dir}}",
-	"{{config.storage.backup_dir}}",
-	"{{config.storage.temp_dir}}",
-}
-
-// Reports whether rel lexically stays inside its root
+// Reports whether a relative path stays inside its root
 func staysInside(rel string) bool {
 	r := filepath.Clean(rel)
 	return r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
 }
 
-// Rejects bind sources outside panel storage for non admins
-func validateBindSources(ctx context.Context, am *auth.Manager, dataDir string, vols []*v1.VolumeMount) error {
-	// Host browse rights also cover binding anywhere
+// Rejects non-admin bind mounts outside the server directory
+func validateBindSources(ctx context.Context, am *auth.Manager, dataPath string, vols, prev []*v1.VolumeMount) error {
+	// Allow arbitrary bind paths for admins with settings write
 	if am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SETTINGS, optionsv1.ActionType_ACTION_TYPE_UPDATE) {
 		return nil
 	}
-	absData, err := filepath.Abs(dataDir)
-	if err != nil {
-		return connect.NewError(connect.CodeInternal, errors.New("failed to resolve panel storage directory"))
-	}
+	return checkBindSources(dataPath, vols, prev)
+}
+
+// Enforces non-admin bind mount restrictions on changed volumes
+func checkBindSources(dataPath string, vols, prev []*v1.VolumeMount) error {
 	for _, vol := range vols {
-		if vol == nil || vol.Source == "" {
-			continue
-		}
-		// Named volumes carry no host path
-		if vol.Type != "" && vol.Type != "bind" {
+		if vol == nil || vol.Source == "" || storedVolume(vol, prev) {
 			continue
 		}
 		src := vol.Source
+		// Reject named Docker volumes for non-admin users
+		if docker.IsNamedVolume(vol) {
+			return connect.NewError(connect.CodePermissionDenied,
+				fmt.Errorf("named volume %q needs administrator rights", src))
+		}
 		if strings.Contains(src, "{{") {
 			ok := false
-			for _, alias := range sanctionedSourceAliases {
+			for _, alias := range docker.JailedSourceAliases {
 				rest, found := strings.CutPrefix(src, alias)
 				if !found {
 					continue
@@ -1371,15 +1463,104 @@ func validateBindSources(ctx context.Context, am *auth.Manager, dataDir string, 
 			}
 			continue
 		}
-		if !filepath.IsAbs(src) || !files.Within(absData, filepath.Clean(src)) {
+		if dataPath == "" {
 			return connect.NewError(connect.CodePermissionDenied,
-				fmt.Errorf("bind source %q sits outside panel storage and needs administrator rights", src))
+				fmt.Errorf("bind source %q needs administrator rights, use a data path alias instead", src))
+		}
+		absData, err := filepath.Abs(dataPath)
+		if err != nil {
+			return connect.NewError(connect.CodeInternal, errors.New("failed to resolve server directory"))
+		}
+		clean := filepath.Clean(src)
+		inside := filepath.IsAbs(src) && files.Within(absData, clean)
+		// Reject symlinks escaping outside the server data directory
+		if rel, rerr := filepath.Rel(absData, clean); inside && (rerr != nil || files.LinkEscapes(absData, rel)) {
+			inside = false
+		}
+		if !inside {
+			return connect.NewError(connect.CodePermissionDenied,
+				fmt.Errorf("bind source %q sits outside the server directory and needs administrator rights", src))
 		}
 	}
 	return nil
 }
 
-// Rejects cert pairs the template or tls loader cannot take
+// Reports whether an identical volume mount is already stored
+func storedVolume(vol *v1.VolumeMount, prev []*v1.VolumeMount) bool {
+	for _, p := range prev {
+		if proto.Equal(p, vol) {
+			return true
+		}
+	}
+	return false
+}
+
+// Requires admin permission for host-reaching container configuration changes
+func requireAdminChange(ctx context.Context, am *auth.Manager, changed bool, what string) error {
+	if !changed || am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SETTINGS, optionsv1.ActionType_ACTION_TYPE_UPDATE) {
+		return nil
+	}
+	return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%s needs administrator rights", what))
+}
+
+// Reports whether hooks add or change an exec action
+func hasNewExecHook(next, prev []*v1.ModuleEventHook) bool {
+	for _, hook := range next {
+		if hook == nil || hook.Action != v1.ModuleEventAction_MODULE_EVENT_ACTION_EXEC {
+			continue
+		}
+		matched := false
+		for _, old := range prev {
+			if proto.Equal(old, hook) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return true
+		}
+	}
+	return false
+}
+
+// Extracts host-reaching fields from Docker overrides for comparison
+func hostOverrides(o *v1.DockerOverrides) *v1.DockerOverrides {
+	return &v1.DockerOverrides{
+		NetworkMode: o.GetNetworkMode(),
+		CapAdd:      o.GetCapAdd(),
+		Devices:     o.GetDevices(),
+		Privileged:  o.GetPrivileged(),
+		SecurityOpt: o.GetSecurityOpt(),
+		User:        o.GetUser(),
+		Entrypoint:  o.GetEntrypoint(),
+		Command:     o.GetCommand(),
+		LogDriver:   o.GetLogDriver(),
+	}
+}
+
+// Rejects user Docker labels in the reserved discopanel namespace
+func validateOverrideLabels(overrides *v1.DockerOverrides) error {
+	for key := range overrides.GetLabels() {
+		if strings.HasPrefix(key, "discopanel.") {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("docker label keys cannot start with 'discopanel.', namespace reserved for internal management"))
+		}
+	}
+	return nil
+}
+
+// Reports whether two Docker overrides have identical host-reaching fields
+func hostOverridesEqual(a, b *v1.DockerOverrides) bool {
+	return proto.Equal(hostOverrides(a), hostOverrides(b))
+}
+
+// Requires admin permission to change host-reaching Docker overrides
+func validateHostOverrides(ctx context.Context, am *auth.Manager, next, prev *v1.DockerOverrides) error {
+	labelsChanged := !maps.Equal(next.GetLabels(), prev.GetLabels())
+	return requireAdminChange(ctx, am, !hostOverridesEqual(next, prev) || labelsChanged,
+		"privileged, cap_add, devices, security_opt, network_mode, entrypoint, command, user, log_driver and label overrides")
+}
+
+// Validates module TLS certificate pair and template mount support
 func validateModuleCert(template *v1.ModuleTemplate, certPem, keyPem string) error {
 	if certPem == "" && keyPem == "" {
 		return nil
@@ -1396,7 +1577,7 @@ func validateModuleCert(template *v1.ModuleTemplate, certPem, keyPem string) err
 	return nil
 }
 
-// Zero host ports ask the module registry for one
+// Allocates free host ports for zero-valued module port entries
 func (s *ModuleService) allocateModulePorts(ctx context.Context, ports []*v1.NetworkPort) error {
 	allocated := make(map[int]bool)
 	for _, port := range ports {
@@ -1413,7 +1594,7 @@ func (s *ModuleService) allocateModulePorts(ctx context.Context, ports []*v1.Net
 	return nil
 }
 
-// Validates, allocates, and checks out a module's ports
+// Validates, allocates, and reserves ports for a module
 func (s *ModuleService) preparePorts(ctx context.Context, moduleID string, ports []*v1.NetworkPort, serverHostnames []string) (*proxy.NetClaim, error) {
 	if err := s.rejectProxiedPortsWhileDisabled(ports); err != nil {
 		return nil, err
@@ -1421,7 +1602,7 @@ func (s *ModuleService) preparePorts(ctx context.Context, moduleID string, ports
 	if err := s.allocateModulePorts(ctx, ports); err != nil {
 		return nil, err
 	}
-	// Global and bare server names inherit panel names
+	// Global modules and bare servers inherit panel hostnames
 	fallback := s.proxyManager.ModuleFallbackNames(ctx, serverHostnames)
 	if err := normalizeModulePorts(ports, fallback); err != nil {
 		return nil, err

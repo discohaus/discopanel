@@ -48,10 +48,9 @@
 	onMount(() => {
 		if (!browser) return;
 
-		// Don't show if already installed (standalone mode)
 		if (isStandalonePwa()) return;
 
-		// Don't show if user dismissed it previously
+		// Respect previous user dismissal
 		try {
 			if (localStorage.getItem(STORAGE_KEY) === 'true') {
 				return;
@@ -60,13 +59,12 @@
 			console.debug('Failed to read PWA dismiss state:', e);
 		}
 
-		// Detect iOS Safari
 		const ua = window.navigator.userAgent;
 		const isIosDevice = /iPhone|iPad|iPod/.test(ua) && !('MSStream' in window);
 		const isSafari = /Safari/.test(ua) && !/CriOS|FxiOS|EdgiOS/.test(ua);
 		if (isIosDevice && isSafari) {
 			isIos = true;
-			// Small delay for clean page entry
+			// Delay prompt slightly after page load
 			setTimeout(() => {
 				show = true;
 			}, 1500);

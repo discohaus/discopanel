@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Represents an active upload session
+// Active chunked or streamed upload session
 type UploadSession struct {
 	ID             string
 	Filename       string
@@ -33,7 +33,6 @@ func (s *UploadSession) expiry() time.Time {
 	return s.ExpiresAt
 }
 
-// Closes the temp file handle if still open
 func (s *UploadSession) closeFile() {
 	s.mu.Lock()
 	if s.file != nil {
@@ -43,7 +42,7 @@ func (s *UploadSession) closeFile() {
 	s.mu.Unlock()
 }
 
-// Handles upload sessions
+// Manages active upload sessions and temporary files
 type UploadManager struct {
 	store         *store[*UploadSession]
 	tempDir       string
@@ -52,7 +51,6 @@ type UploadManager struct {
 	log           *logger.Logger
 }
 
-// Creates a new upload manager
 func NewUploadManager(tempDir string, sessionTTL time.Duration, maxUploadSize int64, log *logger.Logger) *UploadManager {
 	if err := os.MkdirAll(tempDir, 0755); err != nil {
 		log.Error("Failed to create upload temp directory: %v", err)
@@ -71,7 +69,6 @@ func NewUploadManager(tempDir string, sessionTTL time.Duration, maxUploadSize in
 	}
 }
 
-// Creates a new upload session
 func (m *UploadManager) InitSession(filename string, totalSize int64, chunkSize int32) (*UploadSession, error) {
 	if m.maxUploadSize > 0 && totalSize > m.maxUploadSize {
 		return nil, ErrFileTooLarge
@@ -113,7 +110,6 @@ func (m *UploadManager) InitSession(filename string, totalSize int64, chunkSize 
 	return session, nil
 }
 
-// Retrieves a session by ID
 func (m *UploadManager) GetSession(id string) (*UploadSession, error) {
 	session, ok := m.store.get(id)
 	if !ok {
@@ -126,7 +122,7 @@ func (m *UploadManager) GetSession(id string) (*UploadSession, error) {
 	return session, nil
 }
 
-// Writes a chunk to the session's temp file
+// Writes an indexed chunk to the session temp file
 func (m *UploadManager) WriteChunk(sessionID string, chunkIndex int32, data []byte) (completed bool, err error) {
 	session, err := m.GetSession(sessionID)
 	if err != nil {
@@ -142,7 +138,7 @@ func (m *UploadManager) WriteChunk(sessionID string, chunkIndex int32, data []by
 	if chunkIndex < 0 || chunkIndex >= session.TotalChunks {
 		return false, ErrInvalidChunk
 	}
-	// Every chunk except the last must fill its slot exactly
+	// Non-final chunks must match the configured chunk size
 	expected := int64(session.ChunkSize)
 	if chunkIndex == session.TotalChunks-1 {
 		expected = session.TotalSize - int64(session.ChunkSize)*int64(session.TotalChunks-1)
@@ -150,7 +146,7 @@ func (m *UploadManager) WriteChunk(sessionID string, chunkIndex int32, data []by
 	if int64(len(data)) != expected {
 		return false, ErrInvalidChunk
 	}
-	// Re-upload of the same chunk is idempotent
+	// Ignore duplicate uploads of already received chunks
 	if session.ReceivedChunks[chunkIndex] {
 		return session.Completed, nil
 	}
@@ -170,7 +166,7 @@ func (m *UploadManager) WriteChunk(sessionID string, chunkIndex int32, data []by
 	return session.Completed, nil
 }
 
-// Syncs and closes a completed session's file, lock held
+// Syncs and closes completed session file while holding mu
 func (m *UploadManager) finishFile(session *UploadSession, sessionID string) {
 	if err := session.file.Sync(); err != nil {
 		m.log.Error("Failed to sync file for session %s: %v", sessionID, err)
@@ -211,7 +207,7 @@ func (m *UploadManager) WriteStream(sessionID string, r io.Reader, offset int64)
 	for {
 		n, readErr := r.Read(buf)
 		if n > 0 {
-			// Writes past the declared size are rejected
+			// Reject writes extending past declared TotalSize
 			if pos+int64(n) > session.TotalSize {
 				return pos - offset, false, ErrFileTooLarge
 			}
@@ -241,7 +237,7 @@ func (m *UploadManager) WriteStream(sessionID string, r io.Reader, offset int64)
 	return pos - offset, session.Completed, nil
 }
 
-// Lists chunk indices that haven't been received
+// Returns chunk indices not yet received for a session
 func (m *UploadManager) GetMissingChunks(sessionID string) ([]int32, error) {
 	session, err := m.GetSession(sessionID)
 	if err != nil {
@@ -276,7 +272,6 @@ func (m *UploadManager) GetTempPath(sessionID string) (string, string, error) {
 	return session.TempPath, session.Filename, nil
 }
 
-// Returns the status of a session
 func (m *UploadManager) GetSessionStatus(sessionID string) (bytesReceived int64, totalBytes int64, chunksReceived int32, totalChunks int32, completed bool, tempPath string, err error) {
 	session, err := m.GetSession(sessionID)
 	if err != nil {
@@ -293,7 +288,7 @@ func (m *UploadManager) GetSessionStatus(sessionID string) (bytesReceived int64,
 	return session.BytesReceived, session.TotalSize, int32(len(session.ReceivedChunks)), session.TotalChunks, session.Completed, tempPathResult, nil
 }
 
-// Cancels an upload session and cleans up
+// Cancels an upload session and removes its temp file
 func (m *UploadManager) Cancel(sessionID string) error {
 	session, ok := m.store.take(sessionID)
 	if !ok {
@@ -307,7 +302,7 @@ func (m *UploadManager) Cancel(sessionID string) error {
 	return nil
 }
 
-// Removes session only, caller already moved the temp file
+// Removes session state after caller moves the temp file
 func (m *UploadManager) CleanupSession(sessionID string) error {
 	session, ok := m.store.take(sessionID)
 	if !ok {
@@ -318,12 +313,11 @@ func (m *UploadManager) CleanupSession(sessionID string) error {
 	return nil
 }
 
-// Stops the manager and cleans up all sessions
 func (m *UploadManager) Stop() {
 	m.store.stop()
 }
 
-// Removes potentially dangerous characters from filename
+// Strips non-alphanumeric characters from uploaded filenames
 func sanitizeFilename(filename string) string {
 	result := make([]byte, 0, len(filename))
 	for i := 0; i < len(filename); i++ {

@@ -26,7 +26,7 @@
 	let selectedPath = $state('');
 	let expanded = new SvelteSet<string>();
 
-	// Resets picker each time dialog opens
+	// Reset selected destination when dialog opens
 	$effect(() => {
 		if (open) {
 			selectedPath = '';

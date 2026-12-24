@@ -1,4 +1,4 @@
-// Package mcproto implements the Minecraft handshake wire codec
+// Implements the Minecraft handshake wire protocol
 package mcproto
 
 import (
@@ -12,13 +12,13 @@ import (
 	"unicode/utf16"
 )
 
-// Bounds handshake size, generous for modded Forge FML data
+// Maximum handshake length including modded Forge FML metadata
 const MaxHandshakeLength = 2048
 
 // First byte of a legacy pre-1.7 server list ping
 const LegacyPingByte = 0xFE
 
-// Reads and writes Minecraft's variable-length integers
+// Minecraft variable-length 32-bit integer
 type VarInt int32
 
 // Reads a variable-length integer from the reader
@@ -48,7 +48,7 @@ func ReadVarInt(r io.Reader) (VarInt, error) {
 	return VarInt(value), nil
 }
 
-// Reads one byte, using ByteReader fast path if available
+// Reads one byte using ByteReader when available
 func readByte(r io.Reader) (byte, error) {
 	if br, ok := r.(io.ByteReader); ok {
 		return br.ReadByte()
@@ -60,7 +60,7 @@ func readByte(r io.Reader) (byte, error) {
 	return buf[0], nil
 }
 
-// Writes a variable-length integer, unsigned shift handles negatives
+// Encodes a VarInt using unsigned shifts for negatives
 func WriteVarInt(w io.Writer, value VarInt) error {
 	v := uint32(value)
 	for {
@@ -76,7 +76,7 @@ func WriteVarInt(w io.Writer, value VarInt) error {
 	}
 }
 
-// Returns encoded length, unsigned shift handles negatives
+// Returns encoded VarInt byte length
 func (v VarInt) Len() int {
 	value := uint32(v)
 	length := 0
@@ -97,12 +97,12 @@ const (
 	NextStateTransfer = 3
 )
 
-// Represents the initial handshake packet from a client
+// Initial handshake packet sent by a client
 type HandshakePacket struct {
 	ProtocolVersion VarInt
 	ServerAddress   string
 	ServerPort      uint16
-	NextState       VarInt // 1 status, 2 login, 3 transfer
+	NextState       VarInt
 }
 
 // Reads a handshake packet from the connection
@@ -203,7 +203,7 @@ func WriteFramed(w io.Writer, data []byte) error {
 	return err
 }
 
-// Pulls the hostname out of a 1.6 ping payload
+// Extracts hostname from a 1.6 legacy ping packet
 func LegacyPingHostname(raw []byte) (string, bool) {
 	if len(raw) < 3 || raw[0] != LegacyPingByte || raw[1] != 0x01 || raw[2] != 0xFA {
 		return "", false
@@ -238,7 +238,7 @@ func decodeUTF16BE(b []byte) string {
 	return string(utf16.Decode(units))
 }
 
-// Sends the pre-1.7 kick packet carrying status fields
+// Writes a pre-1.7 legacy status kick packet
 func WriteLegacyKick(w io.Writer, modern bool, motd, version string, maxPlayers int) error {
 	var payload string
 	if modern {
@@ -258,7 +258,7 @@ func WriteLegacyKick(w io.Writer, modern bool, motd, version string, maxPlayers 
 	return err
 }
 
-// Sends a login disconnect with a chat-component reason
+// Writes a login disconnect packet with text reason
 func WriteLoginDisconnect(w io.Writer, message string) error {
 	reason, err := json.Marshal(map[string]string{"text": message})
 	if err != nil {
@@ -267,7 +267,7 @@ func WriteLoginDisconnect(w io.Writer, message string) error {
 	return WriteLoginDisconnectJSON(w, reason)
 }
 
-// Sends a login disconnect with prebuilt reason json
+// Writes a login disconnect packet with raw JSON reason
 func WriteLoginDisconnectJSON(w io.Writer, reason []byte) error {
 	var payload bytes.Buffer
 	if err := WriteVarInt(&payload, 0x00); err != nil {

@@ -1,4 +1,4 @@
-// Host the browser actually reached the panel on
+// Returns the hostname used to access the panel
 export function panelHost(): string {
 	return window.location.hostname;
 }

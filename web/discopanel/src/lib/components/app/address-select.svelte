@@ -11,7 +11,7 @@
 	}: {
 		addresses?: string[];
 		label?: string;
-		// Renders values as openers for full urls
+		// Render addresses as clickable links
 		link?: boolean;
 	} = $props();
 
@@ -20,10 +20,10 @@
 	let menu = $state<HTMLDivElement | null>(null);
 	let pos = $state({ top: 0, left: 0, width: 0 });
 
-	// Any address works alike, sets arrive in canonical order
+	// Addresses arrive in priority order
 	let first = $derived(addresses[0] ?? '');
 
-	// Floating list anchors under the row, never reflows
+	// Position dropdown under row without triggering layout reflow
 	function place() {
 		if (!wrap) return;
 		const rect = wrap.getBoundingClientRect();

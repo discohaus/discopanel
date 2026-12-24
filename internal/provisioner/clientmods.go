@@ -6,7 +6,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/minecraft"
 )
 
-// Known client mods by slug or jar stem, itzg seeded
+// Known client-only mod slugs and jar name stems
 var clientOnlyMods = []string{
 	"advancement-plaques",
 	"ambience-music-mod",
@@ -208,7 +208,7 @@ var clientOnlyMods = []string{
 	"zume",
 }
 
-// Normalized keys the known list folds to
+// Normalized lookup keys for known client-only mods
 var clientOnlyKeys = func() map[string]bool {
 	keys := make(map[string]bool, len(clientOnlyMods))
 	for _, name := range clientOnlyMods {
@@ -217,7 +217,7 @@ var clientOnlyKeys = func() map[string]bool {
 	return keys
 }()
 
-// Tokens that name a platform rather than the mod
+// Loader and platform tokens stripped during name normalization
 var clientNoiseTokens = func() map[string]bool {
 	noise := map[string]bool{"mc": true}
 	for _, name := range minecraft.PackLoaderNames() {
@@ -226,12 +226,12 @@ var clientNoiseTokens = func() map[string]bool {
 	return noise
 }()
 
-// Reports whether a slug or jar names a client mod
+// Reports whether a name matches a known client mod
 func knownClientMod(name string) bool {
 	return clientOnlyKeys[clientModKey(name)]
 }
 
-// Folds a name to a platform and version free key
+// Normalizes mod name stripping loader and version tokens
 func clientModKey(name string) string {
 	name = strings.TrimSuffix(strings.ToLower(name), ".jar")
 	var b strings.Builder
@@ -249,7 +249,7 @@ func clientModKey(name string) string {
 	return b.String()
 }
 
-// Reports whether a token starts the version tail
+// Reports whether a token looks like a version number
 func versionToken(tok string) bool {
 	for _, prefix := range []string{"mc", "v", ""} {
 		rest, ok := strings.CutPrefix(tok, prefix)

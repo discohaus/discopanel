@@ -1,4 +1,4 @@
-// Lets a sidecar module ask the user for input
+// HTTP prompt broker for sidecar module user input
 package moduleprompt
 
 import (
@@ -10,20 +10,20 @@ import (
 	"time"
 )
 
-// Widget kinds a prompt can request
+// Supported prompt input widget types
 const (
 	KindText     = "text"
 	KindPassword = "password"
 	KindSelect   = "select"
 )
 
-// One choice for a select prompt
+// Selectable choice for a select prompt
 type Option struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
 }
 
-// One piece of input the module waits on
+// Interactive prompt waiting for a user response
 type Prompt struct {
 	ID          string    `json:"id"`
 	Title       string    `json:"title"`
@@ -44,17 +44,16 @@ type Broker struct {
 	answer  chan string
 }
 
-// Builds an empty broker
 func New() *Broker {
 	return &Broker{}
 }
 
-// Wires the prompt endpoint onto a mux
+// Registers the /prompt HTTP handler on mux
 func (b *Broker) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/prompt", b.handle)
 }
 
-// Publishes a prompt and blocks for the answer
+// Publishes a prompt and waits for a response
 func (b *Broker) Ask(ctx context.Context, p Prompt) (string, error) {
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = time.Now()
@@ -62,7 +61,7 @@ func (b *Broker) Ask(ctx context.Context, p Prompt) (string, error) {
 	answer := make(chan string, 1)
 
 	b.mu.Lock()
-	// A new prompt cancels whoever was waiting before
+	// Supersede any existing waiter before publishing the new prompt
 	if b.answer != nil {
 		close(b.answer)
 	}
@@ -82,14 +81,14 @@ func (b *Broker) Ask(ctx context.Context, p Prompt) (string, error) {
 	}
 }
 
-// Returns the current prompt or nil
+// Returns the currently pending prompt if any
 func (b *Broker) Pending() *Prompt {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.pending
 }
 
-// Drops the pending prompt when still current
+// Clears the pending prompt if it matches answer
 func (b *Broker) clear(answer chan string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -110,7 +109,7 @@ func (b *Broker) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Returns the pending prompt or 204 when idle
+// Serves the pending prompt JSON or 204 when idle
 func (b *Broker) servePending(w http.ResponseWriter) {
 	b.mu.Lock()
 	p := b.pending

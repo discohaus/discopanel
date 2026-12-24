@@ -7,10 +7,10 @@ import (
 	"math"
 )
 
-// Guards hostile nesting depth
+// Maximum allowed NBT nesting depth
 const maxNBTDepth = 64
 
-// Reads one nameless network nbt value
+// Reads a nameless network NBT value
 func ReadNetworkNBT(r io.Reader) (any, error) {
 	var t [1]byte
 	if _, err := io.ReadFull(r, t[:]); err != nil {
@@ -22,7 +22,7 @@ func ReadNetworkNBT(r io.Reader) (any, error) {
 	return readNBTPayload(r, t[0], 0)
 }
 
-// Reads one payload for a known tag type
+// Reads an NBT payload for a known tag type
 func readNBTPayload(r io.Reader, tagType byte, depth int) (any, error) {
 	if depth > maxNBTDepth {
 		return nil, fmt.Errorf("nbt too deep")
@@ -145,7 +145,7 @@ func readNBTPayload(r io.Reader, tagType byte, depth int) (any, error) {
 	}
 }
 
-// Reads a short prefixed nbt string
+// Reads a uint16 length-prefixed NBT string
 func readNBTString(r io.Reader) (string, error) {
 	var length uint16
 	if err := binary.Read(r, binary.BigEndian, &length); err != nil {
@@ -158,7 +158,7 @@ func readNBTString(r io.Reader) (string, error) {
 	return string(buf), nil
 }
 
-// Plain text pulled out of a component value
+// Extracts plain text from a decoded chat component
 func ComponentText(v any) string {
 	switch t := v.(type) {
 	case string:

@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,22 +38,21 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// Compile-time check that SupportService implements the interface
 var _ discopanelv1connect.SupportServiceHandler = (*SupportService)(nil)
 
-// Largest slice read from the tail of the app log
+// Max bytes read from the tail of the application log
 const maxAppLogTailBytes = 1 << 20
 
-// Reports younger than this ride along instead of rerunning
+// Reuse diagnostic reports newer than this in support bundles
 const bundleDiagnosticsMaxAge = time.Minute
 
-// Bounds one bundle job from start to finish
+// Overall timeout for building or uploading a support bundle
 const bundleJobTimeout = 15 * time.Minute
 
-// Finished jobs stay pollable and downloadable this long
+// How long completed support bundles remain available for download
 const bundleRetention = time.Hour
 
-// One bundle build tracked from request through download or upload
+// Tracks an async support bundle build or upload job
 type bundleJob struct {
 	state       v1.SupportBundleState
 	message     string
@@ -63,7 +63,7 @@ type bundleJob struct {
 	referenceID string
 }
 
-// Snapshot for the poll rpc, caller holds the registry lock
+// Builds poll response while caller holds bundlesMu lock
 func (j *bundleJob) response() *v1.GetSupportBundleResponse {
 	return &v1.GetSupportBundleResponse{
 		State:       j.state,
@@ -76,7 +76,7 @@ func (j *bundleJob) response() *v1.GetSupportBundleResponse {
 	}
 }
 
-// Archive written by buildBundle
+// Completed support bundle archive metadata
 type builtBundle struct {
 	filename    string
 	size        int64
@@ -84,7 +84,7 @@ type builtBundle struct {
 	diagnostics *v1.DiagnosticReport
 }
 
-// Implements the Support service
+// Handles diagnostics, telemetry settings, and support bundle generation
 type SupportService struct {
 	store     *storage.Store
 	docker    *docker.Client
@@ -112,7 +112,7 @@ func NewSupportService(store *storage.Store, docker *docker.Client, config *conf
 	}
 }
 
-// Bundle archives live in the temp dir under their filename
+// Returns temp file path for a bundle archive filename
 func (s *SupportService) bundlePath(filename string) string {
 	return filepath.Join(s.config.Storage.TempDir, filename)
 }
@@ -122,7 +122,7 @@ func (s *SupportService) buildBundle(ctx context.Context, includeLogs, includeCo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Scratch space for the scrubbed database copy
+	// Temp directory for scrubbed database snapshot copy
 	tempDir, err := os.MkdirTemp(s.config.Storage.TempDir, "support-bundle-")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp directory: %w", err)
@@ -171,7 +171,7 @@ func (s *SupportService) buildBundle(ctx context.Context, includeLogs, includeCo
 		}
 	}
 
-	// Every bundle carries a fresh diagnostics pass
+	// Include a recent or fresh diagnostics report in every bundle
 	report, err := s.diag.Fresh(ctx, bundleDiagnosticsMaxAge, diagnostics.TriggerBundle)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -182,7 +182,7 @@ func (s *SupportService) buildBundle(ctx context.Context, includeLogs, includeCo
 		s.log.Warn("Continuing without diagnostics files: %v", err)
 	}
 
-	// Close writers to flush all data
+	// Flush gzip and tar writers before statting archive
 	tarWriter.Close()
 	gzipWriter.Close()
 	bundleFile.Close()
@@ -201,7 +201,7 @@ func (s *SupportService) buildBundle(ctx context.Context, includeLogs, includeCo
 	}, nil
 }
 
-// Writes the report as json and readable text
+// Writes diagnostics report as JSON and plain text into tar
 func addDiagnosticsToBundle(tw *tar.Writer, report *v1.DiagnosticReport) error {
 	raw, err := protojson.MarshalOptions{Multiline: true, Indent: "  "}.Marshal(report)
 	if err != nil {
@@ -213,7 +213,7 @@ func addDiagnosticsToBundle(tw *tar.Writer, report *v1.DiagnosticReport) error {
 	return addBytesToTar(tw, "diagnostics/report.txt", []byte(diagnostics.RenderText(report)))
 }
 
-// Adds an in memory file to the tar archive
+// Writes an in-memory byte slice as a tar entry
 func addBytesToTar(tw *tar.Writer, destPath string, content []byte) error {
 	header := &tar.Header{
 		Name:    destPath,
@@ -228,21 +228,21 @@ func addBytesToTar(tw *tar.Writer, destPath string, content []byte) error {
 	return err
 }
 
-// Runs every diagnostic check on demand
+// Triggers an asynchronous diagnostic run on demand
 func (s *SupportService) RunDiagnostics(ctx context.Context, req *connect.Request[v1.RunDiagnosticsRequest]) (*connect.Response[v1.RunDiagnosticsResponse], error) {
-	// Browser requests never wait on probe containers
+	// Run asynchronously so HTTP requests do not block on probes
 	s.diag.Launch(diagnostics.TriggerManual)
 	_, running := s.diag.Last()
 	return connect.NewResponse(&v1.RunDiagnosticsResponse{Running: running}), nil
 }
 
-// Returns the newest report and whether a run is active
+// Returns latest diagnostics report and whether a run is active
 func (s *SupportService) GetDiagnostics(ctx context.Context, req *connect.Request[v1.GetDiagnosticsRequest]) (*connect.Response[v1.GetDiagnosticsResponse], error) {
 	report, running := s.diag.Last()
 	return connect.NewResponse(&v1.GetDiagnosticsResponse{Report: report, Running: running}), nil
 }
 
-// Heartbeat state as the ui shows it
+// Formats telemetry settings for API responses
 func (s *SupportService) telemetrySettings() *v1.GetTelemetrySettingsResponse {
 	res := &v1.GetTelemetrySettingsResponse{
 		Enabled:        s.beat.Enabled(),
@@ -259,12 +259,12 @@ func (s *SupportService) telemetrySettings() *v1.GetTelemetrySettingsResponse {
 	return res
 }
 
-// Returns whether the heartbeat is on and when it last landed
+// Returns whether telemetry heartbeat is enabled and last sent time
 func (s *SupportService) GetTelemetrySettings(ctx context.Context, req *connect.Request[v1.GetTelemetrySettingsRequest]) (*connect.Response[v1.GetTelemetrySettingsResponse], error) {
 	return connect.NewResponse(s.telemetrySettings()), nil
 }
 
-// Turns the heartbeat on or off, hosted panels refuse
+// Enables or disables telemetry heartbeat unless panel is hosted
 func (s *SupportService) UpdateTelemetrySettings(ctx context.Context, req *connect.Request[v1.UpdateTelemetrySettingsRequest]) (*connect.Response[v1.UpdateTelemetrySettingsResponse], error) {
 	if err := s.beat.SetEnabled(ctx, req.Msg.Enabled); err != nil {
 		if errors.Is(err, telemetry.ErrManaged) || errors.Is(err, telemetry.ErrConfigDisabled) {
@@ -276,12 +276,12 @@ func (s *SupportService) UpdateTelemetrySettings(ctx context.Context, req *conne
 	return connect.NewResponse(&v1.UpdateTelemetrySettingsResponse{Settings: s.telemetrySettings()}), nil
 }
 
-// Returns the cached release comparison
+// Returns cached release version comparison
 func (s *SupportService) GetVersionStatus(ctx context.Context, req *connect.Request[v1.GetVersionStatusRequest]) (*connect.Response[v1.GetVersionStatusResponse], error) {
 	return connect.NewResponse(s.diag.VersionStatus(ctx)), nil
 }
 
-// Generates a support bundle
+// Starts an async job to generate a downloadable support bundle
 func (s *SupportService) GenerateSupportBundle(ctx context.Context, req *connect.Request[v1.GenerateSupportBundleRequest]) (*connect.Response[v1.GenerateSupportBundleResponse], error) {
 	msg := req.Msg
 	s.log.Info("Generating support bundle (logs=%v, configs=%v, system=%v)", msg.IncludeLogs, msg.IncludeConfigs, msg.IncludeSystemInfo)
@@ -297,7 +297,7 @@ func (s *SupportService) GenerateSupportBundle(ctx context.Context, req *connect
 	return connect.NewResponse(&v1.GenerateSupportBundleResponse{BundleId: id}), nil
 }
 
-// Registers a job and runs it detached from the request
+// Registers and launches an async support bundle job
 func (s *SupportService) startBundleJob(ctx context.Context, run func(ctx context.Context) (*builtBundle, string, error)) string {
 	id := uuid.New().String()
 	job := &bundleJob{state: v1.SupportBundleState_SUPPORT_BUNDLE_STATE_RUNNING}
@@ -305,7 +305,7 @@ func (s *SupportService) startBundleJob(ctx context.Context, run func(ctx contex
 	s.bundles[id] = job
 	s.bundlesMu.Unlock()
 
-	// Browser disconnects must not stop the build or upload
+	// Detach context so client disconnect does not cancel job
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bundleJobTimeout)
 	go func() {
 		defer cancel()
@@ -332,7 +332,7 @@ func (s *SupportService) startBundleJob(ctx context.Context, run func(ctx contex
 	return id
 }
 
-// Reports a bundle job's state and result
+// Returns status and result for a support bundle job
 func (s *SupportService) GetSupportBundle(ctx context.Context, req *connect.Request[v1.GetSupportBundleRequest]) (*connect.Response[v1.GetSupportBundleResponse], error) {
 	s.bundlesMu.Lock()
 	job, exists := s.bundles[req.Msg.BundleId]
@@ -347,7 +347,7 @@ func (s *SupportService) GetSupportBundle(ctx context.Context, req *connect.Requ
 	return connect.NewResponse(res), nil
 }
 
-// Hands a ready support bundle to a download session
+// Creates a download session for a completed support bundle
 func (s *SupportService) DownloadSupportBundle(ctx context.Context, req *connect.Request[v1.DownloadSupportBundleRequest]) (*connect.Response[v1.DownloadSupportBundleResponse], error) {
 	s.bundlesMu.Lock()
 	job, exists := s.bundles[req.Msg.BundleId]
@@ -374,7 +374,7 @@ func (s *SupportService) DownloadSupportBundle(ctx context.Context, req *connect
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to read bundle"))
 	}
 
-	// Claims the archive so the session alone deletes it
+	// Transfer file ownership to download session for cleanup
 	s.bundlesMu.Lock()
 	claimed := s.bundles[req.Msg.BundleId] == job
 	if claimed {
@@ -393,7 +393,7 @@ func (s *SupportService) DownloadSupportBundle(ctx context.Context, req *connect
 	}), nil
 }
 
-// Starts a build and upload job for the hub
+// Starts an async job to build and upload bundle
 func (s *SupportService) UploadSupportBundle(ctx context.Context, req *connect.Request[v1.UploadSupportBundleRequest]) (*connect.Response[v1.UploadSupportBundleResponse], error) {
 	msg := req.Msg
 	s.log.Info("Generating support bundle for upload (logs=%v, configs=%v, system=%v)", msg.IncludeLogs, msg.IncludeConfigs, msg.IncludeSystemInfo)
@@ -404,7 +404,7 @@ func (s *SupportService) UploadSupportBundle(ctx context.Context, req *connect.R
 			s.log.Error("Failed to build support bundle: %v", err)
 			return nil, "", fmt.Errorf("failed to create support bundle: %w", err)
 		}
-		// Upload jobs never offer a download, the archive goes away
+		// Remove temporary archive after upload since it is not downloaded
 		path := s.bundlePath(built.filename)
 		built.filename = ""
 		defer os.Remove(path)
@@ -420,7 +420,7 @@ func (s *SupportService) UploadSupportBundle(ctx context.Context, req *connect.R
 	return connect.NewResponse(&v1.UploadSupportBundleResponse{BundleId: id}), nil
 }
 
-// Writer whose destination swaps between form parts
+// Writer wrapper allowing destination swap mid-multipart stream
 type switchWriter struct {
 	w io.Writer
 }
@@ -436,35 +436,31 @@ func (s *SupportService) uploadBundleToServer(ctx context.Context, bundlePath, f
 	}
 	supportURL := s.getUploadSupportUrl()
 
-	// Open the bundle file
 	file, err := os.Open(bundlePath)
 	if err != nil {
 		return "", fmt.Errorf("failed to open bundle file: %w", err)
 	}
 	defer file.Close()
 
-	// Get file info
 	fileInfo, err := file.Stat()
 	if err != nil {
 		return "", fmt.Errorf("failed to stat bundle file: %w", err)
 	}
 
-	// Form bytes before and after the archive stay small
+	// Capture multipart framing before and after the streamed file
 	var head, tail bytes.Buffer
 	sink := &switchWriter{w: &head}
 	writer := multipart.NewWriter(sink)
 
-	// Add file field, the archive itself streams from disk
+	// Switch to tail buffer so archive streams directly from disk
 	if _, err := writer.CreateFormFile("bundle", fileName); err != nil {
 		return "", fmt.Errorf("failed to create form file: %w", err)
 	}
 	sink.w = &tail
 
-	// Add metadata fields
 	writer.WriteField("timestamp", time.Now().Format(time.RFC3339))
 	writer.WriteField("size", fmt.Sprintf("%d", fileInfo.Size()))
 
-	// Add user-provided contact and issue information
 	if userInfo != nil {
 		if userInfo.DiscordUsername != "" {
 			writer.WriteField("discord_username", userInfo.DiscordUsername)
@@ -483,12 +479,11 @@ func (s *SupportService) uploadBundleToServer(ctx context.Context, bundlePath, f
 		}
 	}
 
-	// Close multipart writer
 	if err := writer.Close(); err != nil {
 		return "", fmt.Errorf("failed to close multipart writer: %w", err)
 	}
 
-	// Create request with an exact length so nothing is chunked
+	// Set exact Content-Length so upload is not chunked
 	contentLength := int64(head.Len()) + fileInfo.Size() + int64(tail.Len())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, supportURL, io.MultiReader(&head, file, &tail))
 	if err != nil {
@@ -497,7 +492,7 @@ func (s *SupportService) uploadBundleToServer(ctx context.Context, bundlePath, f
 	req.ContentLength = contentLength
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	// Send request, the job context bounds the whole upload
+	// Job context controls overall upload timeout
 	client := hub.NewHTTPClient(0)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -516,11 +511,10 @@ func (s *SupportService) uploadBundleToServer(ctx context.Context, bundlePath, f
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&uploadResp); err != nil {
-		// Falls back to support URL if response can't decode
+		// Fall back to upload URL if JSON decoding fails
 		return supportURL, nil
 	}
 
-	// Return the reference ID if provided
 	if uploadResp.ReferenceID != "" {
 		return uploadResp.ReferenceID, nil
 	}
@@ -528,7 +522,7 @@ func (s *SupportService) uploadBundleToServer(ctx context.Context, bundlePath, f
 	return uploadResp.URL, nil
 }
 
-// Upload endpoint on the resolved support base
+// Returns support bundle upload endpoint URL
 func (s *SupportService) getUploadSupportUrl() string {
 	return hub.SupportBase() + "/api/v1/uploads"
 }
@@ -554,11 +548,9 @@ func (s *SupportService) cleanupBundle(bundleID string) {
 
 // Adds logs to the tar archive
 func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Writer, serverIDs []string) error {
-	// Get recent logs from memory buffer
 	recentLogs := s.log.GetRecentLogs()
 	recentLogsContent := strings.Join(recentLogs, "\n")
 
-	// Add recent logs
 	header := &tar.Header{
 		Name:    "logs/recent-logs.txt",
 		Size:    int64(len(recentLogsContent)),
@@ -574,7 +566,6 @@ func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Wri
 		return fmt.Errorf("failed to write recent logs content: %w", err)
 	}
 
-	// Add log file if it exists
 	logFilePath := s.log.GetLogFilePath()
 	if logFilePath != "" && fileExists(logFilePath) {
 		if err := addFileToTar(tarWriter, logFilePath, "logs/discopanel.log"); err != nil {
@@ -582,13 +573,12 @@ func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Wri
 		}
 	}
 
-	// Add any rotated log files
 	if logFilePath != "" {
 		logDir := filepath.Dir(logFilePath)
 		if logDir != "" && logDir != "." {
 			files, _ := os.ReadDir(logDir)
 			for _, file := range files {
-				// Main log already added above
+				// Skip active log file already added above
 				if file.Name() == filepath.Base(logFilePath) {
 					continue
 				}
@@ -602,7 +592,6 @@ func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Wri
 		}
 	}
 
-	// Add server-specific logs if requested
 	if len(serverIDs) > 0 {
 		for _, serverID := range serverIDs {
 			server, err := s.store.GetServer(ctx, serverID)
@@ -611,13 +600,9 @@ func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Wri
 				continue
 			}
 
-			// Add server's latest.log if it exists
-			latestLogPath := filepath.Join(server.DataPath, "logs", "latest.log")
-			if fileExists(latestLogPath) {
-				targetPath := fmt.Sprintf("servers/%s/latest.log", server.Name)
-				if err := addFileToTar(tarWriter, latestLogPath, targetPath); err != nil {
-					s.log.Warn("Failed to add server log for %s: %v", server.Name, err)
-				}
+			targetPath := fmt.Sprintf("servers/%s/latest.log", server.Name)
+			if err := addRootFileToTar(tarWriter, server.DataPath, "logs/latest.log", targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.log.Warn("Failed to add server log for %s: %v", server.Name, err)
 			}
 		}
 	}
@@ -625,10 +610,10 @@ func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Wri
 	return nil
 }
 
-// Substrings marking a name as secret bearing
+// Substrings indicating a key or column contains secrets
 var secretNameMarkers = []string{"secret", "password", "passwd", "api_key", "apikey", "token"}
 
-// True when a column or key name holds secret material
+// Reports whether a column or key name contains secrets
 func isSensitiveName(name string) bool {
 	n := strings.ToLower(name)
 	if strings.HasPrefix(n, "is_") || strings.HasSuffix(n, "_id") {
@@ -646,7 +631,7 @@ func isSensitiveName(name string) bool {
 func (s *SupportService) addDatabaseToBundle(ctx context.Context, tarWriter *tar.Writer, tempDir string) error {
 	copyPath := filepath.Join(tempDir, "discopanel-scrubbed.db")
 
-	// Snapshot through the live connection stays WAL consistent
+	// Use VACUUM INTO for a WAL-consistent SQLite snapshot
 	snapshotSQL := fmt.Sprintf("VACUUM INTO '%s'", strings.ReplaceAll(copyPath, "'", "''"))
 	if err := s.store.DB().WithContext(ctx).Exec(snapshotSQL).Error; err != nil {
 		return fmt.Errorf("failed to snapshot database: %w", err)
@@ -659,7 +644,7 @@ func (s *SupportService) addDatabaseToBundle(ctx context.Context, tarWriter *tar
 	return addFileToTar(tarWriter, copyPath, "database/discopanel.db")
 }
 
-// Overwrites secret columns and truncates sessions in the copy
+// Redacts sensitive columns and truncates sessions in copied DB
 func scrubDatabaseCopy(path string) error {
 	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
@@ -679,7 +664,7 @@ func scrubDatabaseCopy(path string) error {
 	}
 
 	for _, table := range tables {
-		// Session rows are live JWTs, drop them whole
+		// Drop all session rows containing live auth tokens
 		if table == "sessions" {
 			if err := db.Exec("DELETE FROM sessions").Error; err != nil {
 				return fmt.Errorf("failed to truncate sessions: %w", err)
@@ -691,9 +676,11 @@ func scrubDatabaseCopy(path string) error {
 		if err := db.Raw(fmt.Sprintf("PRAGMA table_info(%q)", table)).Scan(&cols).Error; err != nil {
 			return fmt.Errorf("failed to read columns of %s: %w", table, err)
 		}
+		colSet := make(map[string]bool, len(cols))
 		for _, col := range cols {
+			colSet[strings.ToLower(col.Name)] = true
 			redact := isSensitiveName(col.Name)
-			// Invite codes and pins gate account creation
+			// Redact registration invite codes and PIN hashes
 			if table == "registration_invites" && (strings.EqualFold(col.Name, "code") || strings.EqualFold(col.Name, "pin_hash")) {
 				redact = true
 			}
@@ -706,29 +693,55 @@ func scrubDatabaseCopy(path string) error {
 			}
 		}
 
-		// Key value settings hide secrets behind the key name
+		// Redact sensitive system_settings rows matched by key name
 		if table == "system_settings" {
 			if err := db.Exec("UPDATE system_settings SET value = 'REDACTED' WHERE " + settingKeyPredicate()).Error; err != nil {
 				return fmt.Errorf("failed to scrub system settings: %w", err)
 			}
 		}
 
-		// Webhook secrets hide inside task config JSON
+		// Clear module private keys and redact environment override values
+		if table == "modules" {
+			if colSet["key_pem"] {
+				if err := db.Exec(`UPDATE "modules" SET "key_pem" = '' WHERE "key_pem" IS NOT NULL AND "key_pem" != ''`).Error; err != nil {
+					return fmt.Errorf("failed to scrub modules.key_pem: %w", err)
+				}
+			}
+			if colSet["env_overrides"] {
+				if err := scrubModuleEnvOverrides(db); err != nil {
+					return fmt.Errorf("failed to scrub module env overrides: %w", err)
+				}
+			}
+		}
+
+		// Redact environment values inside server Docker overrides JSON
+		if table == "servers" && colSet["docker_overrides"] {
+			if err := scrubServerDockerOverrides(db); err != nil {
+				return fmt.Errorf("failed to scrub server docker overrides: %w", err)
+			}
+		}
+
+		// Redact sensitive fields inside scheduled task config JSON
 		if table == "scheduled_tasks" {
-			if err := scrubTaskConfigs(db); err != nil {
-				return fmt.Errorf("failed to scrub task configs: %w", err)
+			for _, col := range []string{"webhook_config", "config"} {
+				if !colSet[col] {
+					continue
+				}
+				if err := scrubTaskConfigColumn(db, col); err != nil {
+					return fmt.Errorf("failed to scrub task %s: %w", col, err)
+				}
 			}
 		}
 	}
 
-	// Vacuum drops overwritten row images from free pages
+	// Run VACUUM to purge overwritten secret data from free pages
 	if err := db.Exec("VACUUM").Error; err != nil {
 		return fmt.Errorf("failed to vacuum database copy: %w", err)
 	}
 	return nil
 }
 
-// Builds a where clause matching secret bearing setting keys
+// Builds SQL WHERE predicate matching sensitive setting keys
 func settingKeyPredicate() string {
 	parts := make([]string, 0, len(secretNameMarkers))
 	for _, marker := range secretNameMarkers {
@@ -737,25 +750,141 @@ func settingKeyPredicate() string {
 	return strings.Join(parts, " OR ")
 }
 
-// Redacts secret shaped keys in each webhook task config
-func scrubTaskConfigs(db *gorm.DB) error {
+// Redacts all environment override values while keeping keys
+func scrubModuleEnvOverrides(db *gorm.DB) error {
 	var rows []struct {
-		ID            string
-		WebhookConfig string
+		ID           string
+		EnvOverrides string
 	}
-	if err := db.Raw("SELECT id, webhook_config FROM scheduled_tasks WHERE webhook_config IS NOT NULL AND webhook_config != ''").Scan(&rows).Error; err != nil {
+	if err := db.Raw(`SELECT id, env_overrides FROM modules WHERE env_overrides IS NOT NULL AND env_overrides != ''`).Scan(&rows).Error; err != nil {
 		return err
 	}
 	for _, row := range rows {
+		var env map[string]any
+		if err := json.Unmarshal([]byte(row.EnvOverrides), &env); err != nil {
+			if err := db.Exec(`UPDATE modules SET env_overrides = '' WHERE id = ?`, row.ID).Error; err != nil {
+				return err
+			}
+			continue
+		}
+		if len(env) == 0 {
+			continue
+		}
+		for k := range env {
+			env[k] = "[REDACTED]"
+		}
+		out, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		if err := db.Exec(`UPDATE modules SET env_overrides = ? WHERE id = ?`, string(out), row.ID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Redacts environment map values inside server Docker overrides JSON
+func scrubServerDockerOverrides(db *gorm.DB) error {
+	var rows []struct {
+		ID              string
+		DockerOverrides string
+	}
+	if err := db.Raw(`SELECT id, docker_overrides FROM servers WHERE docker_overrides IS NOT NULL AND docker_overrides != ''`).Scan(&rows).Error; err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(row.DockerOverrides), &obj); err != nil {
+			if err := db.Exec(`UPDATE servers SET docker_overrides = '' WHERE id = ?`, row.ID).Error; err != nil {
+				return err
+			}
+			continue
+		}
+		envRaw, ok := obj["environment"]
+		if !ok || envRaw == nil {
+			continue
+		}
+		env, ok := envRaw.(map[string]any)
+		if !ok {
+			obj["environment"] = map[string]any{}
+		} else {
+			if len(env) == 0 {
+				continue
+			}
+			for k := range env {
+				env[k] = "[REDACTED]"
+			}
+		}
+		out, err := json.Marshal(obj)
+		if err != nil {
+			return err
+		}
+		if err := db.Exec(`UPDATE servers SET docker_overrides = ? WHERE id = ?`, string(out), row.ID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Strips credentials, paths, and queries from a webhook URL
+func scrubWebhookURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[REDACTED]"
+	}
+	return u.Scheme + "://" + u.Host + "/[REDACTED]"
+}
+
+// Redacts secrets, headers, and URLs in scheduled task JSON
+func scrubTaskConfigColumn(db *gorm.DB, column string) error {
+	var rows []struct {
+		ID     string
+		Config string
+	}
+	query := fmt.Sprintf(`SELECT id, %q AS config FROM scheduled_tasks WHERE %q IS NOT NULL AND %q != ''`, column, column, column)
+	if err := db.Raw(query).Scan(&rows).Error; err != nil {
+		return err
+	}
+	updateSQL := fmt.Sprintf(`UPDATE scheduled_tasks SET %q = ? WHERE id = ?`, column)
+	for _, row := range rows {
 		var m map[string]any
-		if json.Unmarshal([]byte(row.WebhookConfig), &m) != nil {
+		if err := json.Unmarshal([]byte(row.Config), &m); err != nil {
+			if err := db.Exec(updateSQL, "", row.ID).Error; err != nil {
+				return err
+			}
 			continue
 		}
 		changed := false
 		for k, v := range m {
-			if str, ok := v.(string); ok && str != "" && isSensitiveName(k) {
-				m[k] = "REDACTED"
-				changed = true
+			switch strings.ToLower(k) {
+			case "secret":
+				if v != nil && v != "" {
+					m[k] = "[REDACTED]"
+					changed = true
+				}
+			case "url":
+				if str, ok := v.(string); ok && str != "" {
+					m[k] = scrubWebhookURL(str)
+					changed = true
+				}
+			case "headers":
+				if hdrs, ok := v.(map[string]any); ok {
+					if len(hdrs) > 0 {
+						for hk := range hdrs {
+							hdrs[hk] = "[REDACTED]"
+						}
+						changed = true
+					}
+				} else if v != nil {
+					m[k] = "[REDACTED]"
+					changed = true
+				}
+			default:
+				if str, ok := v.(string); ok && str != "" && isSensitiveName(k) {
+					m[k] = "[REDACTED]"
+					changed = true
+				}
 			}
 		}
 		if !changed {
@@ -763,9 +892,9 @@ func scrubTaskConfigs(db *gorm.DB) error {
 		}
 		out, err := json.Marshal(m)
 		if err != nil {
-			continue
+			return err
 		}
-		if err := db.Exec("UPDATE scheduled_tasks SET webhook_config = ? WHERE id = ?", string(out), row.ID).Error; err != nil {
+		if err := db.Exec(updateSQL, string(out), row.ID).Error; err != nil {
 			return err
 		}
 	}
@@ -778,7 +907,6 @@ func (s *SupportService) addServerPropertiesToBundle(ctx context.Context, tarWri
 	var err error
 
 	if len(serverIDs) > 0 {
-		// Get specific servers
 		for _, id := range serverIDs {
 			server, err := s.store.GetServer(ctx, id)
 			if err == nil {
@@ -786,30 +914,25 @@ func (s *SupportService) addServerPropertiesToBundle(ctx context.Context, tarWri
 			}
 		}
 	} else {
-		// Get all servers
 		servers, err = s.store.ListServers(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to list servers: %w", err)
 		}
 	}
 
-	// Add each server's configuration
 	for _, server := range servers {
-		// Get server config from database
 		serverConfig, err := s.store.GetServerProperties(ctx, server.Id)
 		if err != nil {
 			s.log.Warn("Failed to get config for server %s: %v", server.Name, err)
 			continue
 		}
 
-		// Marshal server config to JSON with secrets redacted
 		configData, err := redactedConfigJSON(serverConfig)
 		if err != nil {
 			s.log.Warn("Failed to marshal config for server %s: %v", server.Name, err)
 			continue
 		}
 
-		// Add to tar
 		header := &tar.Header{
 			Name:    fmt.Sprintf("configs/servers/%s_config.json", server.Name),
 			Size:    int64(len(configData)),
@@ -825,13 +948,9 @@ func (s *SupportService) addServerPropertiesToBundle(ctx context.Context, tarWri
 			return fmt.Errorf("failed to write config content for %s: %w", server.Name, err)
 		}
 
-		// Also add server.properties if it exists
-		serverPropsPath := filepath.Join(server.DataPath, "server.properties")
-		if fileExists(serverPropsPath) {
-			targetPath := fmt.Sprintf("configs/servers/%s_server.properties", server.Name)
-			if err := addRedactedPropertiesToTar(tarWriter, serverPropsPath, targetPath); err != nil {
-				s.log.Warn("Failed to add server.properties for %s: %v", server.Name, err)
-			}
+		targetPath := fmt.Sprintf("configs/servers/%s_server.properties", server.Name)
+		if err := addRedactedPropertiesFromRoot(tarWriter, server.DataPath, "server.properties", targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.log.Warn("Failed to add server.properties for %s: %v", server.Name, err)
 		}
 	}
 
@@ -856,9 +975,37 @@ func redactedConfigJSON(cfg proto.Message) ([]byte, error) {
 	return json.MarshalIndent(m, "", "  ")
 }
 
-// Copies a properties file with secret values redacted
-func addRedactedPropertiesToTar(tw *tar.Writer, sourcePath, destPath string) error {
-	data, err := os.ReadFile(sourcePath)
+// Copies a confined properties file with secret values redacted
+func addRedactedPropertiesFromRoot(tw *tar.Writer, rootDir, relPath, destPath string) error {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(relPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular file %s", relPath)
+	}
+
+	file, err := root.Open(relPath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	stat, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular file %s", relPath)
+	}
+
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return err
 	}
@@ -873,7 +1020,7 @@ func addRedactedPropertiesToTar(tw *tar.Writer, sourcePath, destPath string) err
 		if !ok || strings.TrimSpace(val) == "" {
 			continue
 		}
-		// Property keys use dots and dashes, normalize before matching
+		// Normalize dots and dashes before matching secret markers
 		normalized := strings.NewReplacer(".", "_", "-", "_").Replace(strings.TrimSpace(key))
 		if isSensitiveName(normalized) {
 			lines[i] = strings.TrimSpace(key) + "=REDACTED"
@@ -898,10 +1045,8 @@ func addRedactedPropertiesToTar(tw *tar.Writer, sourcePath, destPath string) err
 func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *tar.Writer) error {
 	servers, _ := s.store.ListServers(ctx)
 
-	// Collect Docker information if available
 	var dockerInfo *v1.DockerInfo
 	if s.docker != nil {
-		// Get Docker version and info
 		dockerClient := s.docker.GetDockerClient()
 		if dockerClient != nil {
 			info, err := dockerClient.Info(ctx)
@@ -917,7 +1062,7 @@ func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *t
 		}
 	}
 
-	// Database rows carry the live proxy truth
+	// Read active proxy settings from database rows
 	proxyEnabled := false
 	var proxyPorts []int32
 	if proxyConfig, _, err := s.store.GetProxyConfig(ctx); err == nil {
@@ -932,7 +1077,6 @@ func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *t
 		}
 	}
 
-	// Build config info
 	configInfo := &v1.ConfigInfo{
 		StorageDir:     s.config.Storage.DataDir,
 		TempDir:        s.config.Storage.TempDir,
@@ -946,7 +1090,6 @@ func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *t
 		LogMaxSize:     int32(s.config.Logging.MaxSize),
 	}
 
-	// Build proxy config if enabled
 	var proxyConfigInfo *v1.ProxyConfigInfo
 	if proxyEnabled {
 		proxyConfig, _, err := s.store.GetProxyConfig(ctx)
@@ -968,7 +1111,6 @@ func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *t
 		}
 	}
 
-	// Build server summaries
 	serverSummaries := make([]*v1.ServerSummary, 0, len(servers))
 	for _, server := range servers {
 		serverSummaries = append(serverSummaries, &v1.ServerSummary{
@@ -984,7 +1126,6 @@ func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *t
 		})
 	}
 
-	// Build the complete system info
 	systemInfo := &v1.SystemInfo{
 		Timestamp:   time.Now().Format(time.RFC3339),
 		Version:     config.ResolvedVersion(),
@@ -1016,6 +1157,51 @@ func (s *SupportService) addSystemInfoToBundle(ctx context.Context, tarWriter *t
 	}
 
 	return nil
+}
+
+// Adds a confined regular file to the tar archive
+func addRootFileToTar(tw *tar.Writer, rootDir, relPath, destPath string) error {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(relPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular file %s", relPath)
+	}
+
+	file, err := root.Open(relPath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	stat, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular file %s", relPath)
+	}
+
+	header := &tar.Header{
+		Name:    destPath,
+		Size:    stat.Size(),
+		Mode:    0644,
+		ModTime: stat.ModTime(),
+	}
+
+	if err := tw.WriteHeader(header); err != nil {
+		return err
+	}
+
+	_, err = io.Copy(tw, io.LimitReader(file, stat.Size()))
+	return err
 }
 
 // Adds a file to the tar archive
@@ -1069,7 +1255,6 @@ func (s *SupportService) GetApplicationLogs(ctx context.Context, req *connect.Re
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to read log file"))
 	}
 
-	// Keeps only the last N lines when tail is set
 	content = lastLines(content, int(req.Msg.Tail))
 
 	return connect.NewResponse(&v1.GetApplicationLogsResponse{

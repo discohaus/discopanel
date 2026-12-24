@@ -17,18 +17,18 @@
 		onchange
 	}: {
 		hostnames?: string[];
-		// Subdomain label suggestions derive under
+		// Subdomain prefix used for hostname suggestions
 		label?: string;
-		// Base domain suggested names derive from
+		// Base domain used for hostname suggestions
 		suggestionBase?: string;
 		disabled?: boolean;
 		placeholder?: string;
 		inputId?: string;
 		error?: string;
-		// Turns a name into the full joinable address
+		// Formats hostname into full connection address
 		addressFor?: (name: string) => string;
 		copyable?: boolean;
-		// Never suggests bare base names without a label
+		// Skip bare base domain suggestions without a subdomain
 		requireLabel?: boolean;
 		onchange?: (hostnames: string[]) => void;
 	} = $props();

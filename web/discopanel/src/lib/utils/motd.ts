@@ -54,7 +54,7 @@ export function parseMotd(motd: string): MotdSpan[] {
 		if (ch === '§' && i + 1 < motd.length) {
 			const code = motd[i + 1].toLowerCase();
 
-			// Modern hex colors arrive as §x followed by six codes
+			// Parse §x hex color sequences with six hex digits
 			if (code === 'x') {
 				const seq = motd.slice(i, i + 14);
 				if (HEX_SEQUENCE.test(seq)) {
@@ -89,7 +89,7 @@ export function parseMotd(motd: string): MotdSpan[] {
 				continue;
 			}
 
-			// Unknown code keeps the section sign literal
+			// Preserve literal section sign for unrecognized codes
 		}
 		buffer += ch;
 	}

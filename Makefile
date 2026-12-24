@@ -184,17 +184,17 @@ proto-breaking:
 	$(BUF_RUN) breaking --against '.git#branch=main'
 	@echo "Breaking change check complete!"
 
-# Loads gorm models into the ddl atlas diffs against
+# Export GORM models into schema.sql for Atlas diffs
 schema:
 	@echo "Loading gorm models into internal/db/schema.sql..."
 	go run ./scripts/diffsql -out internal/db/schema.sql
 
-# Writes a migration for whatever the proto changed
+# Generate a migration for schema changes
 migrate-diff: schema
 	@test -n "$(NAME)" || { echo "usage: make migrate-diff NAME=<name>"; exit 1; }
 	$(ATLAS_RUN) migrate diff $(NAME) --env local
 
-# Opens an empty migration for hand written sql
+# Create an empty migration for manual SQL
 migrate-new:
 	@test -n "$(NAME)" || { echo "usage: make migrate-new NAME=<name>"; exit 1; }
 	$(ATLAS_RUN) migrate new $(NAME) --env local

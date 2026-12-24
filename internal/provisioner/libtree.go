@@ -13,9 +13,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Caches maven library tree, deterministic per loader version
-
-// Names the archive for one loader version
+// Builds cache archive filename for a loader version
 func libTreeKey(vendor, mc, version string) string {
 	clean := func(s string) string {
 		return strings.Map(func(r rune) rune {
@@ -33,7 +31,7 @@ func (p *Provisioner) libTreePath(key string) string {
 	return filepath.Join(p.cacheRoot(), "libtrees", key)
 }
 
-// Unpacks cached libraries so installer skips downloads
+// Extracts cached installer libraries into the server directory
 func (p *Provisioner) restoreLibTree(server *v1.Server, key string) {
 	archive := p.libTreePath(key)
 	f, err := os.Open(archive)
@@ -50,7 +48,7 @@ func (p *Provisioner) restoreLibTree(server *v1.Server, key string) {
 	touchNow(archive)
 }
 
-// Archives the installed libraries tree for future installs
+// Saves installed libraries directory into the shared cache
 func (p *Provisioner) saveLibTree(server *v1.Server, key string) {
 	archive := p.libTreePath(key)
 	if _, err := os.Stat(archive); err == nil {
@@ -83,7 +81,7 @@ func (p *Provisioner) saveLibTree(server *v1.Server, key string) {
 	}
 }
 
-// Writes dir into w under prefix, files and dirs
+// Archives directory files and subdirectories into a tar stream
 func tarDir(w io.Writer, dir, prefix string) error {
 	tw := tar.NewWriter(w)
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -126,7 +124,7 @@ func tarDir(w io.Writer, dir, prefix string) error {
 	return tw.Close()
 }
 
-// Extracts archive under root, rejecting path escapes
+// Extracts tar archive under root while rejecting path traversal
 func untarInto(r io.Reader, root string) error {
 	tr := tar.NewReader(r)
 	cleanRoot := filepath.Clean(root)
@@ -172,7 +170,7 @@ func untarInto(r io.Reader, root string) error {
 	}
 }
 
-// Refreshes an archive mtime so pruning tracks usage
+// Updates archive modification time to track recent usage
 func touchNow(path string) {
 	now := time.Now()
 	_ = os.Chtimes(path, now, now)

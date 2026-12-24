@@ -19,12 +19,12 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Public FTB modpack api base: api.feed-the-beast.com
+// Public FTB modpack API base URL
 func ftbAPIBase() string {
 	return hub.FTB() + "/v1/modpacks/public/modpack"
 }
 
-// Version manifest the FTB modpack api serves
+// FTB modpack version manifest payload
 type ftbVersionManifest struct {
 	Status  string `json:"status"`
 	Message string `json:"message"`
@@ -37,7 +37,7 @@ type ftbVersionManifest struct {
 	Files []ftbFile `json:"files"`
 }
 
-// One pack file with authoritative side flags
+// Single file entry in an FTB manifest
 type ftbFile struct {
 	Path       string   `json:"path"`
 	Name       string   `json:"name"`
@@ -47,13 +47,13 @@ type ftbFile struct {
 	ClientOnly bool     `json:"clientonly"`
 }
 
-// Matches id assignments inside FTB installer scripts
+// Patterns matching pack and version IDs in FTB scripts
 var (
 	ftbPackIDRe    = regexp.MustCompile(`pack_id\W{0,3}(\d+)`)
 	ftbVersionIDRe = regexp.MustCompile(`version_id\W{0,3}(\d+)`)
 )
 
-// Reads FTB installer stub ids out of a pack zip
+// Extracts FTB pack and version IDs from zip scripts
 func ftbInstallerRef(reader *zip.Reader) (int, int, bool) {
 	for _, f := range reader.File {
 		base := strings.ToLower(path.Base(f.Name))
@@ -79,7 +79,7 @@ func ftbInstallerRef(reader *zip.Reader) (int, int, bool) {
 	return 0, 0, false
 }
 
-// Reads FTB installer stub ids from the data dir
+// Extracts FTB pack and version IDs from data dir
 func ftbInstallerRefDir(dataPath string) (int, int, bool) {
 	for _, name := range []string{"install.sh", "install.bat"} {
 		info, err := os.Stat(filepath.Join(dataPath, name))
@@ -97,7 +97,7 @@ func ftbInstallerRefDir(dataPath string) (int, int, bool) {
 	return 0, 0, false
 }
 
-// Matches FTB ids inside installer script content
+// Parses FTB pack and version IDs from script content
 func ftbStubIDs(content string) (int, int, bool) {
 	content = strings.ToLower(content)
 	if !strings.Contains(content, "ftb") {
@@ -116,7 +116,7 @@ func ftbStubIDs(content string) (int, int, bool) {
 	return packID, versionID, true
 }
 
-// Installs server files straight from the FTB api
+// Installs modpack files directly from the FTB API
 func (p *Provisioner) installFTBPack(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, packID, versionID int, opts packInstallOpts) (*Result, error) {
 	force := opts.force
 	manifestURL := fmt.Sprintf("%s/%d/%d", ftbAPIBase(), packID, versionID)
@@ -131,8 +131,7 @@ func (p *Provisioner) installFTBPack(ctx context.Context, server *v1.Server, cfg
 	excludes := p.packExcludes(server, cfg)
 	forceIncludes := packForceIncludes(cfg)
 
-	// Resolves wanted files, then downloads concurrently, bounded
-	// Client flagged mods still download, the sweep decides
+	// Queue wanted files and flag client mods for sweep
 	var pending []ftbFile
 	var packFlagged []string
 	total := 0
@@ -143,7 +142,7 @@ func (p *Provisioner) installFTBPack(ctx context.Context, server *v1.Server, cfg
 			continue
 		}
 		if clientFlag {
-			// Non-mod client files cannot be loader deps
+			// Skip client-only non-mod files immediately
 			if filepath.Dir(ftbDest(server.DataPath, &file)) != joinData(server.DataPath, "mods") {
 				p.progress(server, "skipping client-only file %s", file.Name)
 				continue
@@ -187,7 +186,7 @@ func (p *Provisioner) installFTBPack(ctx context.Context, server *v1.Server, cfg
 	return p.installPackRuntime(ctx, server, cfg, ftbEvidence(&manifest))
 }
 
-// Tries the primary url then mirrors until one lands
+// Downloads FTB file trying primary URL then mirrors
 func (p *Provisioner) downloadFTBFile(ctx context.Context, file *ftbFile, dest string) error {
 	var sum *checksum
 	if file.Sha1 != "" {
@@ -205,7 +204,7 @@ func (p *Provisioner) downloadFTBFile(ctx context.Context, file *ftbFile, dest s
 	return err
 }
 
-// Loader facts an FTB manifest declares
+// Extracts loader metadata from an FTB manifest
 func ftbEvidence(manifest *ftbVersionManifest) packEvidence {
 	mc, name, version := "", "", ""
 	for _, t := range manifest.Targets {
@@ -222,8 +221,7 @@ func ftbEvidence(manifest *ftbVersionManifest) packEvidence {
 	return loaderEvidence(name, version, mc)
 }
 
-// Applies FTB side flags plus user include exclude rules
-// Client side flags mark for the sweep instead of skipping
+// Evaluates include/exclude rules and returns client-only flag
 func ftbFileWanted(file *ftbFile, excludes, forceIncludes []string) (bool, bool) {
 	if minecraft.MatchesPatterns(file.Name, forceIncludes) {
 		return true, false
@@ -234,7 +232,7 @@ func ftbFileWanted(file *ftbFile, excludes, forceIncludes []string) (bool, bool)
 	return true, file.ClientOnly
 }
 
-// Joins an FTB file entry onto the data dir
+// Resolves destination path for an FTB file entry
 func ftbDest(dataPath string, file *ftbFile) string {
 	rel := path.Join(strings.TrimPrefix(file.Path, "./"), file.Name)
 	return joinData(dataPath, rel)

@@ -46,6 +46,19 @@ One thing to know about scoped-only roles: the server list itself is a global re
 
 Mark a custom role as a **default role** and every new signup gets it automatically.
 
+## What only administrators can change
+
+Some settings reach past a container onto the host, so they need administrator rights (a role with global `settings: update`, which `admin` has), even for users who can otherwise edit the server or module:
+
+- **Docker container overrides** in the **Advanced** section of a server's **Settings** tab: **Privileged mode**, **Network mode**, **Run as user**, **Entrypoint**, and the `cap_add`, `devices`, `security_opt` and `command` overrides.
+- **Volume mounts** on servers, modules and module templates that mount a named Docker volume, or bind a host path outside the server's own data directory.
+- Command overrides on modules, and the `security_opt` and command defaults of module templates.
+- [Webhooks](/guides/tasks/#where-a-webhook-can-point) that point at the panel host itself.
+
+Everyone else can bind paths inside the server's own directory, or use the `{{server.data_path}}` and `{{module.data_path}}` aliases (optionally followed by a sub path that stays inside them). Module templates have no server directory, so there the aliases are the only option. Values that are already saved are not checked again, so other users can still edit the rest of a server or module an administrator set up.
+
+A mount whose path leaves its data directory through a symbolic link is refused when the container is created or started, whoever set it up. Mount the real path instead.
+
 ## Logging in with OIDC
 
 The panel can map groups from your identity provider onto these same roles at login, so a member of your `admin` group is a DiscoPanel admin without anyone touching the Users tab. See the [OIDC guides](/guides/oidc/keycloak/).

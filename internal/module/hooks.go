@@ -10,7 +10,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Module subsystem subscription to the central event bus
+// Handles server lifecycle events for modules
 func (m *Manager) HandleServerEvent(ctx context.Context, event events.Event) {
 	switch event.Type {
 	case v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_START:
@@ -19,11 +19,10 @@ func (m *Manager) HandleServerEvent(ctx context.Context, event events.Event) {
 		m.stopLifecycleModules(ctx, event.ServerId)
 	}
 
-	// Execute configured event hooks for every event type
 	m.dispatchHooks(ctx, event.ServerId, event.Type)
 }
 
-// Starts modules with AutoStart enabled when the parent server starts
+// Starts auto-start modules when their server starts
 func (m *Manager) autoStartModules(ctx context.Context, serverID string) {
 	modules, err := m.store.ListServerModules(ctx, serverID)
 	if err != nil {
@@ -34,7 +33,7 @@ func (m *Manager) autoStartModules(ctx context.Context, serverID string) {
 	for _, module := range modules {
 		if module.AutoStart && !module.Detached {
 			go func(mod *v1.Module) {
-				// Small delay to let the server settle before starting modules
+				// Brief delay for server startup before starting module
 				time.Sleep(2 * time.Second)
 				if err := m.StartModule(context.Background(), mod.Id); err != nil {
 					m.logger.Error("Failed to start module %s on server start: %v", mod.Name, err)
@@ -46,7 +45,7 @@ func (m *Manager) autoStartModules(ctx context.Context, serverID string) {
 	}
 }
 
-// Stops modules following server lifecycle when the parent server stops
+// Stops lifecycle-bound modules when their server stops
 func (m *Manager) stopLifecycleModules(ctx context.Context, serverID string) {
 	modules, err := m.store.ListModulesFollowingServerLifecycle(ctx, serverID)
 	if err != nil {
@@ -81,7 +80,6 @@ func (m *Manager) dispatchHooks(ctx context.Context, serverID string, eventType 
 			if hook == nil || hook.Event != eventType {
 				continue
 			}
-			// Execute hook asynchronously
 			go m.executeHook(context.Background(), module, hook, serverID)
 		}
 	}
@@ -89,13 +87,11 @@ func (m *Manager) dispatchHooks(ctx context.Context, serverID string, eventType 
 
 // Executes a single module event hook
 func (m *Manager) executeHook(ctx context.Context, module *v1.Module, hook *v1.ModuleEventHook, serverID string) {
-	// Apply delay if configured
 	if hook.DelaySeconds > 0 {
 		m.logger.Debug("Delaying hook action for module %s by %d seconds", module.Name, hook.DelaySeconds)
 		time.Sleep(time.Duration(hook.DelaySeconds) * time.Second)
 	}
 
-	// Evaluate condition if specified
 	if hook.Condition != "" {
 		server, err := m.loadServer(ctx, serverID)
 		if err != nil {
@@ -153,7 +149,7 @@ func (m *Manager) ensureModuleStarted(ctx context.Context, module *v1.Module) er
 // Executes a command inside a module container
 func (m *Manager) execInModule(ctx context.Context, module *v1.Module, command string) error {
 	if module.ContainerId == "" {
-		return nil // Cannot exec in non-existent container
+		return nil
 	}
 
 	_, _, err := m.docker.Exec(ctx, module.ContainerId, []string{"sh", "-c", command})

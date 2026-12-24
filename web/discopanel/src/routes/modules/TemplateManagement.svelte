@@ -72,7 +72,7 @@
 		editDialogOpen = true;
 	}
 
-	// Shares the category list with the page submenu
+	// Sync unique template categories up to the parent filter
 	$effect(() => {
 		const cats: string[] = [];
 		templates.forEach((t) => {
@@ -81,7 +81,7 @@
 		categories = cats.sort();
 	});
 
-	// Clears filter when its category disappears
+	// Reset category filter if the selected category is removed
 	$effect(() => {
 		if (category && !categories.includes(category)) {
 			category = null;

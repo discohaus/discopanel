@@ -81,7 +81,7 @@
 	let deleteTarget = $state<Role | null>(null);
 	let deleteOpen = $state(false);
 
-	// Scoped permissions state, proto rows with real object ids
+	// Resource-scoped permissions with specific object IDs
 	let scopedPermissions = $state<Permission[]>([]);
 	let scopedResource = $state<ResourceType>(ResourceType.UNSPECIFIED);
 
@@ -98,7 +98,7 @@
 
 	let scopeableResources = $derived([...new Set(availableObjects.map((o) => o.resource))]);
 
-	// Maps resource to the resource its objects come from
+	// Map each resource to its source object type
 	let scopeSourceMap = $derived.by(() => {
 		const map: Partial<Record<ResourceType, ResourceType>> = {};
 		for (const obj of availableObjects) {
@@ -127,7 +127,7 @@
 		[...new Set(resourceActions.flatMap((ra) => ra.actions))].sort((a, b) => a - b)
 	);
 
-	// Unspecified pair is the wildcard row
+	// Wildcard permissions use unspecified resource and action
 	function hasFullAccess(roleName: string): boolean {
 		const perms = permissionMatrix[roleName] || [];
 		return perms.some(
@@ -193,7 +193,6 @@
 		}
 	}
 
-	// Opens the delete confirmation dialog
 	function requestDelete(role: Role) {
 		if (role.isSystem) {
 			notify.error('Cannot delete system roles');
@@ -502,7 +501,7 @@
 	</DialogContent>
 </Dialog>
 
-<!-- Permission matrix needs the room, full-size dialog is deliberate -->
+<!-- Full-size dialog for the permission matrix -->
 <Dialog open={showPermissionsDialog} onOpenChange={(open) => (showPermissionsDialog = open)}>
 	<DialogContent
 		class="flex h-[85vh]! w-[95vw]! max-w-6xl! flex-col gap-0! overflow-hidden p-0!"

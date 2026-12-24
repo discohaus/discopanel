@@ -16,7 +16,8 @@ func GetDiskSpace(path string) (int64, int64, error) {
 	}
 
 	total := int64(stat.Blocks) * int64(stat.Bsize)
-	used := total - int64(stat.Bfree)*int64(stat.Bsize)
+	// Exclude root-reserved blocks from available space
+	used := total - int64(stat.Bavail)*int64(stat.Bsize)
 
 	return total, used, nil
 }

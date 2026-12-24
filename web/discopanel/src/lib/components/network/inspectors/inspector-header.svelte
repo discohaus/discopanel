@@ -12,9 +12,9 @@
 	}: {
 		title: string;
 		subtitle?: string;
-		// Ports and addresses read better in mono
+		// Use monospace font for ports and addresses
 		mono?: boolean;
-		// Missing on the root settings panel
+		// Omitted on root panel to hide back button
 		onBack?: () => void;
 		icon?: Snippet;
 		tag?: Snippet;

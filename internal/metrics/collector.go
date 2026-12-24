@@ -43,53 +43,53 @@ type ServerMetrics struct {
 	MaxPlayers      int
 	SLPLastUpdated  time.Time
 
-	// Agent-sourced fields, take precedence over SLP when fresh
+	// Agent-sourced metrics preferred over SLP when fresh
 	AgentConnected     bool
-	AgentJvmActive     bool      // Javaagent is feeding JVM/tick telemetry
-	AgentReady         bool      // Agent reported server ready this run
-	AgentTickUpdated   time.Time // Freshness of TPS/Mspt below
-	AgentRosterUpdated time.Time // Freshness of PlayerSample/PlayersOnline
-	AgentProcUpdated   time.Time // Freshness of java process attribution below
+	AgentJvmActive     bool      // True when javaagent sends JVM metrics
+	AgentReady         bool      // True after agent reports server ready
+	AgentTickUpdated   time.Time // Last TPS and MSPT sample time
+	AgentRosterUpdated time.Time // Last agent roster update time
+	AgentProcUpdated   time.Time // Last agent process sample time
 	Mspt               float64   // Mean ms per tick
 	MsptMax            float64   // Worst tick in the sample window
 	HeapUsedMb         float64
 	HeapMaxMb          float64
 	ThreadCount        int
 	ClassCount         int
-	CpuQuotaCores      float64 // Cgroup CPU quota (0 = unlimited)
-	CpuThrottlePercent float64 // Share of CFS periods throttled (0-100)
+	CpuQuotaCores      float64 // Cgroup CPU quota where zero means unlimited
+	CpuThrottlePercent float64 // Percent of CFS periods throttled
 	GCPauseCount       int64   // Pauses in the last sample window
 	GCPauseTotalMs     float64
 	GCPauseMaxMs       float64
-	GCLogWindowAt      time.Time // Last gc.log sourced window arrival
+	GCLogWindowAt      time.Time // Last gc.log sample timestamp
 	StartupSeconds     float64
-	HostTHPMode        string // Host transparent hugepage mode from the runtime hello
-	PSIAvailable       bool   // Kernel exposes pressure stall info for the cgroup
+	HostTHPMode        string // Host transparent hugepage mode
+	PSIAvailable       bool   // True when cgroup pressure stall info is available
 	PSICpuSome         float64
 	PSIMemSome         float64
 	PSIMemFull         float64
 	PSIIoSome          float64
 
-	// Last process exit reported by the agent (crash forensics)
+	// Last process exit details from agent
 	LastExitCode       int
 	LastExitCrashed    bool
 	LastExitOomKilled  bool
-	LastExitBootFailed bool // Boot died and the runtime ended the hung JVM
+	LastExitBootFailed bool // True when runtime killed a hung startup
 	LastExitWasReady   bool // Server reached ready before this exit
 	LastExitedAt       time.Time
-	LastExitExcerpt    string              // Crash report head for display
-	LastExitFatal      *agentv1.FatalError // Structured diagnosis from the runtime
+	LastExitExcerpt    string              // Beginning of crash report for display
+	LastExitFatal      *agentv1.FatalError // Structured crash diagnosis from runtime
 
-	// Live proxied connection count from the routing layer
+	// Active proxied connections
 	ProxyActiveConns int64
 
-	// Data dir gone, disk sampling waits for the next start
+	// Pauses disk sampling until server starts again
 	DataPathMissing bool
 }
 
-// Renders the sampled subset as one telemetry point
+// Converts current metrics into a history sample
 func (m *ServerMetrics) Sample(serverID string) *v1.MetricsSample {
-	// Stale heap and GC without a live agent must not report
+	// Omit heap and GC stats when agent is disconnected
 	var heapUsed float64
 	var gcCount int64
 	var gcTotalMs, gcMaxMs float64
@@ -114,7 +114,7 @@ func (m *ServerMetrics) Sample(serverID string) *v1.MetricsSample {
 	}
 }
 
-// Copies the metrics with slices, safe outside the lock
+// Returns a deep copy safe for lock-free reading
 func (m *ServerMetrics) snapshot() *ServerMetrics {
 	if m == nil {
 		return nil
@@ -131,15 +131,15 @@ type ModuleStats struct {
 	LastUpdated time.Time
 }
 
-// Agent process attribution younger than this beats docker stats
+// Max age for preferring agent stats over Docker
 const agentProcFreshFor = 45 * time.Second
 
-// Reports whether agent roster is recent enough to be authoritative
+// Reports whether agent player roster is fresh
 func (m *ServerMetrics) agentRosterFresh() bool {
 	return m != nil && m.AgentConnected && time.Since(m.AgentRosterUpdated) < 90*time.Second
 }
 
-// Reports whether a live agent vouches for server health
+// Reports whether a connected agent confirms server is ready
 func (m *ServerMetrics) agentHealthProof() bool {
 	return m != nil && m.AgentConnected && m.AgentReady
 }
@@ -155,12 +155,12 @@ type CollectorConfig struct {
 	HistoryInterval        time.Duration // Default 30s
 	ModpackVersionInterval time.Duration // Default 6h
 
-	// Panel-side health, SLP is the source, replaces in-container checks
-	HealthStartupGrace  time.Duration // Starting to unhealthy without a ping, default 15m
-	HealthFailThreshold int           // Healthy to unhealthy after failed pings, default 3
+	// Panel-side health thresholds using SLP pings
+	HealthStartupGrace  time.Duration // Grace period before marking starting server unhealthy
+	HealthFailThreshold int           // Consecutive failed pings before marking server unhealthy
 }
 
-// Get default collector configuration
+// Returns default collector configuration
 func DefaultConfig() CollectorConfig {
 	return CollectorConfig{
 		StatsInterval:          5 * time.Second,
@@ -216,9 +216,9 @@ type containerHealth struct {
 	consecutiveFails int
 }
 
-// Snapshot of a servers derived lifecycle state
+// Previous derived health state for one server
 type lifecycleState struct {
-	healthy bool // Last observed docker health (StatusRunning)
+	healthy bool // True when server was last seen running
 }
 
 // Collects server metrics in the background
@@ -233,23 +233,23 @@ type Collector struct {
 	metrics map[string]*ServerMetrics
 	mu      sync.RWMutex
 
-	// Per-server lifecycle state for event derivation
+	// Tracks prior health state for lifecycle events
 	lifecycle   map[string]lifecycleState
 	lifecycleMu sync.Mutex
 
-	// Per-container SLP health records (the panel-side health source)
+	// Per-container SLP health state
 	health   map[string]*containerHealth
 	healthMu sync.Mutex
 
-	// Containers owned by minecraft servers, modules stay out
+	// Container IDs belonging to Minecraft servers
 	serverContainers   map[string]bool
 	serverContainersMu sync.Mutex
 
-	// Cached module usage samples keyed by module id
+	// Cached module container stats by module ID
 	moduleStats   map[string]*ModuleStats
 	moduleStatsMu sync.RWMutex
 
-	// Proxy counter totals feeding per-window history deltas
+	// Previous proxy traffic counters for delta calculation
 	proxyTraffic    func() map[string]*v1.ProxyRoute
 	lastProxyTotals map[string]*v1.ProxyRoute
 
@@ -260,12 +260,12 @@ type Collector struct {
 	collectorConfig CollectorConfig
 }
 
-// Wires the activity ledger the version scan writes to
+// Sets activity recorder for modpack update notices
 func (c *Collector) SetRecorder(rec *Recorder) {
 	c.rec = rec
 }
 
-// Wires the proxy counter source after construction
+// Sets callback providing live proxy traffic counters
 func (c *Collector) SetProxyTrafficSource(fn func() map[string]*v1.ProxyRoute) {
 	c.proxyTraffic = fn
 }
@@ -305,13 +305,12 @@ func (c *Collector) Start() error {
 	c.refreshServerContainers(initCtx)
 	initCancel()
 
-	// Disk samples refresh on start and stop too
+	// Refresh disk usage on server start and stop
 	if c.bus != nil {
 		c.bus.Subscribe(c.onLifecycleEvent)
 	}
 
-	// Start collection goroutines
-	loopCount := 5 // Stats, disk, lifecycle-events, history, modpack versions
+	loopCount := 5 // Stats, disk, lifecycle, history, and modpack version loops
 	if c.collectorConfig.SLPEnabled {
 		loopCount += 1
 	}
@@ -322,7 +321,7 @@ func (c *Collector) Start() error {
 	if eventsInterval <= 0 {
 		eventsInterval = 10 * time.Second
 	}
-	// First pass seeds baselines so running servers stay quiet
+	// Initial pass records baseline without emitting events
 	go c.loop(eventsInterval, c.detectLifecycleEvents)
 	go c.collectHistoryLoop()
 	go c.collectModpackVersionsLoop()
@@ -364,14 +363,14 @@ func (c *Collector) Stop() {
 	c.log.Info("Metrics collector stopped")
 }
 
-// Returns an isolated metrics snapshot, nil for unknown servers
+// Returns a snapshot copy of metrics for one server
 func (c *Collector) GetMetrics(serverID string) *ServerMetrics {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.metrics[serverID].snapshot()
 }
 
-// Returns isolated snapshots of every server's metrics
+// Returns snapshot copies of all server metrics
 func (c *Collector) GetAllMetrics() map[string]*ServerMetrics {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -383,7 +382,7 @@ func (c *Collector) GetAllMetrics() map[string]*ServerMetrics {
 	return result
 }
 
-// Returns cached module usage, nil when unknown
+// Returns cached stats copy for one module
 func (c *Collector) GetModuleStats(moduleID string) *ModuleStats {
 	c.moduleStatsMu.RLock()
 	defer c.moduleStatsMu.RUnlock()
@@ -395,7 +394,7 @@ func (c *Collector) GetModuleStats(moduleID string) *ModuleStats {
 	return &cp
 }
 
-// Rebuilds the server container set from the store
+// Refreshes the set of server container IDs
 func (c *Collector) refreshServerContainers(ctx context.Context) {
 	servers, err := c.store.ListServers(ctx)
 	if err != nil {
@@ -444,12 +443,12 @@ func (c *Collector) collectDockerStats() {
 			continue
 		}
 
-		// Transient docker error keeps last sample
+		// Keep last sample on transient Docker errors
 		status, err := c.docker.GetContainerStatus(ctx, server.ContainerId)
 		if err != nil {
 			continue
 		}
-		// Stopped container clears stale usage and tick stats
+		// Zero out live stats for stopped containers
 		if status != v1.ServerStatus_SERVER_STATUS_RUNNING && status != v1.ServerStatus_SERVER_STATUS_UNHEALTHY && status != v1.ServerStatus_SERVER_STATUS_STARTING {
 			c.updateMetrics(server.Id, func(m *ServerMetrics) {
 				m.CpuPercent = 0
@@ -465,7 +464,7 @@ func (c *Collector) collectDockerStats() {
 			continue
 		}
 
-		// Fresh agent attribution skips the stats round trip
+		// Skip Docker stats when agent metrics are fresh
 		if m := c.GetMetrics(server.Id); m != nil && time.Since(m.AgentProcUpdated) <= agentProcFreshFor {
 			c.updateMetrics(server.Id, func(m *ServerMetrics) {
 				m.ProxyActiveConns = traffic[server.Id].GetActiveConnections()
@@ -474,7 +473,6 @@ func (c *Collector) collectDockerStats() {
 			continue
 		}
 
-		// Get container stats
 		stats, err := c.docker.GetContainerStats(ctx, server.ContainerId)
 		if err != nil {
 			c.log.Debug("Metrics collector: failed to get stats for %s: %v", server.Id, err)
@@ -482,7 +480,7 @@ func (c *Collector) collectDockerStats() {
 		}
 
 		c.updateMetrics(server.Id, func(m *ServerMetrics) {
-			// Recheck inside the lock, an agent sample may have landed
+			// Recheck under lock in case agent metrics arrived
 			if time.Since(m.AgentProcUpdated) > agentProcFreshFor {
 				m.CpuPercent = stats.CpuPercent
 				m.MemoryUsage = stats.MemoryUsage
@@ -564,7 +562,7 @@ func (c *Collector) dataPathMissing(serverID string) bool {
 	return m != nil && m.DataPathMissing
 }
 
-// Samples one server data dir and its volume
+// Calculates disk and world size for one server
 func (c *Collector) sampleDiskUsage(serverID, dataPath string) {
 	if dataPath == "" {
 		return
@@ -588,7 +586,7 @@ func (c *Collector) sampleDiskUsage(serverID, dataPath string) {
 		return
 	}
 
-	// A missing world means zero, other data still counts
+	// Treat missing world directory as zero world size
 	var totalWorldSize int64
 	if worldPaths, err := files.FindWorldDirs(dataPath); err == nil {
 		for _, worldPath := range worldPaths {
@@ -627,7 +625,7 @@ func (c *Collector) onLifecycleEvent(ctx context.Context, e events.Event) {
 			return
 		}
 		c.sampleDiskUsage(server.Id, server.DataPath)
-		// A fresh install may have changed the installed pack version
+		// Recheck modpack version after server start
 		if e.Type == v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_START {
 			c.checkModpackVersion(lookupCtx, server, nil)
 		}
@@ -655,13 +653,13 @@ func (c *Collector) RemoveMetrics(serverID string) {
 	c.clearLifecycle(serverID)
 }
 
-// Folds an SLP result into the container's health record
+// Updates container health state from one SLP check
 func (c *Collector) recordHealth(containerID string, startedAt time.Time, ok bool) {
 	c.healthMu.Lock()
 	defer c.healthMu.Unlock()
 
 	h := c.health[containerID]
-	// A different StartedAt means the container restarted, reset it
+	// Reset health history when container start time changes
 	if h == nil || !h.startedAt.Equal(startedAt) {
 		h = &containerHealth{startedAt: startedAt}
 		c.health[containerID] = h
@@ -682,7 +680,7 @@ func (c *Collector) clearHealth(containerID string) {
 
 // Implements docker.HealthChecker using the SLP ping record
 func (c *Collector) ContainerHealth(containerID string, startedAt time.Time) v1.ServerStatus {
-	// Module containers skip SLP health, docker state decides
+	// Skip SLP health checks for module containers
 	if !c.isServerContainer(containerID) {
 		return v1.ServerStatus_SERVER_STATUS_UNSPECIFIED
 	}
@@ -697,12 +695,12 @@ func (c *Collector) ContainerHealth(containerID string, startedAt time.Time) v1.
 	grace := c.collectorConfig.HealthStartupGrace
 	threshold := c.collectorConfig.HealthFailThreshold
 
-	// No record yet, collector hasn't pinged since (re)start
+	// No ping recorded yet for this container run
 	if h == nil || !record.startedAt.Equal(startedAt) {
 		if time.Since(startedAt) < grace {
 			return v1.ServerStatus_SERVER_STATUS_STARTING
 		}
-		// Long-running container with no data assumes healthy until proven otherwise
+		// Assume long-running container without data is healthy
 		return v1.ServerStatus_SERVER_STATUS_UNSPECIFIED
 	}
 
@@ -747,7 +745,7 @@ func (c *Collector) collectSLPData() {
 
 	slpClient := minecraft.NewSLPClient(c.collectorConfig.SLPTimeout)
 
-	// Recreated containers leave stale health records behind
+	// Drop health records for removed containers
 	live := make(map[string]bool, len(servers))
 	for _, server := range servers {
 		if server.ContainerId != "" {
@@ -767,13 +765,13 @@ func (c *Collector) collectSLPData() {
 			continue
 		}
 
-		// Agent-vouched servers only need a slow Motd refresh
+		// Throttle SLP pings when agent reports health and roster
 		if m := c.GetMetrics(server.Id); m.agentHealthProof() && m.agentRosterFresh() &&
 			time.Since(m.SLPLastUpdated) < 4*c.collectorConfig.SLPInterval {
 			continue
 		}
 
-		// Pings raw containers, must not consult GetContainerStatus here
+		// Read raw Docker state to avoid circular health lookup
 		info, err := c.docker.GetContainerRunInfo(ctx, server.ContainerId)
 		if err != nil || !info.Running || info.Paused {
 			c.clearHealth(server.ContainerId)
@@ -783,11 +781,10 @@ func (c *Collector) collectSLPData() {
 			continue
 		}
 
-		// Get container IP
 		containerIP, err := c.docker.ContainerIP(ctx, server.ContainerId)
 		if err != nil {
 			c.log.Debug("Metrics collector SLP: failed to get container IP for %s: %v", server.Id, err)
-			// A live ready agent session vouches when SLP cannot
+			// Fall back to agent readiness when container IP fails
 			c.recordHealth(server.ContainerId, info.StartedAt, c.GetMetrics(server.Id).agentHealthProof())
 			c.updateMetrics(server.Id, func(m *ServerMetrics) {
 				m.SlpAvailable = false
@@ -795,18 +792,17 @@ func (c *Collector) collectSLPData() {
 			continue
 		}
 
-		// SLP ping w/ server version for protocol
 		slpCtx, slpCancel := context.WithTimeout(ctx, c.collectorConfig.SLPTimeout)
 		port := int(server.Port)
 		if len(server.ProxyHostnames) > 0 || port == 0 {
-			port = docker.DefaultMinecraftPort // Proxy listens on default port (inside container)
+			port = docker.DefaultMinecraftPort // Proxied servers listen on default Minecraft port
 		}
 		result, err := slpClient.Ping(slpCtx, containerIP, port)
 		slpCancel()
 
 		if err != nil {
 			c.log.Debug("Metrics collector SLP: failed to ping %s (%s:%d): %v", server.Id, containerIP, port, err)
-			// Blocked SLP should not read unhealthy if agent vouches
+			// Keep healthy if agent is ready despite failed SLP
 			c.recordHealth(server.ContainerId, info.StartedAt, c.GetMetrics(server.Id).agentHealthProof())
 			c.updateMetrics(server.Id, func(m *ServerMetrics) {
 				m.SlpAvailable = false
@@ -816,7 +812,7 @@ func (c *Collector) collectSLPData() {
 
 		c.recordHealth(server.ContainerId, info.StartedAt, true)
 
-		// Fresh agent roster is authoritative, SLP must not clobber it
+		// Do not overwrite fresh agent player counts with SLP
 		c.updateMetrics(server.Id, func(m *ServerMetrics) {
 			m.SlpAvailable = true
 			m.SlpLatencyMs = result.LatencyMs
@@ -834,7 +830,7 @@ func (c *Collector) collectSLPData() {
 	}
 }
 
-// Compares each servers current health/player state against the previous state
+// Emits health events when container status transitions
 func (c *Collector) detectLifecycleEvents() {
 	if c.bus == nil {
 		return
@@ -861,14 +857,13 @@ func (c *Collector) detectLifecycleEvents() {
 			continue
 		}
 
-		// Fully down containers forget baseline so restart reseeds clean
+		// Clear baseline for stopped containers so restarts reseed
 		alive := status == v1.ServerStatus_SERVER_STATUS_RUNNING || status == v1.ServerStatus_SERVER_STATUS_UNHEALTHY || status == v1.ServerStatus_SERVER_STATUS_STARTING
 		if !alive {
 			c.clearLifecycle(server.Id)
 			continue
 		}
 
-		// "Healthy" == docker health check passing (StatusRunning)
 		healthy := status == v1.ServerStatus_SERVER_STATUS_RUNNING
 
 		prev, seen := c.getLifecycle(server.Id)

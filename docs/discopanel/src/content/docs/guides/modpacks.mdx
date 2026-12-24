@@ -15,18 +15,35 @@ You can also point an existing server at a pack from its properties tab:
 
 - **CurseForge**: paste the pack's page URL into **CurseForge Page URL**. To lock it to a specific file, use a URL ending in `/files/<id>` or fill in **CurseForge File ID**.
 - **Modrinth**: put the pack's name or URL in **Modrinth Modpack**. Lock a version with **Modrinth Version**.
-- **Your own pack**: upload a `.zip` or `.mrpack` on the Modpacks page, then create a server from it. CurseForge client exports, server packs and Modrinth launcher exports all work as they are. Don't rename a `.mrpack` to `.zip` or add a `manifest.json`: the panel reads `modrinth.index.json` directly.
+- **Your own pack**: click **Upload modpack** on the Modpacks page and pick a `.zip` or `.mrpack`, then create a server from it. CurseForge client exports, server packs and Modrinth launcher exports all work as they are. Don't rename a `.mrpack` to `.zip` or add a `manifest.json`: the panel reads `modrinth.index.json` directly.
 
 :::note
-CurseForge requires an API key for downloads. Get a free one at [console.curseforge.com](https://console.curseforge.com/#/api-keys) and paste it into DiscoPanel's global settings.
+CurseForge works through the default discohaus index without an API key. A personal API key is only needed when `index.enabled: false` (see [Configuration](/configuration/#hub)). Get a free one at [console.curseforge.com](https://console.curseforge.com/#/api-keys) and paste it into **CurseForge API Key** under **Settings > Server defaults**.
 :::
 
 ## Updating a pack
 
 Packs never update behind your back. Restarting a server keeps whatever version is installed.
 
-- If you pinned a version, change the pin and restart to move to it.
-- If you didn't, turn on **Force Re-Provision** in the server properties and restart. The newest version gets installed and the switch turns itself back off.
+### From the Settings tab
+
+For a server created from the Modpacks page, open the server's **Settings** tab. The **Modpack** section at the top shows the pack, the version that is **Installed**, and a line like "*version* is available" when a newer one has been published. While an update is waiting, an arrow icon in the server's header (**Modpack update available**) jumps straight to this section. **Ignore** silences the icon and notifications for that version until a newer one appears.
+
+1. Stop the server. The **Version** picker is locked while it runs.
+2. Pick a version from **Version**. Entries are marked **installed** or **newer**.
+3. Click **Install version**. The panel confirms with "Modpack set to *version*. Start the server to install it."
+4. Start the server. The new version is installed before it boots.
+
+**Install version** pins the server to the version you picked, so it stays there until you pick another.
+
+### Force Re-Provision
+
+**Force Re-Provision** reinstalls the server files on the next start and then turns itself back off. It is in the server's **Properties** tab, in the **Server Settings** category (or type its name into **Search properties...**). Properties are read-only while the server runs, so stop it first, turn the switch on, click **Save changes**, and start the server.
+
+What it installs depends on whether the pack is pinned:
+
+- **Pinned**: a **CurseForge Page URL** ending in `/files/<id>`, a **CurseForge File ID**, a **Modrinth Version**, or a version chosen with **Install version** all pin the pack. Force Re-Provision reinstalls that same version, not the newest. To move to a newer version, change the pin (or use **Install version**) instead.
+- **Not pinned**: Force Re-Provision installs the latest version: the pack's main file on CurseForge, or on Modrinth the newest version allowed by **Modrinth Modpack Version Type** (release by default).
 
 Config files you've edited and mods you've added yourself are left alone during updates.
 

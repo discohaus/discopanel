@@ -12,7 +12,7 @@ type IndexError struct {
 	Origin  string `json:"origin"`
 }
 
-// Parses an index error body
+// Parses an upstream index error response body
 func ParseIndexError(reqURL *url.URL, body []byte) *IndexError {
 	st := current.Load()
 	if reqURL == nil || !strings.EqualFold(reqURL.Host, st.index.Host) {

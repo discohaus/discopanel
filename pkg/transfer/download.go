@@ -8,13 +8,13 @@ import (
 	"github.com/google/uuid"
 )
 
-// A prepared download
+// Active download session metadata
 type DownloadSession struct {
 	ID          string
-	FilePath    string // file to serve
-	Filename    string // suggested download filename
+	FilePath    string
+	Filename    string
 	TotalSize   int64
-	DeleteAfter bool // if true, file is deleted on session cleanup
+	DeleteAfter bool // Deletes FilePath when session expires or cleans up
 	ExpiresAt   time.Time
 }
 
@@ -22,7 +22,7 @@ func (s *DownloadSession) expiry() time.Time {
 	return s.ExpiresAt
 }
 
-// Handles download sessions and their temp-file lifecycle
+// Manages download sessions and temporary file cleanup
 type DownloadManager struct {
 	store      *store[*DownloadSession]
 	tempDir    string
@@ -30,7 +30,7 @@ type DownloadManager struct {
 	log        *logger.Logger
 }
 
-// New download manager and starts the cleanup loop
+// Creates a download manager with periodic session cleanup
 func NewDownloadManager(tempDir string, sessionTTL time.Duration, log *logger.Logger) *DownloadManager {
 	if err := os.MkdirAll(tempDir, 0755); err != nil {
 		log.Error("Failed to create download temp directory: %v", err)
@@ -62,12 +62,11 @@ func (m *DownloadManager) InitSession(filePath, filename string, totalSize int64
 		ExpiresAt:   time.Now().Add(m.sessionTTL),
 	}
 	m.store.put(session.ID, session)
-	// Id is the credential, logs get a stub only
+	// Log only ID prefix since full ID authorizes download
 	m.log.Info("Download session created: %s (file: %s, size: %d)", session.ID[:8], filename, totalSize)
 	return session
 }
 
-// Get session by ID
 func (m *DownloadManager) GetSession(id string) (*DownloadSession, error) {
 	session, ok := m.store.get(id)
 	if !ok {
@@ -80,12 +79,10 @@ func (m *DownloadManager) GetSession(id string) (*DownloadSession, error) {
 	return session, nil
 }
 
-// Cleanup session and its temp file
 func (m *DownloadManager) CleanupSession(id string) {
 	m.store.remove(id)
 }
 
-// Stop manager and clean up sessions
 func (m *DownloadManager) Stop() {
 	m.store.stop()
 }

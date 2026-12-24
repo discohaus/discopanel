@@ -12,17 +12,16 @@ import (
 	"github.com/discohaus/discopanel/pkg/transfer"
 )
 
-// Compile-time check that UploadService implements the interface
 var _ discopanelv1connect.UploadServiceHandler = (*UploadService)(nil)
 
-// UploadService implements the Upload service
+// Handles chunked file upload sessions
 type UploadService struct {
 	manager *transfer.UploadManager
 	cfg     *config.Config
 	log     *logger.Logger
 }
 
-// NewUploadService creates a new upload service
+// Creates a new upload service
 func NewUploadService(manager *transfer.UploadManager, cfg *config.Config, log *logger.Logger) *UploadService {
 	return &UploadService{
 		manager: manager,
@@ -31,7 +30,7 @@ func NewUploadService(manager *transfer.UploadManager, cfg *config.Config, log *
 	}
 }
 
-// InitUpload creates a new upload session
+// Creates a new chunked upload session
 func (s *UploadService) InitUpload(ctx context.Context, req *connect.Request[v1.InitUploadRequest]) (*connect.Response[v1.InitUploadResponse], error) {
 	msg := req.Msg
 
@@ -43,13 +42,13 @@ func (s *UploadService) InitUpload(ctx context.Context, req *connect.Request[v1.
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("total_size must be positive"))
 	}
 
-	chunkSize := msg.ChunkSize // Client override of chunk size
+	chunkSize := msg.ChunkSize
 	if chunkSize > int32(s.cfg.Upload.MaxChunkSize) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("max chunk size exceeded by client override during init session"))
 	}
 
 	if chunkSize <= 0 {
-		chunkSize = int32(s.cfg.Upload.DefaultChunkSize) // Set to server default
+		chunkSize = int32(s.cfg.Upload.DefaultChunkSize)
 	}
 
 	session, err := s.manager.InitSession(msg.Filename, msg.TotalSize, chunkSize)
@@ -67,7 +66,7 @@ func (s *UploadService) InitUpload(ctx context.Context, req *connect.Request[v1.
 	}), nil
 }
 
-// GetUploadStatus returns the status of an upload session
+// Returns progress and missing chunks for an upload session
 func (s *UploadService) GetUploadStatus(ctx context.Context, req *connect.Request[v1.GetUploadStatusRequest]) (*connect.Response[v1.GetUploadStatusResponse], error) {
 	msg := req.Msg
 
@@ -103,7 +102,7 @@ func (s *UploadService) GetUploadStatus(ctx context.Context, req *connect.Reques
 	}), nil
 }
 
-// UploadChunk uploads a single chunk
+// Stores one uploaded file chunk
 func (s *UploadService) UploadChunk(ctx context.Context, req *connect.Request[v1.UploadChunkRequest]) (*connect.Response[v1.UploadChunkResponse], error) {
 	msg := req.Msg
 
@@ -133,7 +132,6 @@ func (s *UploadService) UploadChunk(ctx context.Context, req *connect.Request[v1
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to write chunk"))
 	}
 
-	// Get updated session status
 	bytesReceived, _, chunksReceived, _, _, _, _ := s.manager.GetSessionStatus(msg.SessionId)
 
 	return connect.NewResponse(&v1.UploadChunkResponse{
@@ -144,7 +142,7 @@ func (s *UploadService) UploadChunk(ctx context.Context, req *connect.Request[v1
 	}), nil
 }
 
-// CancelUpload cancels an upload session and cleans up
+// Cancels an upload session and removes temp files
 func (s *UploadService) CancelUpload(ctx context.Context, req *connect.Request[v1.CancelUploadRequest]) (*connect.Response[v1.CancelUploadResponse], error) {
 	msg := req.Msg
 

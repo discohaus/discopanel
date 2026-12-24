@@ -7,16 +7,16 @@ import (
 	"strings"
 )
 
-// Version string shown when nothing stamped the build
+// Fallback version string when build metadata is missing
 const UnknownVersion = "unknown"
 
-// Panel version from env, stamp, home file, then vcs revision
+// Resolves version from env, ldflags, home file, or VCS
 func ResolvedVersion() string {
 	if v := AppVersion(); v != "" {
 		return v
 	}
 
-	// Version file stored in home wins over build info
+	// Check ~/.discopanel version file before VCS build info
 	if home, err := os.UserHomeDir(); err == nil {
 		versionFile := filepath.Join(home, ".discopanel")
 		if data, err := os.ReadFile(versionFile); err == nil {

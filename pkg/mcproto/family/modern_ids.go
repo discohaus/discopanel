@@ -7,7 +7,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/mcdata"
 )
 
-// Play state ids for one modern protocol group
+// Packet IDs and wire flags for a protocol version
 type ModernIDs struct {
 	// Clientbound
 	JoinGame         int32
@@ -50,7 +50,7 @@ type ModernIDs struct {
 	TeleportConfirm int32
 	ClientCommand   int32
 
-	// Config state ids for the group
+	// Configuration state packet IDs
 	CfgFinishCB     int32
 	CfgRegistryData int32
 	CfgFeatureFlags int32
@@ -64,83 +64,83 @@ type ModernIDs struct {
 	CfgPongSB       int32
 	CfgUpdateTags   int32
 
-	// Registry facts riding along with the group
+	// Protocol-specific registry IDs and wire format flags
 	PlayerTypeID int32
-	// Chunk block entity id for beacons in the group
+	// Beacon block entity type ID
 	BeaconEntity int32
-	// Chunk block entity id for signs in the group
+	// Sign block entity type ID
 	SignEntity int32
-	// Player spawn packet id when the era has one
+	// Legacy spawn player packet ID or -1
 	SpawnPlayer int32
-	// Movement flags widen at this group when true
+	// Uses 1.21.2+ wide player position sync packet
 	WideTeleport bool
-	// Heightmaps ride as varint arrays when true
+	// Encodes chunk heightmaps as VarInt arrays
 	VarIntHeightmaps bool
-	// Chunk data arrays drop their length prefix when true
+	// Omits array length prefixes inside chunk sections
 	UnprefixedSections bool
-	// Sections carry a fluid count when true
+	// Includes fluid block count in chunk sections
 	FluidCounts bool
-	// Serverbound chat carries the checksum byte when true
+	// Serverbound chat packets include a checksum byte
 	ChatChecksum bool
-	// Login success carries the strict handling flag when true
+	// Login success includes strict error handling boolean
 	StrictFlag bool
-	// Spawn velocity rides the packed vec when true
+	// Entity spawn uses packed low-precision velocity
 	LpVelocity bool
-	// Spawn position carries dimension and pitch when true
+	// Spawn position packet includes dimension and pitch
 	GlobalRespawn bool
-	// Time rides world clock updates when true
+	// Uses world clock format for time updates
 	ClockTime bool
-	// Registries use the attribute shape when true
+	// Uses attribute-based dimension and biome registry format
 	AttribRegistries bool
-	// Login play carries the online mode flag when true
+	// Join game packet includes online mode flag
 	LoginOnlineFlag bool
-	// Login success carries a session uuid when true
+	// Login success includes a session UUID
 	LoginSessionID bool
-	// Config registries ride one compound when true
+	// Sends all configuration registries in one NBT compound
 	RegistryCompound bool
-	// Join game names the dimension type when true
+	// Join game identifies dimension type by string
 	DimTypeString bool
-	// Chat and kick text ride json strings when true
+	// Encodes chat and disconnect text as JSON strings
 	JSONText bool
-	// Join game carries the codec, no config state
+	// Skips configuration phase and embeds codec in join
 	NoConfigPhase bool
-	// Network nbt still carries named roots when true
+	// Network NBT packets include an empty root name
 	NamedNBT bool
-	// Position syncs end with a dismount flag when true
+	// Player position sync ends with dismount vehicle flag
 	SyncDismount bool
-	// Sign lines live in four text rows when true
+	// Uses legacy Text1-Text4 fields for sign NBT
 	SignTextRows bool
-	// Player info rides the action list shape when true
+	// Uses legacy action-based player info packet format
 	OldPlayerInfo bool
-	// Light data opens with a trust flag when true
+	// Light data begins with trust edges boolean
 	TrustEdges bool
-	// Chat rides the old chat packet when true
+	// Uses pre-1.19 chat packet with sender UUID
 	LegacyChatPacket bool
-	// System chat ends with a type id when true
+	// System chat ends with VarInt message type ID
 	ChatTypeVarInt bool
-	// Login success carries no properties when true
+	// Login success omits profile properties array
 	LoginNoProps bool
-	// Chunks use masks with biome arrays when true
+	// Uses pre-1.18 chunk bitmasks and 1024-int biome arrays
 	BiomeIntArray bool
-	// Section and light masks are varints when true
+	// Uses VarInt masks for pre-1.17 chunks and light
 	VarIntMask bool
-	// Spawn position carries no angle when true
+	// Spawn position packet omits spawn angle float
 	SpawnPosNoAngle bool
-	// Join game repeats the dimension inline when true
+	// Join game embeds current dimension NBT inline
 	DimensionInline bool
-	// Join game lacks simulation distance when true
+	// Join game omits simulation distance field
 	NoSimDistance bool
-	// Entity position syncs ride a position path when true
+	// Entity position sync includes interpolation path type
 	PathedPosSync bool
-	// Previous game mode rides an optional varint when true
+	// Encodes previous game mode as an optional VarInt
 	VarIntPrevMode bool
-	// Light masks ride as byte arrays when true
+	// Encodes light bitsets as VarInt-prefixed byte arrays
 	ByteMasks bool
-	// Separate light packet id when the era has one
+	// Standalone update light packet ID or -1
 	UpdateLight int32
 }
 
-// Ids for protocol 754, masks still ride varints
+// Packet IDs for protocol 754 (1.16.5)
 var legacy754 = ModernIDs{
 	JoinGame: 0x24, KeepAliveCB: 0x1f, ChunkData: 0x20, UnloadChunk: 0x1c,
 	DisconnectCB: 0x19, PlayerInfoUpdate: 0x32, PlayerInfoRemove: -1,
@@ -163,7 +163,7 @@ var legacy754 = ModernIDs{
 	DimensionInline: true, NoSimDistance: true,
 }
 
-// Ids for protocols 755 and 756, light rides alone
+// Packet IDs for protocols 755-756 (1.17-1.17.1)
 var legacy755 = ModernIDs{
 	JoinGame: 0x26, KeepAliveCB: 0x21, ChunkData: 0x22, UnloadChunk: 0x1d,
 	DisconnectCB: 0x1a, PlayerInfoUpdate: 0x36, PlayerInfoRemove: -1,
@@ -185,7 +185,7 @@ var legacy755 = ModernIDs{
 	LoginNoProps: true, BiomeIntArray: true, DimensionInline: true, NoSimDistance: true,
 }
 
-// Ids for protocols 757 and 758, chunks carry light
+// Packet IDs for protocols 757-758 (1.18-1.18.2)
 var legacy757 = ModernIDs{
 	JoinGame: 0x26, KeepAliveCB: 0x21, ChunkData: 0x22, UnloadChunk: 0x1d,
 	DisconnectCB: 0x1a, PlayerInfoUpdate: 0x36, PlayerInfoRemove: -1,
@@ -208,7 +208,7 @@ var legacy757 = ModernIDs{
 	LoginNoProps: true, DimensionInline: true,
 }
 
-// Ids for protocol 759, chat signing arrives
+// Packet IDs for protocol 759 (1.19)
 var legacy759 = ModernIDs{
 	JoinGame: 0x23, KeepAliveCB: 0x1e, ChunkData: 0x1f, UnloadChunk: 0x1a,
 	DisconnectCB: 0x17, PlayerInfoUpdate: 0x34, PlayerInfoRemove: -1,
@@ -230,7 +230,7 @@ var legacy759 = ModernIDs{
 	SyncDismount: true, OldPlayerInfo: true, TrustEdges: true, ChatTypeVarInt: true,
 }
 
-// Ids for protocol 760, one more signing pass
+// Packet IDs for protocol 760 (1.19.1-1.19.2)
 var legacy760 = ModernIDs{
 	JoinGame: 0x25, KeepAliveCB: 0x20, ChunkData: 0x21, UnloadChunk: 0x1c,
 	DisconnectCB: 0x19, PlayerInfoUpdate: 0x37, PlayerInfoRemove: -1,
@@ -252,7 +252,7 @@ var legacy760 = ModernIDs{
 	SyncDismount: true, OldPlayerInfo: true, TrustEdges: true, ChatTypeVarInt: true,
 }
 
-// Ids for protocol 761, join game carries the codec
+// Packet IDs for protocol 761 (1.19.3)
 var legacy761 = ModernIDs{
 	JoinGame: 0x24, KeepAliveCB: 0x1f, ChunkData: 0x20, UnloadChunk: 0x1b,
 	DisconnectCB: 0x17, PlayerInfoUpdate: 0x36, PlayerInfoRemove: 0x35,
@@ -274,7 +274,7 @@ var legacy761 = ModernIDs{
 	SyncDismount: true, SignTextRows: true,
 }
 
-// Ids for protocols 762 and 763, codec still in join
+// Packet IDs for protocols 762-763 (1.19.4-1.20.1)
 var legacy762 = ModernIDs{
 	JoinGame: 0x28, KeepAliveCB: 0x23, ChunkData: 0x24, UnloadChunk: 0x1e,
 	DisconnectCB: 0x1a, PlayerInfoUpdate: 0x3a, PlayerInfoRemove: 0x39,
@@ -295,7 +295,7 @@ var legacy762 = ModernIDs{
 	NoConfigPhase: true, NamedNBT: true, JSONText: true,
 }
 
-// Ids for protocols 764, config phase without known packs
+// Packet IDs for protocol 764 (1.20.2)
 var legacy764 = ModernIDs{
 	JoinGame: 0x29, KeepAliveCB: 0x24, ChunkData: 0x25, UnloadChunk: 0x1f,
 	DisconnectCB: 0x1b, PlayerInfoUpdate: 0x3c, PlayerInfoRemove: 0x3b,
@@ -316,7 +316,7 @@ var legacy764 = ModernIDs{
 	RegistryCompound: true, DimTypeString: true, JSONText: true,
 }
 
-// Ids for protocol 765, chat text turned to nbt
+// Packet IDs for protocol 765 (1.20.3-1.20.4)
 var legacy765 = ModernIDs{
 	JoinGame: 0x29, KeepAliveCB: 0x24, ChunkData: 0x25, UnloadChunk: 0x1f,
 	DisconnectCB: 0x1b, PlayerInfoUpdate: 0x3c, PlayerInfoRemove: 0x3b,
@@ -337,7 +337,7 @@ var legacy765 = ModernIDs{
 	RegistryCompound: true, DimTypeString: true,
 }
 
-// Ids for protocols 766 and 767, jars predating packet reports
+// Packet IDs for protocols 766-767 (1.20.5-1.21.1)
 var legacy766 = ModernIDs{
 	JoinGame: 0x2b, KeepAliveCB: 0x26, ChunkData: 0x27, UnloadChunk: 0x21,
 	DisconnectCB: 0x1d, PlayerInfoUpdate: 0x3e, PlayerInfoRemove: 0x3d,
@@ -357,7 +357,7 @@ var legacy766 = ModernIDs{
 	SpawnPlayer: -1, UpdateLight: -1,
 }
 
-// Legacy tables share the sign entity id and tag id gap
+// Initialize shared sign entity and missing tag IDs
 func init() {
 	for _, ids := range []*ModernIDs{&legacy754, &legacy755, &legacy757, &legacy759, &legacy760, &legacy761, &legacy762, &legacy764, &legacy765} {
 		ids.SignEntity = 7
@@ -365,7 +365,7 @@ func init() {
 	}
 }
 
-// Layout flags switched on from one protocol onward
+// Wire format flags enabled at protocol thresholds
 var eraFlags = []struct {
 	floor int32
 	apply func(ids *ModernIDs)
@@ -381,7 +381,7 @@ var eraFlags = []struct {
 	{777, func(ids *ModernIDs) { ids.PathedPosSync, ids.VarIntPrevMode, ids.ByteMasks = true, true, true }},
 }
 
-// First protocol whose tables come from generated data
+// First protocol using embedded mcdata tables
 const dataFloor = 766
 
 var (
@@ -389,7 +389,7 @@ var (
 	dataIDs   = map[int32]*ModernIDs{}
 )
 
-// Group table for one modern protocol
+// Returns packet IDs and flags for a protocol
 func ModernIDsFor(protocol int32) *ModernIDs {
 	switch protocol {
 	case 754:
@@ -435,7 +435,7 @@ func ModernIDsFor(protocol int32) *ModernIDs {
 	return ids
 }
 
-// Packet names the modern codec binds from generated tables
+// Packet name bindings for embedded mcdata tables
 var (
 	playClientboundNames = map[string]func(*ModernIDs) *int32{
 		"login":                      func(i *ModernIDs) *int32 { return &i.JoinGame },
@@ -495,10 +495,10 @@ var (
 	}
 )
 
-// Position sync arrived with 768, older data eras teleport instead
+// First protocol using entity_position_sync instead of teleport
 const posSyncFloor = 768
 
-// Binds one generated table into the codec id shape
+// Builds ModernIDs from an embedded mcdata protocol
 func idsFromData(p *mcdata.Protocol) (*ModernIDs, error) {
 	ids := &ModernIDs{SpawnPlayer: -1, UpdateLight: -1, EntityPosSync: -1}
 	if !p.HasPackets() {
@@ -557,7 +557,7 @@ func idsFromData(p *mcdata.Protocol) (*ModernIDs, error) {
 	return ids, nil
 }
 
-// Rejects generated tables the codec cannot bind
+// Validates that mcdata protocol has all required entries
 func ValidateData(p *mcdata.Protocol) error {
 	if p.Protocol < dataFloor {
 		return fmt.Errorf("protocol %d predates generated tables", p.Protocol)
@@ -581,10 +581,10 @@ func ValidateData(p *mcdata.Protocol) error {
 	return nil
 }
 
-// Oldest protocol the codec speaks
+// Minimum supported modern protocol number
 const ModernFloor = 754
 
-// Newest protocol with generated tables
+// Returns highest supported protocol number
 func NewestProtocol() int32 {
 	return mcdata.Newest()
 }

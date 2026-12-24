@@ -19,7 +19,7 @@ const (
 	ModsClassID     = 6
 )
 
-// CurseForge v1 API base: api.curseforge.com directly, the index's /curseforge prefix otherwise
+// Returns CurseForge v1 API base URL
 func BaseURL() string {
 	return hub.CurseForge() + "/v1"
 }
@@ -29,8 +29,7 @@ type Client struct {
 	http   *indexers.HTTPClient
 }
 
-// Builds a client, the key header goes out only when a key was given
-// Through the index the hub answers with its own key
+// Creates a CurseForge client attaching x-api-key only when provided
 func NewClient(apiKey string, userAgent string) *Client {
 	var headers map[string]string
 	if apiKey != "" {
@@ -42,7 +41,7 @@ func NewClient(apiKey string, userAgent string) *Client {
 	}
 }
 
-// True when a request cannot proceed: no key and upstreams are contacted directly
+// Reports whether direct CurseForge calls lack an API key
 func (c *Client) missingKey() bool {
 	return c.apiKey == "" && !hub.IndexEnabled()
 }
@@ -225,13 +224,13 @@ func (c *Client) SearchProjects(ctx context.Context, query string, classID int, 
 	return &result, nil
 }
 
-// Files per page, the api maximum
+// Maximum files returned per CurseForge API page
 const filesPageSize = 50
 
-// Deepest offset the api serves
+// Maximum pagination offset supported by CurseForge API
 const filesMaxOffset = 10000
 
-// Pages through every file of a project, newest first
+// Fetches all files for a project across paginated responses
 func (c *Client) GetModpackFiles(ctx context.Context, modID int, gameVersion string, modLoader ModLoaderType) ([]File, error) {
 	if c.missingKey() {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
@@ -258,7 +257,7 @@ func (c *Client) GetModpackFiles(ctx context.Context, modID int, gameVersion str
 		if err := c.http.DoJSON(ctx, endpoint, &result); err != nil {
 			return nil, err
 		}
-		// A page adding nothing new means the upstream ignores offsets
+		// Stop paging if upstream ignores offset and repeats entries
 		added := 0
 		for _, f := range result.Data {
 			if !seen[f.ID] {
@@ -291,7 +290,7 @@ func (c *Client) GetModpack(ctx context.Context, modID int) (*Modpack, error) {
 	return &result.Data, nil
 }
 
-// Resolves a project of any class by slug
+// Looks up a CurseForge project by slug
 func (c *Client) GetModBySlug(ctx context.Context, slug string, classID int) (*Modpack, error) {
 	if c.missingKey() {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
@@ -345,13 +344,13 @@ func (c *Client) GetFilesByIDs(ctx context.Context, fileIDs []int) ([]File, erro
 	return result.Data, nil
 }
 
-// One exact fingerprint hit with its file metadata
+// Exact CurseForge fingerprint match and file metadata
 type FingerprintMatch struct {
 	ID   int  `json:"id"`
 	File File `json:"file"`
 }
 
-// Identifies files by murmur2 fingerprint, unknown prints drop out
+// Looks up CurseForge files matching murmur2 fingerprints
 func (c *Client) GetFingerprintMatches(ctx context.Context, fingerprints []uint32) ([]FingerprintMatch, error) {
 	if c.missingKey() {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
@@ -369,7 +368,7 @@ func (c *Client) GetFingerprintMatches(ctx context.Context, fingerprints []uint3
 	return result.Data.ExactMatches, nil
 }
 
-// Bulk-fetches mod metadata for class and slug resolution
+// Bulk-fetches mod metadata by project ID
 func (c *Client) GetModsByIDs(ctx context.Context, modIDs []int) ([]Modpack, error) {
 	if c.missingKey() {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
@@ -385,7 +384,7 @@ func (c *Client) GetModsByIDs(ctx context.Context, modIDs []int) ([]Modpack, err
 	return result.Data, nil
 }
 
-// Resolves CDN download url, empty if author blocked distribution
+// Fetches download URL or empty when author blocks distribution
 func (c *Client) GetFileDownloadURL(ctx context.Context, modID, fileID int) (string, error) {
 	if c.missingKey() {
 		return "", indexers.NewAuthConfigError("fuego", "API key not configured")
@@ -401,7 +400,7 @@ func (c *Client) GetFileDownloadURL(ctx context.Context, modID, fileID int) (str
 			if verr := c.verifyKey(ctx); verr != nil {
 				return "", verr
 			}
-			return "", nil // Key works so author blocked distribution
+			return "", nil // Valid key with 403 means author blocked third-party distribution
 		}
 		return "", err
 	}
@@ -416,7 +415,7 @@ var (
 	keyVerdicts  = map[string]error{}
 )
 
-// Probes a cheap endpoint once to judge the key
+// Checks API key validity once and caches the result
 func (c *Client) verifyKey(ctx context.Context) error {
 	keyVerdictMu.Lock()
 	verdict, known := keyVerdicts[c.apiKey]
@@ -447,7 +446,7 @@ func (c *Client) verifyKey(ctx context.Context) error {
 	return verdict
 }
 
-// Resolves a file download url, CDN guess covers withheld urls
+// Resolves file download URL with CDN fallback when withheld
 func (c *Client) ResolveDownloadURL(ctx context.Context, modID int, file *File) (string, error) {
 	dlURL := file.DownloadURL
 	if dlURL == "" {
@@ -466,7 +465,7 @@ func (c *Client) ResolveDownloadURL(ctx context.Context, modID int, file *File) 
 	return dlURL, nil
 }
 
-// Strongest hash CurseForge published for the file
+// Returns the strongest available file hash preferring SHA1
 func (f *File) BestHash() (string, string) {
 	for _, h := range f.Hashes {
 		if h.Algo == 1 {
@@ -481,7 +480,7 @@ func (f *File) BestHash() (string, string) {
 	return "", ""
 }
 
-// Builds Forge CDN url for an API-withheld file
+// Constructs Forge CDN fallback URL for withheld files
 func CDNDownloadURL(fileID int, fileName string) string {
 	if fileID <= 0 || fileName == "" {
 		return ""

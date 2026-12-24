@@ -5,14 +5,14 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/pprof"
-	"strings"
 	"time"
 
 	"github.com/discohaus/discopanel/internal/auth"
 	"github.com/discohaus/discopanel/pkg/logger"
+	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 )
 
-// Serves a heap profile to admins, gc=1 collects first
+// Serves heap profile to admins with optional GC via gc=1
 func NewHeapProfileHandler(authManager *auth.Manager, log *logger.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -25,7 +25,8 @@ func NewHeapProfileHandler(authManager *auth.Manager, log *logger.Logger) http.H
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if !holdsAdminRole(user.Roles) {
+		ctx := auth.WithUser(r.Context(), user)
+		if !authManager.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SETTINGS, optionsv1.ActionType_ACTION_TYPE_UPDATE) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -41,14 +42,4 @@ func NewHeapProfileHandler(authManager *auth.Manager, log *logger.Logger) http.H
 			log.Error("Failed to write heap profile: %v", err)
 		}
 	})
-}
-
-// True when the role list carries the admin role
-func holdsAdminRole(roles []string) bool {
-	for _, role := range roles {
-		if strings.EqualFold(role, "admin") {
-			return true
-		}
-	}
-	return false
 }

@@ -68,14 +68,14 @@
 	);
 
 	let activeTab = $derived.by(() => {
-		// Old routing bookmarks land on the network tab
+		// Redirect legacy routing tab query to network
 		const raw = page.url.searchParams.get('tab');
 		const requested = raw === 'routing' ? 'network' : raw;
 		if (requested && visibleTabs.some((t) => t.key === requested)) return requested;
 		return defaultTab;
 	});
 
-	// Fresh tab always opens scrolled to the top
+	// Reset tab scroll position on tab switch
 	$effect(() => {
 		void activeTab;
 		tabPane?.scrollTo({ top: 0 });
@@ -119,7 +119,7 @@
 		}
 	}
 
-	// Fetch once when permission is known
+	// Fetch global settings once permissions load
 	let fetchedGlobal = false;
 	$effect(() => {
 		if (showSettings && !fetchedGlobal) {

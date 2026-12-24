@@ -1,5 +1,4 @@
-// Package telemetry sends the hourly heartbeat to the discohaus hub and
-// keeps the hub's last answer for the release check
+// Sends periodic telemetry heartbeats and caches hub release responses
 package telemetry
 
 import (
@@ -12,7 +11,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Bounds the hub enforces on a heartbeat, exceeding any is a rejected request
+// Field size limits enforced by the hub heartbeat endpoint
 const (
 	maxShort   = 64
 	maxOSArch  = 32
@@ -23,7 +22,7 @@ const (
 	maxPort    = 65_535
 )
 
-// Everything one heartbeat is built from
+// Snapshot of panel state used to build a heartbeat
 type Facts struct {
 	InstallID     string
 	Version       string
@@ -32,16 +31,15 @@ type Facts struct {
 	DockerVersion string
 	Servers       []*v1.Server
 	Modules       []*v1.Module
-	// Runtime image references the servers run on
+	// Docker runtime image references configured for servers
 	RuntimeImages []string
-	// Last diagnostics report, nil before the first run
+	// Most recent diagnostics report or nil if none
 	Report    *v1.DiagnosticReport
 	PanelPort int
 	Uptime    time.Duration
 }
 
-// Wire name of a loader: the proto enum name without its prefix, lowercase
-// Unspecified is the empty string
+// Converts mod loader enum to lowercase wire name
 func LoaderName(l v1.ModLoader) string {
 	if l == v1.ModLoader_MOD_LOADER_UNSPECIFIED {
 		return ""
@@ -49,7 +47,7 @@ func LoaderName(l v1.ModLoader) string {
 	return strings.ToLower(strings.TrimPrefix(l.String(), "MOD_LOADER_"))
 }
 
-// Drops control characters and cuts the string to max runes
+// Strips control characters and truncates to max runes
 func clean(s string, max int) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -67,7 +65,7 @@ func clean(s string, max int) string {
 	return b.String()
 }
 
-// Clamps a count into the hub's accepted range
+// Clamps count between zero and maxCount
 func count(n int) int32 {
 	if n < 0 {
 		return 0
@@ -78,7 +76,7 @@ func count(n int) int32 {
 	return int32(n)
 }
 
-// Distinct cleaned values, sorted, at most limit of them
+// Returns sorted unique cleaned values up to limit
 func distinct(values []string, maxLen, limit int) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(values))
@@ -97,7 +95,7 @@ func distinct(values []string, maxLen, limit int) []string {
 	return out
 }
 
-// Servers grouped by loader and Minecraft version, sorted, at most maxServers groups
+// Groups and counts servers by loader and Minecraft version
 func summarizeServers(servers []*v1.Server) []hub.ServerSummary {
 	type key struct{ loader, mc string }
 	counts := map[key]int{}
@@ -123,7 +121,7 @@ func summarizeServers(servers []*v1.Server) []hub.ServerSummary {
 	return out
 }
 
-// Module usage as the distinct template ids, a module without one counts by name
+// Returns unique module template IDs, falling back to names
 func summarizeModules(modules []*v1.Module) []string {
 	names := make([]string, 0, len(modules))
 	for _, m := range modules {
@@ -139,7 +137,7 @@ func summarizeModules(modules []*v1.Module) []string {
 	return distinct(names, maxShort, maxList)
 }
 
-// Builds the heartbeat the hub accepts from the gathered facts
+// Builds a sanitized hub heartbeat payload from panel facts
 func BuildPayload(f Facts) *hub.HeartbeatRequest {
 	port := f.PanelPort
 	if port < 0 {

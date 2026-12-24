@@ -1,12 +1,23 @@
 package mcconsole
 
 import (
+	"context"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 )
 
-// One node of a parsed vanilla help syntax tree
+const (
+	maxHelpLookupsPerRequest = 2
+	maxExpandedPaths         = 512
+	maxWildcardDepth         = 8
+	maxComposeDepth          = 16
+)
+
+var safeHelpTokenRegex = regexp.MustCompile(`^[a-zA-Z0-9_:-]{1,64}$`)
+
+// Node in a parsed vanilla help syntax tree
 type VanillaToken struct {
 	Children       []*VanillaToken
 	Text           string
@@ -16,7 +27,7 @@ type VanillaToken struct {
 	isWildcard     bool
 }
 
-// One base command with its argument tree
+// Base command with its parsed argument tree
 type VanillaCommand struct {
 	Text     string
 	Children []*VanillaToken
@@ -33,15 +44,15 @@ func findCommand(commands []*VanillaCommand, name string) *VanillaCommand {
 	return nil
 }
 
-// Predicts vanilla help syntax commands, expanding lazily
+// Lazy completion engine for Brigadier help output
 type VanillaEngine struct {
 	Commands         []*VanillaCommand
-	helpFunc         func(command string) (string, error)
+	helpFunc         func(ctx context.Context, command string) (string, error)
 	argumentMappings map[string]func() []MappedValue
 	expandedPaths    map[string]bool
 }
 
-// Builds an engine that reads help over the command provider
+// Creates a vanilla completion engine
 func NewVanillaEngine(commandProvider CommandProvider, playerListProvider PlayerListProvider) *VanillaEngine {
 	return &VanillaEngine{
 		helpFunc:         helpLookup(commandProvider),
@@ -100,15 +111,24 @@ func vanillaArgumentMappings(playerListProvider PlayerListProvider) map[string]f
 	}
 }
 
-func (e *VanillaEngine) EnsureCommandsLoaded() error {
+func (e *VanillaEngine) EnsureCommandsLoaded(ctx context.Context) error {
 	if len(e.Commands) == 0 {
-		return e.LoadCommands()
+		return e.LoadCommands(ctx)
 	}
 	return nil
 }
 
-func (e *VanillaEngine) LoadCommands() error {
-	rawHelp, err := e.helpFunc("")
+func (e *VanillaEngine) LoadCommands(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.helpFunc == nil {
+		return nil
+	}
+	rawHelp, err := e.helpFunc(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -116,12 +136,26 @@ func (e *VanillaEngine) LoadCommands() error {
 	return nil
 }
 
-func (e *VanillaEngine) expandPath(path []string) {
+func (e *VanillaEngine) expandPath(ctx context.Context, path []string, remainingLookups *int) {
+	if len(path) == 0 || (remainingLookups != nil && *remainingLookups <= 0) {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	for _, seg := range path {
+		if !safeHelpTokenRegex.MatchString(seg) {
+			return
+		}
+	}
 	if e.expandedPaths == nil {
 		e.expandedPaths = make(map[string]bool)
 	}
 	pathKey := strings.Join(path, " ")
-	if pathKey == "" || e.expandedPaths[pathKey] {
+	if e.expandedPaths[pathKey] {
+		return
+	}
+	if len(e.expandedPaths) >= maxExpandedPaths {
 		return
 	}
 
@@ -129,17 +163,43 @@ func (e *VanillaEngine) expandPath(path []string) {
 	if e.helpFunc == nil {
 		return
 	}
+	if remainingLookups != nil {
+		*remainingLookups--
+	}
 
-	rawHelp, err := e.helpFunc(pathKey)
-	if err != nil || strings.TrimSpace(rawHelp) == "" {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawHelp, err := e.helpFunc(ctx, pathKey)
+	if err != nil {
+		if ctx.Err() != nil {
+			delete(e.expandedPaths, pathKey)
+		}
+		return
+	}
+	if strings.TrimSpace(rawHelp) == "" {
 		return
 	}
 
 	e.Commands = e.loadCommandsFromRawHelpWithQuery(rawHelp, path)
 }
 
-func (e *VanillaEngine) GetPredictions(command string) ([]*Token, error) {
-	err := e.EnsureCommandsLoaded()
+func (e *VanillaEngine) GetPredictions(ctx context.Context, command string) ([]*Token, error) {
+	if err := validateHelpInput(command); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	remainingLookups := maxHelpLookupsPerRequest
+	return e.getPredictions(ctx, command, &remainingLookups, 0)
+}
+
+func (e *VanillaEngine) getPredictions(ctx context.Context, command string, remainingLookups *int, depth int) ([]*Token, error) {
+	if depth > maxWildcardDepth {
+		return []*Token{}, nil
+	}
+	err := e.EnsureCommandsLoaded(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +216,7 @@ func (e *VanillaEngine) GetPredictions(command string) ([]*Token, error) {
 	if targetCmd == nil {
 		return []*Token{}, nil
 	}
-	e.expandPath([]string{targetCmd.Text})
+	e.expandPath(ctx, []string{targetCmd.Text}, remainingLookups)
 
 	currentNodes := targetCmd.Children
 	path := []string{targetCmd.Text}
@@ -164,7 +224,6 @@ func (e *VanillaEngine) GetPredictions(command string) ([]*Token, error) {
 	for i, token := range remainingTokens {
 		isLastToken := i == len(remainingTokens)-1
 
-		// Detects a wildcard node at this level
 		hasWildcard := false
 		for _, node := range currentNodes {
 			if node.isWildcard || node.Text == "..." {
@@ -178,20 +237,15 @@ func (e *VanillaEngine) GetPredictions(command string) ([]*Token, error) {
 				return e.baseCommandPredictions(token), nil
 			}
 			// Delegates remaining tokens to the nested command
-			return e.GetPredictions(strings.Join(remainingTokens[i:], " "))
+			return e.getPredictions(ctx, strings.Join(remainingTokens[i:], " "), remainingLookups, depth+1)
 		}
 
 		if len(currentNodes) == 0 {
-			e.expandPath(path)
+			e.expandPath(ctx, path, remainingLookups)
 			currentNodes = e.getNodesAtPath(path)
 		}
 
 		if isLastToken {
-			if len(currentNodes) == 0 {
-				e.expandPath(path)
-				currentNodes = e.getNodesAtPath(path)
-			}
-
 			predictions := make([]*Token, 0)
 			for _, node := range currentNodes {
 				if node.isArgument {
@@ -248,32 +302,44 @@ func (e *VanillaEngine) GetPredictions(command string) ([]*Token, error) {
 		}
 
 		var nextNodes []*VanillaToken
+		seenNext := make(map[*VanillaToken]bool)
 		var matchedNode *VanillaToken
 
+		appendUnique := func(nodes []*VanillaToken) {
+			for _, n := range nodes {
+				if !seenNext[n] {
+					seenNext[n] = true
+					nextNodes = append(nextNodes, n)
+				}
+			}
+		}
+
 		for _, node := range currentNodes {
+			if !node.isArgument && node.Text != token {
+				continue
+			}
 			if node.redirectTarget != "" {
 				if redirCmd := findCommand(e.Commands, node.redirectTarget); redirCmd != nil {
-					nextNodes = append(nextNodes, redirCmd.Children...)
+					appendUnique(redirCmd.Children)
 					matchedNode = node
 				}
-			} else if node.isArgument || node.Text == token {
-				nextNodes = append(nextNodes, node.Children...)
+			} else {
+				appendUnique(node.Children)
 				if matchedNode == nil || node.Text == token {
 					matchedNode = node
 				}
 			}
 		}
 
-		if matchedNode != nil {
-			path = append(path, matchedNode.Text)
-		} else {
-			path = append(path, token)
+		if matchedNode == nil {
+			return []*Token{}, nil
 		}
 
+		path = append(path, matchedNode.Text)
 		currentNodes = nextNodes
 
 		if len(currentNodes) == 0 {
-			e.expandPath(path)
+			e.expandPath(ctx, path, remainingLookups)
 			currentNodes = e.getNodesAtPath(path)
 		}
 	}
@@ -281,7 +347,7 @@ func (e *VanillaEngine) GetPredictions(command string) ([]*Token, error) {
 	return []*Token{}, nil
 }
 
-// Suggests base commands and aliases matching the typed prefix
+// Returns base commands and aliases matching prefix
 func (e *VanillaEngine) baseCommandPredictions(prefix string) []*Token {
 	predictions := make([]*Token, 0)
 	for _, cmd := range e.Commands {
@@ -439,7 +505,6 @@ func (e *VanillaEngine) loadCommandsFromRawHelpWithQuery(rawHelpString string, q
 					}
 				}
 
-				// Rebuilds raw tokens from query path and remainder
 				rawTokens = append(slices.Clone(queryPath), remaining...)
 			}
 		}
@@ -464,6 +529,9 @@ func (e *VanillaEngine) loadCommandsFromRawHelpWithQuery(rawHelpString string, q
 			rawToken := rawTokens[index]
 			isWildcard := (rawToken == "...")
 			tokens := composeTokens(rawToken, false, false)
+			if len(tokens) == 0 {
+				continue
+			}
 
 			for _, tok := range tokens {
 				if isWildcard {
@@ -488,7 +556,7 @@ func (e *VanillaEngine) loadCommandsFromRawHelpWithQuery(rawHelpString string, q
 		}
 	}
 
-	// Attaches each alias to the command it redirects to
+	// Attaches parsed aliases to their target commands
 	for _, pair := range aliases {
 		targetCmd := findCommand(commands, pair[1])
 		if targetCmd == nil || targetCmd.Text == pair[0] || slices.Contains(targetCmd.Aliases, pair[0]) {
@@ -536,43 +604,48 @@ func findMatchingTokens(haystack []*VanillaToken, query []*VanillaToken) []*Vani
 	return matches
 }
 
-// Splits one raw help token into its alternatives
+// Expands a raw help token into alternatives
 func composeTokens(rawToken string, isOptional bool, isArgument bool) []*VanillaToken {
-	tokens := make([]*VanillaToken, 0, 1)
-	switch rawToken[0] {
-	case '(':
-		cleaned := rawToken[1 : len(rawToken)-1]
-		splittet := strings.Split(cleaned, "|")
-		for _, rawSubToken := range splittet {
-			tokens = append(tokens, composeTokens(rawSubToken, isOptional, isArgument)...)
-		}
-	case '[':
-		cleaned := rawToken[1 : len(rawToken)-1]
-		if strings.Contains(cleaned, "|") {
-			splittet := strings.SplitSeq(cleaned, "|")
-			for rawSubToken := range splittet {
-				tokens = append(tokens, composeTokens(rawSubToken, true, isArgument)...)
-			}
-		} else {
-			tokens = append(tokens, composeTokens(cleaned, true, isArgument)...)
-		}
-	case '<':
-		cleaned := rawToken[1 : len(rawToken)-1]
-		if strings.Contains(cleaned, "|") {
-			splittet := strings.SplitSeq(cleaned, "|")
-			for rawSubToken := range splittet {
-				tokens = append(tokens, composeTokens(rawSubToken, isOptional, true)...)
-			}
-		} else {
-			tokens = append(tokens, composeTokens(cleaned, isOptional, true)...)
-		}
-	default:
-		token := &VanillaToken{
-			Text:       rawToken,
-			isOptional: isOptional,
-			isArgument: isArgument,
-		}
-		return []*VanillaToken{token}
+	return composeTokensDepth(rawToken, isOptional, isArgument, 0)
+}
+
+func composeTokensDepth(rawToken string, isOptional bool, isArgument bool, depth int) []*VanillaToken {
+	if rawToken == "" {
+		return nil
 	}
-	return tokens
+	if depth < maxComposeDepth && len(rawToken) >= 2 {
+		open, closeChar := rawToken[0], rawToken[len(rawToken)-1]
+		var inner string
+		var nextOptional, nextArgument bool
+		matched := false
+
+		switch {
+		case open == '(' && closeChar == ')':
+			inner, nextOptional, nextArgument, matched = rawToken[1:len(rawToken)-1], isOptional, isArgument, true
+		case open == '[' && closeChar == ']':
+			inner, nextOptional, nextArgument, matched = rawToken[1:len(rawToken)-1], true, isArgument, true
+		case open == '<' && closeChar == '>':
+			inner, nextOptional, nextArgument, matched = rawToken[1:len(rawToken)-1], isOptional, true, true
+		}
+
+		if matched {
+			if inner == "" {
+				return nil
+			}
+			if strings.Contains(inner, "|") {
+				tokens := make([]*VanillaToken, 0)
+				for rawSubToken := range strings.SplitSeq(inner, "|") {
+					tokens = append(tokens, composeTokensDepth(rawSubToken, nextOptional, nextArgument, depth+1)...)
+				}
+				return tokens
+			}
+			return composeTokensDepth(inner, nextOptional, nextArgument, depth+1)
+		}
+	}
+
+	return []*VanillaToken{{
+		Text:       rawToken,
+		isOptional: isOptional,
+		isArgument: isArgument,
+	}}
 }

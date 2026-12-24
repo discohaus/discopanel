@@ -2,7 +2,9 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,7 +19,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Backup directory for one server, empty when unconfigured
+// Returns backup directory for a server or empty string
 func (s *ServerService) backupDirFor(server *v1.Server) string {
 	if s.config == nil || s.config.Storage.BackupDir == "" || server.DataPath == "" {
 		return ""
@@ -25,7 +27,7 @@ func (s *ServerService) backupDirFor(server *v1.Server) string {
 	return filepath.Join(s.config.Storage.BackupDir, filepath.Base(server.DataPath))
 }
 
-// ListBackups returns the server's archived snapshots newest first
+// Lists server backup archives sorted newest first
 func (s *ServerService) ListBackups(ctx context.Context, req *connect.Request[v1.ListBackupsRequest]) (*connect.Response[v1.ListBackupsResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -61,7 +63,7 @@ func (s *ServerService) ListBackups(ctx context.Context, req *connect.Request[v1
 	return connect.NewResponse(&v1.ListBackupsResponse{Backups: backups}), nil
 }
 
-// Stages an uploaded world zip into the data dir
+// Extracts an uploaded world archive into server data dir
 func (s *ServerService) importUploadedWorld(server *v1.Server, sessionID string) (string, error) {
 	archivePath, _, err := s.uploadManager.GetTempPath(sessionID)
 	if err != nil {
@@ -105,7 +107,7 @@ func (s *ServerService) importUploadedWorld(server *v1.Server, sessionID string)
 	return levelName, nil
 }
 
-// Finds the directory holding level.dat, root or one level deep
+// Locates directory containing level.dat at root or one level down
 func findLevelDatRoot(staging string) (string, error) {
 	if _, err := os.Stat(filepath.Join(staging, "level.dat")); err == nil {
 		return staging, nil
@@ -126,7 +128,7 @@ func findLevelDatRoot(staging string) (string, error) {
 	return "", fmt.Errorf("archive holds no level.dat")
 }
 
-// RestoreBackup rewinds world files from a snapshot, stopped servers only
+// Restores world files from a backup on stopped servers
 func (s *ServerService) RestoreBackup(ctx context.Context, req *connect.Request[v1.RestoreBackupRequest]) (*connect.Response[v1.RestoreBackupResponse], error) {
 	server, err := getServer(ctx, s.store, req.Msg.Id)
 	if err != nil {
@@ -143,15 +145,22 @@ func (s *ServerService) RestoreBackup(ctx context.Context, req *connect.Request[
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stop the server before restoring"))
 	}
 
-	archivePath, err := files.ResolveUnder(dir, req.Msg.FileName)
-	if err != nil {
+	if req.Msg.FileName == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid backup name"))
 	}
-	if _, err := os.Stat(archivePath); err != nil {
+	archivePath, err := files.ResolveUnder(dir, req.Msg.FileName)
+	if err != nil || archivePath == filepath.Clean(dir) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid backup name"))
+	}
+	info, err := os.Stat(archivePath)
+	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("backup not found"))
 	}
+	if !info.Mode().IsRegular() {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid backup name"))
+	}
 
-	// Snapshot current world first so a restore is reversible
+	// Back up current world before overwriting during restore
 	if worldDirs, err := files.FindWorldDirs(server.DataPath); err == nil && len(worldDirs) > 0 {
 		rels := make([]string, 0, len(worldDirs))
 		for _, w := range worldDirs {
@@ -165,7 +174,7 @@ func (s *ServerService) RestoreBackup(ctx context.Context, req *connect.Request[
 		}
 	}
 
-	if _, err := files.ExtractArchive(ctx, archivePath, server.DataPath, nil); err != nil {
+	if err := restoreBackupArchive(ctx, archivePath, server.DataPath); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to restore backup: %w", err))
 	}
 
@@ -173,4 +182,78 @@ func (s *ServerService) RestoreBackup(ctx context.Context, req *connect.Request[
 	return connect.NewResponse(&v1.RestoreBackupResponse{
 		Message: fmt.Sprintf("Restored %s", req.Msg.FileName),
 	}), nil
+}
+
+// Extracts backup into staging and swaps restored entries atomically
+func restoreBackupArchive(ctx context.Context, archivePath, dataPath string) error {
+	if err := os.MkdirAll(dataPath, 0755); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(dataPath, ".restore-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+
+	if _, err := files.ExtractArchive(ctx, archivePath, staging, nil); err != nil {
+		return err
+	}
+
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("backup archive is empty")
+	}
+
+	rollbackDir, err := os.MkdirTemp(dataPath, ".restore-old-*")
+	if err != nil {
+		return err
+	}
+
+	stagingName := filepath.Base(staging)
+	rollbackName := filepath.Base(rollbackDir)
+	var movedAside []string
+	var placed []string
+
+	rollback := func() {
+		for _, name := range placed {
+			_ = os.RemoveAll(filepath.Join(dataPath, name))
+		}
+		for _, name := range movedAside {
+			_ = os.Rename(filepath.Join(rollbackDir, name), filepath.Join(dataPath, name))
+		}
+		_ = os.RemoveAll(rollbackDir)
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == stagingName || name == rollbackName {
+			continue
+		}
+		src := filepath.Join(staging, name)
+		dst := filepath.Join(dataPath, name)
+
+		// Move existing colliding entries aside so stale files disappear
+		if _, err := os.Lstat(dst); err == nil {
+			if err := os.Rename(dst, filepath.Join(rollbackDir, name)); err != nil {
+				rollback()
+				return err
+			}
+			movedAside = append(movedAside, name)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			rollback()
+			return err
+		}
+
+		if err := os.Rename(src, dst); err != nil {
+			rollback()
+			return err
+		}
+		placed = append(placed, name)
+	}
+
+	_ = os.RemoveAll(rollbackDir)
+	return nil
 }

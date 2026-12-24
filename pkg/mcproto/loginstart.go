@@ -7,13 +7,13 @@ import (
 	"io"
 )
 
-// Caps a login start frame against garbage floods
+// Maximum allowed login start packet size
 const maxLoginStartLength = 4096
 
-// Caps the name field, vanilla allows sixteen
+// Maximum player name length in bytes
 const maxNameBytes = 64
 
-// Leading login packet with its raw body kept
+// Parsed login start packet with original frame bytes
 type LoginStart struct {
 	Name string
 	body []byte
@@ -54,13 +54,12 @@ func ReadLoginStart(r io.Reader) (*LoginStart, error) {
 	return &LoginStart{Name: name, body: body}, nil
 }
 
-// Replays the original frame toward a backend
+// Writes original login start frame to backend
 func (l *LoginStart) Replay(w io.Writer) error {
 	return WriteFramed(w, l.body)
 }
 
-// Reads the player name without consuming bytes
-// Failed peeks leave the stream intact for relaying
+// Peeks player name without advancing the reader
 func PeekLoginName(br *bufio.Reader) (string, bool) {
 	head, err := br.Peek(3)
 	if err != nil {
@@ -72,7 +71,7 @@ func PeekLoginName(br *bufio.Reader) (string, bool) {
 		return "", false
 	}
 	lenSize := len(head) - hr.Len()
-	// Name always sits inside the leading bytes
+	// Bound peek size since name comes first
 	need := int(length)
 	if limit := 4 + maxNameBytes; need > limit {
 		need = limit
@@ -92,7 +91,7 @@ func PeekLoginName(br *bufio.Reader) (string, bool) {
 	return name, true
 }
 
-// Reads a varint prefixed utf8 string
+// Reads a VarInt-prefixed UTF-8 string
 func ReadString(r io.Reader, max int) (string, error) {
 	length, err := ReadVarInt(r)
 	if err != nil {

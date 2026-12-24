@@ -13,7 +13,7 @@ import (
 
 const revisionTable = "atlas_schema_revisions"
 
-// Same columns as atlas cli so its status reads ours
+// Matches Atlas CLI revision table schema
 const revisionTableDDL = `CREATE TABLE IF NOT EXISTS "atlas_schema_revisions" (
   "version" text NOT NULL,
   "description" text NOT NULL,
@@ -32,7 +32,7 @@ const revisionTableDDL = `CREATE TABLE IF NOT EXISTS "atlas_schema_revisions" (
 
 const revisionColumns = `"version", "description", "type", "applied", "total", "executed_at", "execution_time", "error", "error_stmt", "hash", "partial_hashes", "operator_version"`
 
-// Stores atlas revisions through whichever connection is migrating
+// Reads and writes Atlas revisions on a SQL connection
 type revisionStore struct {
 	conn schema.ExecQuerier
 }
@@ -103,7 +103,7 @@ func (r revisionStore) DeleteRevision(ctx context.Context, version string) error
 	return err
 }
 
-// Reads one revision row in revisionColumns order
+// Scans one revision row matching revisionColumns order
 func scanRevision(rows *sql.Rows) (*migrate.Revision, error) {
 	var (
 		rev           migrate.Revision
@@ -142,7 +142,7 @@ func ensureRevisionTable(ctx context.Context, conn schema.ExecQuerier) error {
 	return nil
 }
 
-// Names of every user table in the database
+// Returns all non-system table names in the database
 func tableNames(ctx context.Context, conn schema.ExecQuerier) (map[string]bool, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {

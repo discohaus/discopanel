@@ -1,4 +1,4 @@
-// Scans pack servers for newer upstream modpack versions
+// Periodically checks modpack servers for newer upstream versions
 package metrics
 
 import (
@@ -13,10 +13,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/runtimespec"
 )
 
-// Delay before the first upstream version check after boot
+// Initial delay before first modpack version scan
 const modpackVersionWarmup = 2 * time.Minute
 
-// Checks pack servers slowly, first pass after warmup
+// Runs periodic modpack version checks after warmup delay
 func (c *Collector) collectModpackVersionsLoop() {
 	defer c.wg.Done()
 	warmup := time.NewTimer(modpackVersionWarmup)
@@ -39,7 +39,7 @@ func (c *Collector) collectModpackVersionsLoop() {
 	}
 }
 
-// Checks every server once, a failing server is skipped
+// Checks all servers once and skips individual failures
 func (c *Collector) collectModpackVersions() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -57,7 +57,7 @@ func (c *Collector) collectModpackVersions() {
 	}
 }
 
-// Records the newest upstream version beyond the installed one
+// Finds and records any newer upstream modpack release
 func (c *Collector) checkModpackVersion(ctx context.Context, server *v1.Server, cache map[string][]*v1.IndexedModpackFile) {
 	modpack, installed, ok := c.installedModpack(ctx, server)
 	if !ok {
@@ -71,13 +71,13 @@ func (c *Collector) checkModpackVersion(ctx context.Context, server *v1.Server, 
 	c.recordModpackUpdate(ctx, server, NewerModpackFile(files, installed.id, installed.at))
 }
 
-// Installed pack version and when the provisioner wrote it
+// Installed modpack version ID and provision time
 type installedPack struct {
 	id string
 	at time.Time
 }
 
-// Resolves indexed modpack and installed version, manifest backfills rows
+// Resolves indexed modpack metadata and backfills server columns
 func (c *Collector) installedModpack(ctx context.Context, server *v1.Server) (*v1.IndexedModpack, installedPack, bool) {
 	if minecraft.PackSourceFor(server.ModLoader) == optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED {
 		return nil, installedPack{}, false
@@ -119,7 +119,7 @@ func (c *Collector) installedModpack(ctx context.Context, server *v1.Server) (*v
 	return modpack, installed, true
 }
 
-// Registered indexers serving one pack platform
+// Returns registered indexer names for a pack platform
 func indexerNamesFor(source optionsv1.PackSource) []string {
 	var names []string
 	for _, info := range indexers.Indexers() {
@@ -130,7 +130,7 @@ func indexerNamesFor(source optionsv1.PackSource) []string {
 	return names
 }
 
-// Upstream file list for a modpack, cached per scan
+// Fetches modpack file list with per-scan caching
 func (c *Collector) modpackFiles(ctx context.Context, modpack *v1.IndexedModpack, cache map[string][]*v1.IndexedModpackFile) ([]*v1.IndexedModpackFile, error) {
 	if files, ok := cache[modpack.Id]; ok {
 		return files, nil
@@ -149,7 +149,7 @@ func (c *Collector) modpackFiles(ctx context.Context, modpack *v1.IndexedModpack
 	return files, nil
 }
 
-// Opens a registered indexer with the operator credential
+// Creates an indexer client using stored credentials
 func (c *Collector) openIndexer(ctx context.Context, name string) (indexers.ModpackIndexer, error) {
 	info, ok := indexers.LookupIndexer(name)
 	if !ok {
@@ -169,8 +169,7 @@ func (c *Collector) openIndexer(ctx context.Context, name string) (indexers.Modp
 	return indexers.NewIndexer(name, apiKey, c.config.Server.UserAgent)
 }
 
-// Newest later file of the same kind in allowed channels
-// Deleted upstream installs fall back to the provision time
+// Returns newest matching upstream release after installed version
 func NewerModpackFile(files []*v1.IndexedModpackFile, installedID string, installedAt time.Time) *v1.IndexedModpackFile {
 	var installed *v1.IndexedModpackFile
 	for _, f := range files {
@@ -208,7 +207,7 @@ func NewerModpackFile(files []*v1.IndexedModpackFile, installedID string, instal
 	return newest
 }
 
-// Persists a changed advertised update, new ones hit the ledger
+// Saves available modpack update and records new ones
 func (c *Collector) recordModpackUpdate(ctx context.Context, server *v1.Server, newest *v1.IndexedModpackFile) {
 	id, name := "", ""
 	var date any

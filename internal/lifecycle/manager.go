@@ -1,4 +1,4 @@
-// Single owner of server lifecycle transitions like start and stop
+// Coordinates server start, stop, restart, pause, and wake transitions
 package lifecycle
 
 import (
@@ -19,6 +19,7 @@ import (
 	"github.com/discohaus/discopanel/internal/proxy"
 	"github.com/discohaus/discopanel/pkg/config"
 	"github.com/discohaus/discopanel/pkg/events"
+	"github.com/discohaus/discopanel/pkg/javaversions"
 	"github.com/discohaus/discopanel/pkg/logger"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/discohaus/discopanel/pkg/protometa"
@@ -48,11 +49,11 @@ type Manager struct {
 	startMu     sync.Mutex
 	transitions map[string]string
 
-	// Last requested stop source per server, cleared on start
+	// Tracks who last requested a stop per server
 	stopIntentMu sync.Mutex
 	stopIntents  map[string]string
 
-	// Paused-server set consulted by proxy wake gate (hot path)
+	// Paused server IDs read by proxy wake gate
 	pausedMu sync.RWMutex
 	paused   map[string]bool
 
@@ -61,7 +62,7 @@ type Manager struct {
 	roster       map[string]map[string]bool
 	firstConnect map[string]bool
 
-	// Idle tracking for autopause/autostop
+	// Idle timers for autopause and autostop
 	idleMu    sync.Mutex
 	idle      map[string]*idleState
 	stopWatch chan struct{}
@@ -88,17 +89,17 @@ func NewManager(store *storage.Store, dockerClient *docker.Client, prov *provisi
 	}
 }
 
-// Wires collector after construction to avoid circular dependency
+// Sets player counter after construction to avoid circular imports
 func (m *Manager) SetPlayerCounter(pc PlayerCounter) {
 	m.players = pc
 }
 
-// Wires log streamer so container output reaches server log stream
+// Attaches log streamer for container console output
 func (m *Manager) SetLogStreamer(streamer *logger.LogStreamer) {
 	m.streamer = streamer
 }
 
-// Emits a lifecycle step line into the server's console stream
+// Writes a lifecycle message to server console
 func (m *Manager) console(serverID, format string, args ...any) {
 	if m.streamer == nil {
 		return
@@ -124,7 +125,7 @@ func (m *Manager) release(serverID string) {
 	m.startMu.Unlock()
 }
 
-// Runs one transition, rejects overlap on the same server
+// Runs transition exclusively for one server
 func (m *Manager) transition(serverID, kind string, fn func() error) error {
 	if err := m.claim(serverID, kind); err != nil {
 		return err
@@ -138,7 +139,7 @@ func (m *Manager) BeginStart(serverID string) error {
 	return m.claim(serverID, "start")
 }
 
-// Runs a claimed start on a capped background goroutine
+// Runs a claimed start asynchronously with timeout
 func (m *Manager) RunStartAsync(ctx context.Context, serverID string) {
 	go func() {
 		runCtx, cancel := context.WithTimeout(ctx, 2*time.Hour)
@@ -150,14 +151,14 @@ func (m *Manager) RunStartAsync(ctx context.Context, serverID string) {
 	}()
 }
 
-// Reports whether a start or provision cycle is in flight
+// Reports whether a start is currently in progress
 func (m *Manager) IsStarting(serverID string) bool {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 	return m.transitions[serverID] == "start"
 }
 
-// Reports whether any transition is in flight
+// Reports whether any transition is in progress
 func (m *Manager) Busy(serverID string) bool {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
@@ -172,7 +173,7 @@ func (m *Manager) setStatus(ctx context.Context, server *v1.Server, status v1.Se
 	m.syncRoute(server)
 }
 
-// Reports whether the container runs, db status can lie
+// Checks Docker directly for running container status
 func (m *Manager) containerLive(ctx context.Context, containerID string) bool {
 	status, err := m.docker.GetContainerStatus(ctx, containerID)
 	if err != nil {
@@ -185,7 +186,7 @@ func (m *Manager) containerLive(ctx context.Context, containerID string) bool {
 	return false
 }
 
-// Persists container identity columns for the server row
+// Saves container ID and runtime digest to database
 func (m *Manager) persistContainer(ctx context.Context, server *v1.Server) error {
 	return m.store.UpdateServerFields(ctx, server.Id, map[string]any{
 		"container_id":   server.ContainerId,
@@ -193,7 +194,7 @@ func (m *Manager) persistContainer(ctx context.Context, server *v1.Server) error
 	})
 }
 
-// Reconciles proxy routes after status change for pinging clients
+// Syncs proxy routes after server status changes
 func (m *Manager) syncRoute(server *v1.Server) {
 	if m.proxy == nil {
 		return
@@ -203,7 +204,7 @@ func (m *Manager) syncRoute(server *v1.Server) {
 	}
 }
 
-// Reconciles proxy route when properties change outside normal lifecycle
+// Syncs proxy routes after out-of-band property updates
 func (m *Manager) SyncProxyRoute(ctx context.Context, serverID string) {
 	server, err := m.store.GetServer(ctx, serverID)
 	if err != nil {
@@ -212,7 +213,7 @@ func (m *Manager) SyncProxyRoute(ctx context.Context, serverID string) {
 	m.syncRoute(server)
 }
 
-// Provisions and starts container, run from a goroutine in handlers
+// Provisions and starts the server container
 func (m *Manager) Start(ctx context.Context, serverID string) error {
 	return m.transition(serverID, "start", func() error { return m.start(ctx, serverID) })
 }
@@ -229,7 +230,7 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		return fmt.Errorf("failed to get server configuration: %w", err)
 	}
 
-	// Already running, nothing to do
+	// Skip start if container is already running
 	if server.ContainerId != "" {
 		if status, err := m.docker.GetContainerStatus(ctx, server.ContainerId); err == nil {
 			switch status {
@@ -242,7 +243,6 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		}
 	}
 
-	// Provision server files
 	m.setStatus(ctx, server, v1.ServerStatus_SERVER_STATUS_PROVISIONING)
 	result, err := m.prov.Ensure(ctx, server, serverCfg)
 	if err != nil {
@@ -251,7 +251,7 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		return fmt.Errorf("provisioning failed: %w", err)
 	}
 
-	// Sync resolved facts (modpacks are authoritative for MC version)
+	// Save resolved versions from provisioning
 	resolved := map[string]any{}
 	if result.McVersion != "" && result.McVersion != server.McVersion {
 		m.log.Info("lifecycle: %s resolved MC version %s (was %s)", server.Name, result.McVersion, server.McVersion)
@@ -262,6 +262,11 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		server.JavaVersion = java
 		resolved["java_version"] = server.JavaVersion
 	}
+	// Warn when pinned image Java differs from resolved version
+	if pinned, wanted := javaversions.TagMajor(server.DockerImage), javaversions.Published(result.JavaMajor); pinned > 0 && result.JavaMajor > 0 && pinned != wanted {
+		m.console(server.Id, "note: runtime image is pinned to Java %d, this server resolves to Java %d. Select the Java %d runtime in Settings if it fails to start.", pinned, wanted, wanted)
+		m.log.Warn("lifecycle: %s pinned to Java %d, resolved Java %d", server.Name, pinned, wanted)
+	}
 	installed := ""
 	if result.Modpack != nil {
 		installed = result.Modpack.VersionId
@@ -269,7 +274,7 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 	if installed != server.ModpackVersionId {
 		server.ModpackVersionId = installed
 		resolved["modpack_version_id"] = installed
-		// Installing the advertised version retires the notice
+		// Clear update notice after installing the advertised version
 		if installed != "" && installed == server.ModpackUpdateVersionId {
 			server.ModpackUpdateVersionId, server.ModpackUpdateVersionName, server.ModpackUpdateFileDate = "", "", nil
 			resolved["modpack_update_version_id"] = ""
@@ -283,13 +288,12 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		}
 	}
 
-	// Provisions agent connection, non-fatal, falls back to SLP/RCON
+	// Write agent config or fall back to SLP
 	if err := m.writeAgentSpec(ctx, server, serverCfg); err != nil {
 		m.log.Warn("lifecycle: agent spec for %s not written, telemetry disabled: %v", server.Name, err)
 		m.console(server.Id, "agent telemetry unavailable: %v", err)
 	}
 
-	// Ensure a container matching the desired image exists
 	m.setStatus(ctx, server, v1.ServerStatus_SERVER_STATUS_CREATING)
 	if err := m.ensureContainer(ctx, server, serverCfg); err != nil {
 		m.setStatus(ctx, server, v1.ServerStatus_SERVER_STATUS_ERROR)
@@ -297,7 +301,6 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		return err
 	}
 
-	// Start it
 	m.console(server.Id, "starting container...")
 	if err := m.docker.StartContainer(ctx, server.ContainerId); err != nil {
 		m.log.Warn("lifecycle: start failed for %s, recreating container: %v", server.Name, err)
@@ -328,7 +331,6 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 		}
 	}
 
-	// Attach the containers output to the server's log stream
 	if m.streamer != nil {
 		if err := m.streamer.StartStreaming(server.Id, server.ContainerId); err != nil {
 			m.log.Warn("lifecycle: failed to start log streaming for %s: %v", server.Name, err)
@@ -369,8 +371,12 @@ func (m *Manager) start(ctx context.Context, serverID string) error {
 	return nil
 }
 
-// Creates container if missing, recreates when image or config drifts
+// Creates missing container or recreates on config drift
 func (m *Manager) ensureContainer(ctx context.Context, server *v1.Server, serverCfg *v1.ServerProperties) error {
+	// Revalidate bind mounts before reusing an existing container
+	if err := m.docker.CheckServerBinds(server, serverCfg); err != nil {
+		return err
+	}
 	desired, err := m.docker.DesiredImage(server)
 	if err != nil {
 		return err
@@ -380,7 +386,7 @@ func (m *Manager) ensureContainer(ctx context.Context, server *v1.Server, server
 	if server.ContainerId != "" {
 		current, upToDate, err := m.docker.ContainerImageState(ctx, server.ContainerId, desired)
 		if err != nil && !docker.IsNotFound(err) {
-			// Transient inspect failure must not tear down a container
+			// Do not recreate container on transient inspect errors
 			return fmt.Errorf("failed to inspect server container: %w", err)
 		}
 		if err != nil {
@@ -422,7 +428,7 @@ func (m *Manager) ensureContainer(ctx context.Context, server *v1.Server, server
 	return m.persistContainer(ctx, server)
 }
 
-// Records the container image digest, reports true when it changed
+// Updates stored image digest and reports changes
 func (m *Manager) recordRuntimeDigest(ctx context.Context, server *v1.Server) bool {
 	digest, err := m.docker.ContainerImageDigest(ctx, server.ContainerId)
 	if err != nil || digest == "" || digest == server.RuntimeDigest {
@@ -436,7 +442,7 @@ func (m *Manager) recordRuntimeDigest(ctx context.Context, server *v1.Server) bo
 	return true
 }
 
-// Trims a digest reference to its last 12 hex chars
+// Shortens an image digest to 12 hex chars
 func shortDigest(digest string) string {
 	if i := strings.LastIndex(digest, ":"); i >= 0 {
 		digest = digest[i+1:]
@@ -447,7 +453,7 @@ func shortDigest(digest string) string {
 	return digest
 }
 
-// Gracefully stops server, sends optional announcement before SIGTERM
+// Stops server gracefully with optional chat warning
 func (m *Manager) Stop(ctx context.Context, serverID string) error {
 	return m.transition(serverID, "stop", func() error { return m.stop(ctx, serverID) })
 }
@@ -471,7 +477,7 @@ func (m *Manager) stop(ctx context.Context, serverID string) error {
 		announceDelay = int(min(*serverCfg.StopServerAnnounceDelay, 300))
 	}
 
-	// Paused container cannot process signals, resume it first
+	// Unpause container before sending stop signal
 	if paused, err := m.docker.IsContainerPaused(ctx, server.ContainerId); err == nil && paused {
 		if err := m.docker.UnpauseContainer(ctx, server.ContainerId); err != nil {
 			m.log.Warn("lifecycle: failed to unpause %s before stop: %v", server.Name, err)
@@ -504,7 +510,7 @@ func (m *Manager) stop(ctx context.Context, serverID string) error {
 			m.log.Error("lifecycle: failed to clear stale container for %s: %v", server.Name, err)
 		}
 	}
-	// Reconciles proxy route, keeps wake-on-connect servers joinable
+	// Update status and proxy routes for wake-on-connect
 	m.setStatus(ctx, server, v1.ServerStatus_SERVER_STATUS_STOPPED)
 	m.rec.Announce(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_SERVER_STOP, nil, "stopped the server")
 
@@ -512,25 +518,38 @@ func (m *Manager) stop(ctx context.Context, serverID string) error {
 	m.resetIdle(server.Id)
 
 	if m.bus != nil {
-		m.bus.Emit(ctx, events.Event{
+		event := events.Event{
 			Type:     v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_STOP,
 			ServerId: server.Id,
-		})
+		}
+		// Tag stop events originating from a restart
+		if restarting(ctx) {
+			event.Data = map[string]string{events.StopReasonKey: events.StopReasonRestart}
+		}
+		m.bus.Emit(ctx, event)
 	}
 
 	return nil
 }
 
-// Stops then fully restarts, reapplying provisioned configuration files
+// Context key marking stops triggered by restart
+type restartKey struct{}
+
+func restarting(ctx context.Context) bool {
+	on, _ := ctx.Value(restartKey{}).(bool)
+	return on
+}
+
+// Stops and starts server to reapply config
 func (m *Manager) Restart(ctx context.Context, serverID string) error {
 	return m.transition(serverID, "restart", func() error { return m.restart(ctx, serverID) })
 }
 
 func (m *Manager) restart(ctx context.Context, serverID string) error {
-	if err := m.stop(ctx, serverID); err != nil {
+	if err := m.stop(context.WithValue(ctx, restartKey{}, true), serverID); err != nil {
 		return err
 	}
-	// Yields when another actor claimed the server mid restart
+	// Abort restart if another stop or start intervened
 	if src := m.StopRequestedBy(serverID); src != metrics.SourceFrom(ctx) {
 		if src == "" {
 			return fmt.Errorf("restart aborted, another start took over")
@@ -549,7 +568,7 @@ func (m *Manager) restart(ctx context.Context, serverID string) error {
 	return nil
 }
 
-// Destroys container and brings server up from scratch
+// Removes container and starts a fresh one
 func (m *Manager) Recreate(ctx context.Context, serverID string) error {
 	return m.transition(serverID, "recreate", func() error { return m.recreate(ctx, serverID) })
 }
@@ -645,7 +664,7 @@ func (m *Manager) clearStopIntent(serverID string) {
 	m.stopIntentMu.Unlock()
 }
 
-// Reports who last asked for a stop, empty after starts
+// Returns source of last stop request
 func (m *Manager) StopRequestedBy(serverID string) string {
 	m.stopIntentMu.Lock()
 	defer m.stopIntentMu.Unlock()

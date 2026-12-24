@@ -8,7 +8,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/protometa"
 )
 
-// Rows must match the proto enum exactly
+// Verify every protobuf ModLoader value exists in registry
 func TestRegistryCoversProtoEnum(t *testing.T) {
 	for val, name := range v1.ModLoader_name {
 		p := v1.ModLoader(val)
@@ -57,7 +57,7 @@ func TestRegistryRowsConsistent(t *testing.T) {
 	}
 }
 
-// Names must parse back to their own enum value
+// Verify loader names round-trip to protobuf enum values
 func TestLoaderNameRoundTrip(t *testing.T) {
 	for _, row := range registry {
 		back, ok := protometa.FromName[v1.ModLoader](protometa.Name(row.Loader()))

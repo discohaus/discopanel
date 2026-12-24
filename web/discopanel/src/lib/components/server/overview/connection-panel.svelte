@@ -10,23 +10,22 @@
 
 	let { server }: { server: Server } = $props();
 
-	// Detected host addresses feed unrouted servers
+	// Fetch detected host addresses for unrouted servers
 	let proxyStatus = $state<GetProxyStatusResponse | null>(null);
 	onMount(async () => {
 		try {
 			proxyStatus = await rpcClient.proxy.getProxyStatus({}, silentCallOptions);
 		} catch {
-			// Detection failures keep the browser host fallback
+			// Fall back to browser host on error
 		}
 	});
 
-	// Every routed name joins, unrouted lists direct addresses
+	// Resolve routed hostnames or direct connection addresses
 	let addresses = $derived(serverAddresses(server, proxyStatus));
 	let up = $derived(isUp(server.status));
 	let maxPlayers = $derived(server.maxPlayersSlp || server.maxPlayers);
 	let fillPercent = $derived(maxPlayers > 0 ? (server.playersOnline / maxPlayers) * 100 : 0);
 
-	// Capacity bar tone shifts as the server fills up
 	let fillTone = $derived<StatusTone>(
 		fillPercent >= 90 ? 'danger' : fillPercent >= 75 ? 'busy' : 'ok'
 	);

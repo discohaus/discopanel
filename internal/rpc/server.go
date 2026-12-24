@@ -41,7 +41,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// Represents the Connect RPC server
+// Connect RPC and HTTP server for DiscoPanel
 type Server struct {
 	store            *storage.Store
 	docker           *docker.Client
@@ -70,9 +70,9 @@ type Server struct {
 	telemetry        *telemetry.Sender
 }
 
-// Creates new Connect RPC server
+// Initializes the Connect RPC server and its subsystems
 func NewServer(store *storage.Store, docker *docker.Client, sender *command.Sender, cfg *config.Config, proxyManager *proxy.Manager, sched *scheduler.Scheduler, lifecycleManager *lifecycle.Manager, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, agentHub *metrics.Hub, prov *provisioner.Provisioner, rec *metrics.Recorder, log *logger.Logger) (*Server, error) {
-	// RBAC init failure is fatal, authz must never silently vanish
+	// Abort startup if RBAC enforcer fails to initialize
 	enforcer, err := rbac.NewEnforcer(store.DB())
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize RBAC enforcer: %w", err)
@@ -81,41 +81,34 @@ func NewServer(store *storage.Store, docker *docker.Client, sender *command.Send
 		return nil, fmt.Errorf("failed to seed default policies: %w", err)
 	}
 
-	// Initialize auth manager
 	authManager, err := auth.NewManager(store, enforcer, &cfg.Auth)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize auth manager: %w", err)
 	}
 
-	// Initialize OIDC handler
 	oidcHandler := auth.NewOIDCHandler(authManager, store, &cfg.Auth.OIDC, log)
 
-	// Initialize log streamer
 	logStreamer := logger.NewLogStreamer(docker.GetDockerClient(), log, 10000)
 	lifecycleManager.SetLogStreamer(logStreamer)
 	moduleManager.SetLogStreamer(logStreamer)
 	moduleManager.SetTokenMinter(authManager)
 	sender.SetJournal(rec, logStreamer)
 
-	// Initialize upload manager
 	uploadTTL := time.Duration(cfg.Upload.SessionTTL) * time.Minute
 	uploadManager := transfer.NewUploadManager(cfg.Storage.TempDir, uploadTTL, cfg.Upload.MaxUploadSize, log)
 
-	// Initialize download manager
 	downloadManager := transfer.NewDownloadManager(cfg.Storage.TempDir, uploadTTL, log)
 
-	// Initialize single global command completion engine manager
 	completion := command.NewCompletion(log, store, sender, metricsCollector, bus)
 
-	// Initialize WebSocket hub
 	wsHub := ws.NewHub(logStreamer, authManager, enforcer, store, docker, sender, metricsCollector, rec, log, completion)
 	go wsHub.Run()
 
-	// Self checks and release probes, started by main once serving
+	// Diagnostics runner started by main after server starts
 	diag := diagnostics.NewRunner(store, docker, cfg, proxyManager, log)
 	diag.SetOIDCSource(oidcHandler)
 
-	// Hub heartbeat, feeds the release check, started by main once serving
+	// Telemetry heartbeat started by main after server starts
 	heartbeat := telemetry.New(store, docker, cfg, diag, log)
 	diag.SetReleaseSource(heartbeat)
 
@@ -150,11 +143,10 @@ func NewServer(store *storage.Store, docker *docker.Client, sender *command.Send
 	return s, nil
 }
 
-// Setup all Connect RPC handlers
+// Registers RPC services, HTTP endpoints, and frontend handler
 func (s *Server) setupHandler() {
 	mux := http.NewServeMux()
 
-	// Register all service handlers
 	s.registerServices(mux, s.handlerOptions())
 
 	// Add reflection for gRPC clients
@@ -178,38 +170,31 @@ func (s *Server) setupHandler() {
 	mux.Handle(grpcreflect.NewHandlerV1(reflector))
 	mux.Handle(grpcreflect.NewHandlerV1Alpha(reflector))
 
-	// Register WebSocket handler
 	mux.Handle("/ws", s.wsHub)
 
-	// Register OIDC HTTP handlers
 	if s.oidcHandler != nil && s.oidcHandler.IsEnabled() {
 		mux.HandleFunc("/api/v1/auth/oidc/login", s.oidcHandler.HandleLogin)
 		mux.HandleFunc("/api/v1/auth/oidc/callback", s.oidcHandler.HandleCallback)
 	}
 
-	// Streaming file upload endpoint
 	mux.Handle("/api/v1/upload/", handlers.NewUploadStreamHandler(s.uploadManager, s.authManager, s.enforcer, s.log))
 
-	// Streaming file download endpoint
 	mux.Handle("/api/v1/download/", handlers.NewDownloadStreamHandler(s.downloadManager, s.log))
 
-	// Admin heap profile for memory spikes, bearer auth only
+	// Admin-only heap profile endpoint using bearer auth
 	mux.Handle("/api/v1/debug/heap", handlers.NewHeapProfileHandler(s.authManager, s.log))
 
-	// Health check endpoint
 	mux.HandleFunc("/api/health", handlers.Health)
 
-	// Serve dynamic OpenAPI spec
 	mux.HandleFunc("/api/v1/openapi.yaml", handlers.NewOpenAPIHandler(s.log, s.authManager.IsAnyAuthEnabled))
 
-	// Serve frontend for non-RPC routes
 	s.setupFrontend(mux)
 
-	// Serves h2c HTTP/2 cleartext
+	// Wrap mux with h2c for cleartext HTTP/2
 	s.handler = h2c.NewHandler(mux, &http2.Server{})
 }
 
-// Builds the interceptor chain and body limits every service shares
+// Builds shared Connect interceptors and request size limits
 func (s *Server) handlerOptions() []connect.HandlerOption {
 	interceptors := []connect.Interceptor{
 		s.loggingInterceptor(),
@@ -218,7 +203,7 @@ func (s *Server) handlerOptions() []connect.HandlerOption {
 	}
 	return []connect.HandlerOption{
 		connect.WithInterceptors(interceptors...),
-		// Bodies are read before auth so the cap guards everyone
+		// Cap request body size before authentication runs
 		connect.WithReadMaxBytes(s.readMaxBytes()),
 		// Enable gRPC, gRPC-Web, and Connect protocols
 		connect.WithHandlerOptions(
@@ -227,7 +212,7 @@ func (s *Server) handlerOptions() []connect.HandlerOption {
 	}
 }
 
-// Largest rpc message, inline file or chunk plus base64 growth
+// Max RPC body size allowing base64 overhead on uploads
 func (s *Server) readMaxBytes() int {
 	largest := int64(services.MaxInlineFileBytes)
 	if int64(s.config.Upload.MaxChunkSize) > largest {
@@ -238,7 +223,6 @@ func (s *Server) readMaxBytes() int {
 
 // Registers all Connect RPC service handlers
 func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOption) {
-	// Create service instances
 	authService := services.NewAuthService(s.store, s.authManager, s.enforcer, s.oidcHandler, s.moduleManager, s.log)
 	propertiesService := services.NewPropertiesService(s.store, s.config, s.docker, s.lifecycle, s.rec, s.log)
 	fileService := services.NewFileService(s.store, s.docker, s.uploadManager, s.downloadManager, s.rec, s.log)
@@ -248,13 +232,12 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 	proxyService := services.NewProxyService(s.store, s.docker, s.proxyManager, s.moduleManager, s.config, s.rec, s.log)
 	serverService := services.NewServerService(s.store, s.docker, s.sender, s.config, s.proxyManager, s.lifecycle, s.authManager, s.enforcer, s.logStreamer, s.metricsCollector, s.moduleManager, s.bus, s.uploadManager, s.completion, s.rec, s.log)
 	supportService := services.NewSupportService(s.store, s.docker, s.config, s.diagnostics, s.telemetry, s.downloadManager, s.log)
-	taskService := services.NewTaskService(s.store, s.scheduler, s.rec, s.log)
+	taskService := services.NewTaskService(s.store, s.scheduler, s.authManager, s.rec, s.log)
 	userService := services.NewUserService(s.store, s.authManager, s.log)
 	roleService := services.NewRoleService(s.store, s.enforcer, s.log)
 	moduleService := services.NewModuleService(s.store, s.docker, s.moduleManager, s.proxyManager, s.authManager, s.config, s.logStreamer, s.metricsCollector, s.rec, s.log)
 	uploadService := services.NewUploadService(s.uploadManager, s.config, s.log)
 
-	// Register service handlers
 	authPath, authHandler := discopanelv1connect.NewAuthServiceHandler(authService, opts...)
 	mux.Handle(authPath, authHandler)
 
@@ -297,22 +280,21 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 	uploadPath, uploadHandler := discopanelv1connect.NewUploadServiceHandler(uploadService, opts...)
 	mux.Handle(uploadPath, uploadHandler)
 
-	// Agent auth is in-handler, unary interceptors skip bidi streams
+	// Agent authenticates in-handler because unary interceptors skip streams
 	agentService := services.NewAgentService(s.store, s.agentHub, s.log)
 	agentPath, agentHandler := agentv1connect.NewAgentServiceHandler(agentService)
 	mux.Handle(agentPath, agentHandler)
 }
 
-// The HTTP handler for the server
+// Returns the root HTTP handler
 func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// Creates a Connect interceptor for logging
+// Logs non-polling RPC requests
 func (s *Server) loggingInterceptor() connect.UnaryInterceptorFunc {
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			// Skip logging for polling endpoints
 			if !s.isPollingProcedure(req.Spec().Procedure) {
 				s.log.Info("RPC %s %s", req.Peer().Addr, req.Spec().Procedure)
 			}
@@ -321,36 +303,34 @@ func (s *Server) loggingInterceptor() connect.UnaryInterceptorFunc {
 	}
 }
 
-// Creates a Connect interceptor for authentication and authorization
+// Enforces authentication and RBAC permissions on unary RPCs
 func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
 			procedure := req.Spec().Procedure
 			perm := protometa.Perm(procedure)
 
-			// Public procedures - no auth required
+			// Allow public procedures without authentication
 			if perm.GetPublic() {
 				return next(ctx, req)
 			}
 
-			// Authenticate via shared auth logic
 			user, err := s.authManager.AuthenticateFromHeader(ctx, req.Header().Get("Authorization"))
 			if err != nil {
 				s.log.Debug("Auth: Token validation failed for %s: %v", procedure, err)
 				return nil, connect.NewError(connect.CodeUnauthenticated, err)
 			}
 
-			// Set user in context
 			ctx = auth.WithUser(ctx, user)
-			// Ledger events in one request share user and trace
+			// Attach caller username and trace ID for audit events
 			ctx = metrics.WithTrace(metrics.WithSource(ctx, user.Username))
 
-			// Authenticated-only procedures (no specific resource permission needed)
+			// Allow any authenticated user for session-only procedures
 			if perm.GetSession() {
 				return next(ctx, req)
 			}
 
-			// Unannotated procedures fail closed
+			// Deny procedures missing RBAC annotations
 			if perm == nil {
 				s.log.Error("RBAC annotation missing for %s", procedure)
 				return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("no permission annotation for %s", procedure))
@@ -372,7 +352,7 @@ func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 				s.log.Error("RBAC enforcement error: %v", err)
 				return nil, connect.NewError(connect.CodeInternal, err)
 			}
-			// Collection reads admit object-scoped grants, the handler filters rows
+			// Allow collection reads for object-scoped grants so handlers filter
 			if !allowed && perm.GetCollection() {
 				allowed, err = s.enforcer.EnforceAny(user.Roles, perm.Resource, perm.Action)
 				if err != nil {
@@ -389,7 +369,7 @@ func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 	}
 }
 
-// Lists high-frequency endpoints excluded from logging
+// High-frequency RPC endpoints excluded from access logs
 var pollingProcedures = []string{
 	discopanelv1connect.AuthServiceGetAuthStatusProcedure,
 	discopanelv1connect.ServerServiceListServersProcedure,
@@ -424,7 +404,7 @@ func (s *Server) isPollingProcedure(procedure string) bool {
 	return slices.Contains(pollingProcedures, procedure)
 }
 
-// Frontend serving
+// Mounts static frontend assets when configured
 func (s *Server) setupFrontend(mux *http.ServeMux) {
 	buildFS, err := web.BuildFS()
 	if err != nil {
@@ -435,7 +415,7 @@ func (s *Server) setupFrontend(mux *http.ServeMux) {
 	mux.Handle("/", handlers.NewFrontendHandler(buildFS))
 }
 
-// Clears secrets a handler forgot to redact
+// Redacts sensitive response fields as a safety net
 func (s *Server) redactInterceptor() connect.UnaryInterceptorFunc {
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
@@ -500,27 +480,27 @@ func (s *Server) RecoveryKey() string {
 	return s.authManager.GetRecoveryKey()
 }
 
-// Exposes the streamer for cross-component wiring
+// Returns the container log streamer
 func (s *Server) LogStreamer() *logger.LogStreamer {
 	return s.logStreamer
 }
 
-// Exposes the diagnostics runner for startup wiring
+// Returns the diagnostics runner
 func (s *Server) Diagnostics() *diagnostics.Runner {
 	return s.diagnostics
 }
 
-// Exposes the heartbeat sender for startup wiring
+// Returns the telemetry sender
 func (s *Server) Telemetry() *telemetry.Sender {
 	return s.telemetry
 }
 
-// Exposes the OIDC handler so main can stop its retries
+// Returns the OIDC handler
 func (s *Server) OIDC() *auth.OIDCHandler {
 	return s.oidcHandler
 }
 
-// Attaches a servers container output to its log stream
+// Starts streaming container logs for a server
 func (s *Server) StartLogStreaming(serverID, containerID string) error {
 	return s.logStreamer.StartStreaming(serverID, containerID)
 }

@@ -12,13 +12,13 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Loader metadata bases, each upstream directly or the index prefix that fronts it
+// Loader API base URLs via upstream or hub proxy
 func fabricMetaURL() string { return hub.Fabric() + "/v2" }
 func quiltMetaURL() string  { return hub.Quilt() + "/v3" }
 func paperFillURL() string  { return hub.Paper() + "/v3" }
 func purpurAPIURL() string  { return hub.Purpur() + "/v2/purpur" }
 
-// Downloads the Mojang server jar for the MC version
+// Downloads official Mojang server jar for Minecraft version
 func (p *Provisioner) installVanilla(ctx context.Context, server *v1.Server) (*Result, error) {
 	if err := p.downloadVanillaJar(ctx, server, server.McVersion, "server.jar"); err != nil {
 		return nil, err
@@ -27,7 +27,7 @@ func (p *Provisioner) installVanilla(ctx context.Context, server *v1.Server) (*R
 	return p.finishLaunch(server, spec, v1.ModLoader_MOD_LOADER_VANILLA, "", server.McVersion)
 }
 
-// Fetches SHA1 verified official server jar to relPath
+// Downloads SHA1-verified Mojang server jar to relative path
 func (p *Provisioner) downloadVanillaJar(ctx context.Context, server *v1.Server, mcVersion, relPath string) error {
 	meta, err := minecraft.GetVersionMetadata(mcVersion)
 	if err != nil {
@@ -125,7 +125,7 @@ func (p *Provisioner) installQuilt(ctx context.Context, server *v1.Server, cfg *
 		if len(loaders) == 0 {
 			return nil, fmt.Errorf("Quilt has no loader builds for MC %s", mc)
 		}
-		// Newest first, prefer newest non-prerelease version
+		// Prefer newest stable version over prereleases
 		for _, l := range loaders {
 			if !strings.Contains(l.Loader.Version, "-") {
 				loaderVersion = l.Loader.Version
@@ -204,7 +204,7 @@ func (p *Provisioner) installPaperMC(ctx context.Context, server *v1.Server, pro
 	return p.finishLaunch(server, spec, loader, fmt.Sprintf("%d", build.ID), mc)
 }
 
-// Provisions Purpur from the purpurmc api
+// Provisions Purpur from the PurpurMC API
 func (p *Provisioner) installPurpur(ctx context.Context, server *v1.Server) (*Result, error) {
 	mc := server.McVersion
 
@@ -243,7 +243,7 @@ func (p *Provisioner) installPurpur(ctx context.Context, server *v1.Server) (*Re
 	return p.finishLaunch(server, spec, v1.ModLoader_MOD_LOADER_PURPUR, buildNum, mc)
 }
 
-// Provisions from a user supplied jar or exec string
+// Configures launch spec from user jar or custom command
 func (p *Provisioner) installCustom(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties) (*Result, error) {
 	customServer := strVal(cfg.CustomServer)
 	customExec := strVal(cfg.CustomJarExec)

@@ -49,7 +49,9 @@ DiscoPanel installs a server's files once, up front. After that, starting the se
 
 ## Quietly working in the background
 
-A few performance defaults apply to every server with nothing to configure: the server's tick thread gets scheduling priority over garbage collection, world saving, and other containers, so lag sources yield to gameplay under load; server containers outrank background containers (like map renderers) when they compete for CPU; huge memory pages are used for the heap whenever the host allows it; and Java 25 servers pack objects into less memory with compact object headers. If the host has a setting worth changing, the health check will tell you rather than making you go looking.
+A few performance defaults apply to every server with nothing to configure: the server's tick thread gets scheduling priority over garbage collection, world saving, and other containers, so lag sources yield to gameplay under load (where the host allows it, see below); server containers outrank background containers (like map renderers) when they compete for CPU; huge memory pages are used for the heap whenever the host allows it; and Java 25 servers pack objects into less memory with compact object headers. If the host has a setting worth changing, the health check will tell you rather than making you go looking.
+
+The tick thread boost uses the `SYS_NICE` capability, which DiscoPanel adds to every server container. Inside a user namespace, such as an unprivileged Proxmox LXC or rootless Docker, the kernel still refuses to raise the priority. The runtime then logs a `[discoruntime]` line about the tick thread priority in the console, and the server runs normally without the boost.
 
 ## For the tinkerers
 

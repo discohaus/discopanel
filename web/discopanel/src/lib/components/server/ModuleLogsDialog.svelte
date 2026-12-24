@@ -14,7 +14,6 @@
 	import { themedAnsiConverter } from '$lib/ansi-console';
 	import { notify } from '$lib/stores/activity.svelte';
 
-	// Renders ansi escape codes as colored html
 	let ansiConverter = $derived(themedAnsiConverter(mode.current));
 
 	const TAIL_OPTIONS = [100, 500, 1000, 2000];
@@ -35,7 +34,7 @@
 
 	let statusMeta = $derived(moduleStatusMeta(module.status));
 
-	// Fetches on open and polls while dialog visible
+	// Load logs on open and poll while visible
 	$effect(() => {
 		if (open) {
 			fetchLogs();
@@ -64,7 +63,7 @@
 		}
 	}
 
-	// Keeps view pinned to bottom while auto scroll on
+	// Scroll to bottom when auto-scroll is enabled
 	$effect(() => {
 		if (logEntries.length > 0 && autoScroll && scrollAreaRef) {
 			queueMicrotask(() => {
@@ -75,7 +74,7 @@
 		}
 	});
 
-	// Detaches auto scroll on scroll up, resumes at bottom
+	// Pause auto-scroll when scrolling up and resume at bottom
 	function handleScroll() {
 		if (!scrollAreaRef) return;
 
@@ -98,7 +97,7 @@
 	async function fetchLogs() {
 		if (fetching) return;
 
-		// Creating modules have no container to read yet
+		// Skip log fetch while module container is creating
 		if (module.status === ModuleStatus.CREATING) {
 			return;
 		}

@@ -4,7 +4,7 @@ import { ModuleStatus } from '$lib/proto/discopanel/v1/storage_pb';
 
 const POLL_MS = 30000;
 
-// Polls panel-owned global modules for the app shell
+// Polls global modules for the app shell indicator
 class SystemModulesStore {
 	modules = $state<Module[]>([]);
 	loaded = $state(false);
@@ -34,11 +34,11 @@ class SystemModulesStore {
 	private async fetch() {
 		try {
 			const response = await rpcClient.module.listModules({ fullStats: true }, silentCallOptions);
-			// No server attachment means panel-managed global module
+			// Modules without a server ID are global
 			this.modules = response.modules.filter((m) => !m.serverId);
 			this.loaded = true;
 		} catch {
-			/* Shell indicator only, errors stay quiet */
+			// Ignore polling errors for the shell indicator
 		}
 	}
 }

@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"time"
 
 	storage "github.com/discohaus/discopanel/internal/db"
 	"github.com/discohaus/discopanel/internal/metrics"
@@ -12,6 +13,8 @@ import (
 	"github.com/discohaus/discopanel/pkg/minecraft"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
+
+const completionTimeout = 15 * time.Second
 
 // Serves cached completion engines for panel servers
 type Completion struct {
@@ -46,7 +49,7 @@ func NewCompletion(log *logger.Logger, store *storage.Store, sender *Sender, col
 	return c
 }
 
-// Explains why completion cannot serve, nil when it can
+// Validates whether command completion supports the server
 func checkSupport(server *v1.Server) error {
 	switch mcconsole.HelpSyntaxFor(server.ModLoader) {
 	case mcconsole.HelpSyntaxVanilla:
@@ -70,11 +73,25 @@ func (c *Completion) IsAvailable(ctx context.Context, serverID string) (bool, er
 }
 
 func (c *Completion) GetCompletion(ctx context.Context, serverID string, cmd string) ([]*mcconsole.Token, error) {
+	if err := validateCommand(cmd); err != nil {
+		return nil, err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, completionTimeout)
+	defer cancel()
+
+	// Skip allocating a per-server lock for nonexistent servers
+	if _, ok := c.engineCache.GetEngine(serverID); !ok {
+		if _, err := c.store.GetServer(callCtx, serverID); err != nil {
+			return nil, fmt.Errorf("failed to fetch server: %w", err)
+		}
+	}
+
 	defer c.engineCache.Lock(serverID)()
 	engine, ok := c.engineCache.GetEngine(serverID)
 	if !ok || engine == nil {
 		var err error
-		engine, err = c.CreateEngine(ctx, serverID)
+		engine, err = c.CreateEngine(callCtx, serverID)
 		if err != nil {
 			c.logger.Warn("Failed to create completion engine: serverId=%s, err=%v", serverID, err)
 			return nil, err
@@ -82,7 +99,7 @@ func (c *Completion) GetCompletion(ctx context.Context, serverID string, cmd str
 		c.engineCache.SetEngine(serverID, engine)
 	}
 
-	return engine.GetPredictions(cmd)
+	return engine.GetPredictions(callCtx, cmd)
 }
 
 func (c *Completion) CreateEngine(ctx context.Context, serverID string) (mcconsole.CompletionEngine, error) {
@@ -94,10 +111,8 @@ func (c *Completion) CreateEngine(ctx context.Context, serverID string) (mcconso
 		return nil, err
 	}
 
-	// Cached engine outlives the request that built it
-	engineCtx := context.WithoutCancel(ctx)
-	commands := mcconsole.CommandFunc(func(command string) (string, error) {
-		return c.sender.SendCommand(engineCtx, serverID, command)
+	commands := mcconsole.CommandFunc(func(callCtx context.Context, command string) (string, error) {
+		return c.sender.SendCommand(callCtx, serverID, command)
 	})
 	players := mcconsole.PlayerListFunc(func() ([]string, error) {
 		m := c.collector.GetMetrics(serverID)

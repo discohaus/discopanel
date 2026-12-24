@@ -2,7 +2,7 @@ import type { StatusTone } from '$lib/server-status';
 
 export type ActivityKind = 'ok' | 'err' | 'warn' | 'info';
 
-// Button shown on an event in the status bar history
+// Action button shown on a status bar event
 export interface ActivityAction {
 	label: string;
 	run: (event: ActivityEvent) => void | Promise<void>;
@@ -17,7 +17,6 @@ export interface ActivityEvent {
 	actions?: ActivityAction[];
 }
 
-// Maps event kinds onto shared status tones
 export const KIND_TONE: Record<ActivityKind, StatusTone> = {
 	ok: 'ok',
 	err: 'danger',
@@ -30,7 +29,7 @@ const DUPE_MS = 3500;
 const HOLD_MS = 4000;
 const HOLD_ALERT_MS = 12000;
 
-// Feeds the status bar and its history
+// Stores recent events for the status bar
 class ActivityStore {
 	events = $state<ActivityEvent[]>([]);
 	fresh = $state(false);
@@ -48,7 +47,7 @@ class ActivityStore {
 		actions?: ActivityAction[]
 	) {
 		const head = this.events[0];
-		// Same message twice in a row folds into one
+		// Deduplicate repeated identical messages within DUPE_MS
 		if (head && head.kind === kind && head.message === message && Date.now() - head.at < DUPE_MS) {
 			head.at = Date.now();
 		} else {
@@ -59,7 +58,7 @@ class ActivityStore {
 		this.wake(kind, holdMs);
 	}
 
-	// Vivid bar state decays on a timer
+	// Highlight the status bar briefly for new events
 	private wake(kind: ActivityKind, holdMs?: number) {
 		this.fresh = true;
 		if (this.holdTimer) clearTimeout(this.holdTimer);
@@ -92,7 +91,7 @@ interface NotifyOpts {
 	actions?: ActivityAction[];
 }
 
-// Same call shape the old toast api had
+// Compatibility wrapper matching the old toast API
 export const notify = {
 	success: (message: string, opts?: NotifyOpts) =>
 		activity.report('ok', message, opts?.description, opts?.duration, opts?.actions),

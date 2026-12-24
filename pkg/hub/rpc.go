@@ -12,23 +12,23 @@ import (
 	"time"
 )
 
-// Connect rpc paths on the support service
+// Connect RPC paths on the support service
 const (
 	heartbeatPath         = "/discohaus.support.v1.SupportService/Heartbeat"
 	reachabilityCheckPath = "/discohaus.support.v1.SupportService/ReachabilityCheck"
 )
 
-// Largest rpc answer the panel reads
+// Maximum hub RPC response body size
 const maxRPCBody = 256 << 10
 
-// Servers sharing one loader and Minecraft version
+// Server count grouped by loader and Minecraft version
 type ServerSummary struct {
 	Loader    string `json:"loader"`
 	MCVersion string `json:"mcVersion"`
 	Count     int32  `json:"count"`
 }
 
-// One heartbeat, proto3 json of discohaus.support.v1.HeartbeatRequest
+// JSON payload for support service Heartbeat RPC
 type HeartbeatRequest struct {
 	InstallID         string          `json:"installId"`
 	Version           string          `json:"version"`
@@ -45,7 +45,7 @@ type HeartbeatRequest struct {
 	UptimeSeconds     int64           `json:"uptimeSeconds,string"`
 }
 
-// What the hub answers a heartbeat with
+// Response payload from the hub Heartbeat RPC
 type HeartbeatResponse struct {
 	LatestVersion    string `json:"latestVersion"`
 	LatestReleaseURL string `json:"latestReleaseUrl"`
@@ -53,7 +53,7 @@ type HeartbeatResponse struct {
 	NextInSeconds    int32  `json:"nextInSeconds"`
 }
 
-// Asks the hub to connect back to this panel's public address
+// Request payload for hub ReachabilityCheck RPC
 type ReachabilityCheckRequest struct {
 	InstallID string `json:"installId"`
 	Port      int32  `json:"port"`
@@ -62,7 +62,7 @@ type ReachabilityCheckRequest struct {
 	Hostname string `json:"hostname"`
 }
 
-// What the hub saw when it connected back
+// Response payload from hub ReachabilityCheck RPC
 type ReachabilityCheckResponse struct {
 	Reachable  bool   `json:"reachable"`
 	ObservedIP string `json:"observedIp"`
@@ -70,7 +70,7 @@ type ReachabilityCheckResponse struct {
 	Error      string `json:"error"`
 }
 
-// A non 200 answer from the hub, decoded from its connect error body
+// Non-200 HTTP error returned by the hub
 type Error struct {
 	Status     int
 	Code       string
@@ -85,17 +85,17 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("hub answered HTTP %d", e.Status)
 }
 
-// True when the hub asked this panel to slow down
+// Reports whether the hub returned HTTP 429
 func (e *Error) RateLimited() bool {
 	return e.Status == http.StatusTooManyRequests
 }
 
-// True when the hub has paused telemetry
+// Reports whether the hub returned HTTP 503
 func (e *Error) Paused() bool {
 	return e.Status == http.StatusServiceUnavailable
 }
 
-// Hub error carried by err, nil for network and decode failures
+// Extracts a hub Error from err if present
 func AsError(err error) *Error {
 	var he *Error
 	if errors.As(err, &he) {
@@ -104,7 +104,7 @@ func AsError(err error) *Error {
 	return nil
 }
 
-// Retry-After header as a duration, zero when absent or unreadable
+// Parses Retry-After header as seconds or HTTP date
 func retryAfter(h http.Header) time.Duration {
 	raw := h.Get("Retry-After")
 	if raw == "" {
@@ -121,7 +121,7 @@ func retryAfter(h http.Header) time.Duration {
 	return 0
 }
 
-// Posts one connect rpc as json and decodes the answer into out
+// Sends a JSON Connect RPC and decodes the response
 func call(ctx context.Context, path string, in any, out any, tenantToken string) error {
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -167,7 +167,7 @@ func call(ctx context.Context, path string, in any, out any, tenantToken string)
 	return nil
 }
 
-// Sends one heartbeat, presenting the tenant token when this panel has one
+// Sends a heartbeat RPC with optional tenant authorization
 func Heartbeat(ctx context.Context, req *HeartbeatRequest) (*HeartbeatResponse, error) {
 	var out HeartbeatResponse
 	if err := call(ctx, heartbeatPath, req, &out, current.Load().tenantToken); err != nil {
@@ -176,7 +176,7 @@ func Heartbeat(ctx context.Context, req *HeartbeatRequest) (*HeartbeatResponse, 
 	return &out, nil
 }
 
-// Asks the hub whether a port answers on this panel's public address
+// Asks the hub to probe a public port
 func ReachabilityCheck(ctx context.Context, port int, protocol, hostname string) (*ReachabilityCheckResponse, error) {
 	req := ReachabilityCheckRequest{InstallID: InstallID(), Port: int32(port), Protocol: protocol, Hostname: hostname}
 	var out ReachabilityCheckResponse

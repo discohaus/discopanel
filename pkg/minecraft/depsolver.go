@@ -15,18 +15,18 @@ const (
 	DepBreaks    DepIssueKind = "breaks"
 )
 
-// One provable dependency violation among installed mods
+// Dependency conflict or missing requirement among installed mods
 type DepIssue struct {
 	Kind      DepIssueKind
-	ModID     string // Affected mod, dep owner or the duplicated id
-	File      string // Jar carrying the affected mod
-	DepID     string // Dep or conflict partner mod id
-	Range     string // Declared version range, raw loader syntax
-	Found     string // Version actually present, when relevant
-	OtherFile string // Partner jar for duplicate and breaks
+	ModID     string // affected or duplicated mod ID
+	File      string // jar containing the affected mod
+	DepID     string // required or conflicting mod ID
+	Range     string // declared version range
+	Found     string // installed version when relevant
+	OtherFile string // conflicting jar filename
 }
 
-// Renders the issue as one plain-language sentence
+// Formats the dependency issue as a readable sentence
 func (i DepIssue) Describe() string {
 	switch i.Kind {
 	case DepMissing:
@@ -44,7 +44,7 @@ func (i DepIssue) Describe() string {
 	return string(i.Kind) + " " + i.ModID
 }
 
-// Installed things that satisfy or clash with deps
+// Index of installed and declared mod providers
 type depIndex struct {
 	providers map[string][]providerRef
 	declared  map[string][]providerRef
@@ -55,7 +55,7 @@ type providerRef struct {
 	version string
 }
 
-// Finds provable dependency violations, uncertainty never reports
+// Finds provable dependency issues across installed mod jars
 func SolveDeps(metas []ModJarMeta, dialects []string) []DepIssue {
 	if len(dialects) == 0 {
 		return nil
@@ -68,7 +68,7 @@ func SolveDeps(metas []ModJarMeta, dialects []string) []DepIssue {
 	seen := make(map[string]bool)
 	for i := range metas {
 		for _, dep := range metas[i].Deps {
-			// Platform-provided ids never convict
+			// Skip platform-provided and client-only dependencies
 			if dep.ID == "" || dep.Side == "client" || dialectBuiltin(dep.Dialect, dep.ID) {
 				continue
 			}
@@ -85,7 +85,7 @@ func SolveDeps(metas []ModJarMeta, dialects []string) []DepIssue {
 	return issues
 }
 
-// Filters each jar to the manifest the platform reads
+// Filters each jar to its active platform dialect
 func activeMetas(metas []ModJarMeta, dialects []string) []ModJarMeta {
 	out := make([]ModJarMeta, 0, len(metas))
 	for i := range metas {
@@ -98,7 +98,7 @@ func activeMetas(metas []ModJarMeta, dialects []string) []ModJarMeta {
 	return out
 }
 
-// Picks the most native manifest the jar carries
+// Selects the highest-priority manifest dialect present in jar
 func jarDialect(m *ModJarMeta, dialects []string) string {
 	for _, d := range dialects {
 		for i := range m.Mods {
@@ -159,7 +159,7 @@ func buildDepIndex(metas []ModJarMeta) *depIndex {
 	return idx
 }
 
-// Jars declaring the same mod id refuse coexistence
+// Reports duplicate mod IDs declared by multiple jars
 func duplicateIssues(idx *depIndex) []DepIssue {
 	var issues []DepIssue
 	ids := make([]string, 0, len(idx.declared))
@@ -181,7 +181,7 @@ func duplicateIssues(idx *depIndex) []DepIssue {
 		sort.Slice(refs, func(a, b int) bool {
 			return CompareVersions(refs[a].version, refs[b].version) > 0
 		})
-		// A jar never duplicates itself across its own manifests
+		// Ignore duplicate entries from the same jar file
 		other := ""
 		for _, r := range refs[1:] {
 			if r.file != "" && r.file != refs[0].file {
@@ -203,19 +203,19 @@ func duplicateIssues(idx *depIndex) []DepIssue {
 	return issues
 }
 
-// Losing jars per mod id, newest wins and kept breaks ties
+// Maps older duplicate jars to their newest replacement
 func SupersededJars(metas []ModJarMeta, dialects []string, kept map[string]bool) map[string]string {
 	return supersededJars(metas, dialects, kept, false)
 }
 
-// Losing jars per mod id, kept wins whatever its version
+// Maps duplicate jars superseded by explicitly kept files
 func SupersededByKept(metas []ModJarMeta, dialects []string, kept map[string]bool) map[string]string {
 	return supersededJars(metas, dialects, kept, true)
 }
 
-// Maps each losing jar to the winner of its mod id
+// Maps superseded duplicate jars to the winning jar
 func supersededJars(metas []ModJarMeta, dialects []string, kept map[string]bool, keptWins bool) map[string]string {
-	// Unknown dialects read every manifest, same id same mod
+	// Check all manifests when server dialects are unknown
 	active := metas
 	if len(dialects) > 0 {
 		active = activeMetas(metas, dialects)
@@ -244,7 +244,7 @@ func supersededJars(metas []ModJarMeta, dialects []string, kept map[string]bool,
 	return losers
 }
 
-// True when a beats b for one mod id
+// Reports whether provider a outranks provider b
 func outranks(a, b *providerRef, kept map[string]bool, keptWins bool) bool {
 	cmp := CompareVersions(a.version, b.version)
 	if kept[a.file] != kept[b.file] && (keptWins || cmp == 0) {
@@ -258,7 +258,7 @@ func checkDep(meta *ModJarMeta, dep ModDep, idx *depIndex) *DepIssue {
 
 	if dep.Breaks {
 		for _, p := range providers {
-			// Unknown versions cannot prove a break
+			// Skip break check when installed version is unknown
 			if p.version == "" && dep.Range != "" {
 				continue
 			}
@@ -286,7 +286,7 @@ func checkDep(meta *ModJarMeta, dep ModDep, idx *depIndex) *DepIssue {
 	}
 	found := ""
 	for _, p := range providers {
-		// Unknown versions satisfy, only provable mismatches report
+		// Treat unknown installed versions as compatible
 		if p.version == "" || VersionSatisfies(p.version, dep.Range, dep.Dialect) {
 			return nil
 		}
@@ -298,7 +298,7 @@ func checkDep(meta *ModJarMeta, dep ModDep, idx *depIndex) *DepIssue {
 	}
 }
 
-// Reports whether a version satisfies a range, unparseable satisfies
+// Reports whether version matches range, allowing unparseable ranges
 func VersionSatisfies(version, rawRange, dialect string) bool {
 	rawRange = strings.TrimSpace(rawRange)
 	if version == "" || rawRange == "" || rawRange == "*" {
@@ -307,14 +307,14 @@ func VersionSatisfies(version, rawRange, dialect string) bool {
 	if strings.HasPrefix(rawRange, "[") || strings.HasPrefix(rawRange, "(") {
 		return mavenSatisfies(version, rawRange)
 	}
-	// A bare maven version is a soft hint, anything satisfies
+	// Bare Maven versions are soft recommendations, not hard bounds
 	if dialectMavenRanges(dialect) {
 		return true
 	}
 	return semverSatisfies(version, rawRange)
 }
 
-// Maven ranges are unions of bracketed intervals
+// Evaluates a Maven union of bracketed version intervals
 func mavenSatisfies(version, rawRange string) bool {
 	intervals, ok := parseMavenIntervals(rawRange)
 	if !ok {
@@ -349,7 +349,7 @@ func (iv mavenInterval) contains(version string) bool {
 	return true
 }
 
-// Orders versions like maven so forge range checks agree
+// Compares two version strings using Maven ordering rules
 func CompareMavenVersions(a, b string) int {
 	as := versionSegments(strings.ToLower(a))
 	bs := versionSegments(strings.ToLower(b))
@@ -369,7 +369,7 @@ func CompareMavenVersions(a, b string) int {
 				return sign(an - bn)
 			}
 		case aErr == nil && bv != "":
-			// Numbers outrank every qualifier like maven
+			// Numeric segments sort higher than string qualifiers
 			return 1
 		case bErr == nil && av != "":
 			return -1
@@ -448,7 +448,7 @@ func parseMavenIntervals(s string) ([]mavenInterval, bool) {
 	return intervals, len(intervals) > 0
 }
 
-// Fabric predicates OR on pipes, AND on spaces
+// Evaluates Fabric semver ranges with OR and AND clauses
 func semverSatisfies(version, rawRange string) bool {
 	for _, group := range strings.Split(rawRange, "||") {
 		group = strings.TrimSpace(group)
@@ -475,7 +475,7 @@ func semverGroupSatisfies(version, group string) bool {
 	return true
 }
 
-// Evaluates one predicate, second result false when unparseable
+// Evaluates one semver predicate and reports if parseable
 func semverPredicate(version, pred string) (bool, bool) {
 	switch {
 	case pred == "*":
@@ -502,7 +502,7 @@ func semverPredicate(version, pred string) (bool, bool) {
 	return true, false
 }
 
-// Same major, at least the given version
+// Matches same major version at or above base
 func caretSatisfies(version, base string) bool {
 	if CompareVersions(version, base) < 0 {
 		return false
@@ -511,7 +511,7 @@ func caretSatisfies(version, base string) bool {
 	return len(vSeg) > 0 && len(bSeg) > 0 && vSeg[0] == bSeg[0]
 }
 
-// Same major.minor, at least the given version
+// Matches same major and minor at or above base
 func tildeSatisfies(version, base string) bool {
 	if CompareVersions(version, base) < 0 {
 		return false
@@ -523,7 +523,7 @@ func tildeSatisfies(version, base string) bool {
 	return len(vSeg) > 1 && vSeg[0] == bSeg[0] && vSeg[1] == bSeg[1]
 }
 
-// Numeric segments must match until the wildcard position
+// Matches version prefix up to the first wildcard
 func wildcardSatisfies(version, pattern string) bool {
 	vSeg := versionSegments(version)
 	for i, p := range versionSegments(pattern) {
@@ -537,14 +537,14 @@ func wildcardSatisfies(version, pattern string) bool {
 	return true
 }
 
-// Lenient version ordering, numeric segments beat lexical ones
+// Compares two version strings with numeric segment precedence
 func CompareVersions(a, b string) int {
 	aMain, aPre := splitPre(a)
 	bMain, bPre := splitPre(b)
 	if c := compareSegments(versionSegments(aMain), versionSegments(bMain)); c != 0 {
 		return c
 	}
-	// A release outranks its own pre-releases
+	// Release versions sort higher than pre-releases
 	switch {
 	case aPre == "" && bPre == "":
 		return 0
@@ -566,7 +566,7 @@ func splitPre(v string) (string, string) {
 	return v, ""
 }
 
-// Splits like maven, letter suffixes become their own segment
+// Splits version string into numeric and alpha segments
 func versionSegments(v string) []string {
 	fields := strings.FieldsFunc(v, func(r rune) bool {
 		return r == '.' || r == '-' || r == '_'
@@ -606,7 +606,7 @@ func compareSegments(a, b []string) int {
 				return sign(an - bn)
 			}
 		case aErr == nil:
-			// Numbers outrank letters, missing loses to either
+			// Numeric segments sort higher than letters or missing segments
 			if bv == "" {
 				if an != 0 {
 					return 1

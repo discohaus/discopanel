@@ -80,7 +80,7 @@
 	let paletteOpen = $state(false);
 	let refreshing = $state(false);
 
-	// Spins long enough for the click to read
+	// Keep spinner visible briefly so refresh feels responsive
 	async function refresh() {
 		if (refreshing) return;
 		refreshing = true;
@@ -89,7 +89,7 @@
 			systemModules.refresh();
 			await Promise.all([serversStore.fetchServers(true, true), runPageRefreshers(), spin]);
 		} catch (error) {
-			// Interceptor already reports, just log
+			// RPC interceptor already notifies errors
 			console.error('Refresh failed:', error);
 		} finally {
 			refreshing = false;
@@ -204,7 +204,7 @@
 		activeSessionKey = key;
 		stopPolling();
 		if (key === null) return;
-		// Full first fetch seeds live statuses for the sidebar
+		// Fetch full stats once to populate sidebar statuses
 		serversStore.fetchServers(false, true).catch((err) => {
 			console.error('Failed to fetch initial servers:', err);
 		});
@@ -221,13 +221,13 @@
 			.catch(() => (versionStatus = null));
 	});
 
-	// Status bar announces modpack updates while signed in
+	// Watch for modpack updates while signed in
 	$effect(() => {
 		if (sessionKey === null) return;
 		return watchModpackUpdates();
 	});
 
-	// System module indicator polls only for privileged sessions
+	// Poll system modules only for settings-capable users
 	$effect(() => {
 		if (sessionKey === null || !showSettingsNav) {
 			systemModules.stop();
@@ -243,7 +243,7 @@
 		return () => stopPolling();
 	});
 
-	// Add event listener to check for window display mode to be "standalone" (PWA)
+	// Track PWA standalone display mode changes
 	let isStandalone = $state(false);
 
 	onMount(() => {
@@ -254,7 +254,7 @@
 		return () => mq.removeEventListener('change', sync);
 	});
 
-	// Mirrors the app.css background tokens for the in-app theme toggle
+	// Matches app.css background colors for theme meta tags
 	const THEME_COLORS = { light: '#dbdbd6', dark: '#0b0b12' } as const;
 
 	$effect(() => {
@@ -608,7 +608,6 @@
 						{/if}
 					</div>
 					<div class="ml-auto flex items-center gap-1.5 sm:gap-2">
-						<!-- Mobile search button (icon only) -->
 						<Button
 							variant="outline"
 							size="icon"
@@ -619,7 +618,6 @@
 							<Search class="size-3.5" />
 						</Button>
 
-						<!-- Desktop search button (bar with shortcut) -->
 						<Button
 							variant="outline"
 							size="sm"

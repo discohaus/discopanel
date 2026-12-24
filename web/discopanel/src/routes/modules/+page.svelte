@@ -12,7 +12,6 @@
 		{ key: 'active', label: 'Active instances', desc: 'Every module running across the panel' }
 	] as const;
 
-	// Url query param always decides the visible tab
 	let activeTab = $derived.by(() => {
 		const requested = page.url.searchParams.get('tab');
 		return TABS.some((t) => t.key === requested) ? (requested as string) : 'templates';

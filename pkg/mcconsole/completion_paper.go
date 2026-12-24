@@ -1,11 +1,14 @@
 package mcconsole
 
 import (
+	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Page counter in a Bukkit help header
@@ -20,10 +23,15 @@ var paperHelpCommandRegex = regexp.MustCompile(`(?m)^\s*/([^\s:]+(?::[^\s:]+)*):
 // Alias entries listed under the Bukkit Aliases topic
 var paperHelpAliasRegex = regexp.MustCompile(`(?m)^\s*/([^\s:]+(?::[^\s:]+)*):\s*Alias for\s+/(\S+)`)
 
-// Help topic Bukkit fills with command aliases
-const paperAliasesTopic = "Aliases"
+const (
+	// Bukkit help topic listing command aliases
+	paperAliasesTopic      = "Aliases"
+	maxPaperHelpPages      = 50
+	maxPaperHelpNamespaces = 50
+	paperLoadTimeout       = 15 * time.Second
+)
 
-// One command parsed from Bukkit help pages
+// Command parsed from Bukkit help pages
 type PaperCommand struct {
 	Name    string
 	Aliases []string
@@ -32,18 +40,21 @@ type PaperCommand struct {
 // Predicts commands from paginated Bukkit help output
 type PaperEngine struct {
 	Commands []*PaperCommand
-	helpFunc func(command string) (string, error)
+	helpFunc func(ctx context.Context, command string) (string, error)
 }
 
-// Builds an engine that reads help over the command provider
+// Creates a Paper completion engine
 func NewPaperEngine(commandProvider CommandProvider) *PaperEngine {
 	return &PaperEngine{
 		helpFunc: helpLookup(commandProvider),
 	}
 }
 
-func (e *PaperEngine) GetPredictions(command string) ([]*Token, error) {
-	if err := e.EnsureCommandsLoaded(); err != nil {
+func (e *PaperEngine) GetPredictions(ctx context.Context, command string) ([]*Token, error) {
+	if err := validateHelpInput(command); err != nil {
+		return nil, err
+	}
+	if err := e.EnsureCommandsLoaded(ctx); err != nil {
 		return nil, err
 	}
 	predictions := make([]*Token, 0, len(e.Commands))
@@ -63,16 +74,22 @@ func (e *PaperEngine) GetPredictions(command string) ([]*Token, error) {
 	return predictions, nil
 }
 
-func (e *PaperEngine) EnsureCommandsLoaded() error {
+func (e *PaperEngine) EnsureCommandsLoaded(ctx context.Context) error {
 	if len(e.Commands) == 0 {
-		return e.LoadCommands()
+		return e.LoadCommands(ctx)
 	}
 	return nil
 }
 
-// Reads the index and every namespace, then attaches aliases
-func (e *PaperEngine) LoadCommands() error {
-	indexPages, err := e.helpPages("")
+// Loads index commands, namespace topics, and aliases
+func (e *PaperEngine) LoadCommands(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, paperLoadTimeout)
+	defer cancel()
+
+	indexPages, err := e.helpPages(loadCtx, "")
 	if err != nil {
 		return err
 	}
@@ -88,19 +105,30 @@ func (e *PaperEngine) LoadCommands() error {
 		commands = append(commands, cmd)
 	}
 
+	seenNS := make(map[string]bool)
 	var namespaces []string
+	hasAliases := false
 	for _, page := range indexPages {
-		namespaces = append(namespaces, parseHelpNamespaces(page)...)
+		for _, ns := range parseHelpNamespaces(page) {
+			if ns == paperAliasesTopic {
+				hasAliases = true
+				continue
+			}
+			if !seenNS[ns] && len(namespaces) < maxPaperHelpNamespaces {
+				seenNS[ns] = true
+				namespaces = append(namespaces, ns)
+			}
+		}
 		for _, name := range parseHelpCommands(page) {
 			add(name)
 		}
 	}
 
 	for _, namespace := range namespaces {
-		if namespace == paperAliasesTopic {
-			continue
+		if err := loadCtx.Err(); err != nil {
+			return err
 		}
-		pages, err := e.helpPages(namespace)
+		pages, err := e.helpPages(loadCtx, namespace)
 		if err != nil {
 			return err
 		}
@@ -111,8 +139,11 @@ func (e *PaperEngine) LoadCommands() error {
 		}
 	}
 
-	if slices.Contains(namespaces, paperAliasesTopic) {
-		pages, err := e.helpPages(paperAliasesTopic)
+	if hasAliases {
+		if err := loadCtx.Err(); err != nil {
+			return err
+		}
+		pages, err := e.helpPages(loadCtx, paperAliasesTopic)
 		if err != nil {
 			return err
 		}
@@ -130,19 +161,24 @@ func (e *PaperEngine) LoadCommands() error {
 	return nil
 }
 
-// Fetches every page of one help topic with colors stripped
-func (e *PaperEngine) helpPages(topic string) ([]string, error) {
-	first, err := e.helpPage(topic, 1)
+// Fetches bounded pages for a help topic
+func (e *PaperEngine) helpPages(ctx context.Context, topic string) ([]string, error) {
+	first, err := e.helpPage(ctx, topic, 1)
 	if err != nil {
 		return nil, err
 	}
 	pages := []string{first}
 	total := 1
 	if match := paperHelpPageRegex.FindStringSubmatch(first); len(match) == 3 {
-		total, _ = strconv.Atoi(match[2])
+		if parsed, parseErr := strconv.Atoi(match[2]); parseErr == nil && parsed > 1 {
+			total = min(parsed, maxPaperHelpPages)
+		}
 	}
 	for page := 2; page <= total; page++ {
-		text, err := e.helpPage(topic, page)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		text, err := e.helpPage(ctx, topic, page)
 		if err != nil {
 			return nil, err
 		}
@@ -151,13 +187,19 @@ func (e *PaperEngine) helpPages(topic string) ([]string, error) {
 	return pages, nil
 }
 
-// Requests one help page, the first page needs no number
-func (e *PaperEngine) helpPage(topic string, page int) (string, error) {
+// Fetches one help page and strips color codes
+func (e *PaperEngine) helpPage(ctx context.Context, topic string, page int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if e.helpFunc == nil {
+		return "", errors.New("help lookup is not configured")
+	}
 	query := topic
 	if page > 1 {
 		query = strings.TrimSpace(topic + " " + strconv.Itoa(page))
 	}
-	raw, err := e.helpFunc(query)
+	raw, err := e.helpFunc(ctx, query)
 	if err != nil {
 		return "", err
 	}
@@ -182,7 +224,7 @@ func parseHelpCommands(page string) []string {
 	return results
 }
 
-// Pairs each alias with the command it stands for
+// Parses alias and target command pairs
 func parseHelpAliases(page string) [][2]string {
 	matches := paperHelpAliasRegex.FindAllStringSubmatch(page, -1)
 	pairs := make([][2]string, 0, len(matches))

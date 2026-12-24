@@ -16,27 +16,26 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/packet"
 )
 
-// Login ids the codec speaks after auth
+// Post-authentication login packet IDs
 const (
 	modernLoginSuccess = 0x02
 	modernLoginAck     = 0x03
 )
 
-// Client config frames tolerated before the ack
+// Maximum configuration frames read before expecting acknowledgement
 const maxConfigFrames = 64
 
-// Game event id starting the chunk wait
+// Game event signaling start of initial chunks
 const gameEventStartChunks = 13
 
-// Modern family codec from 754 through the newest generated tables
+// Hub codec supporting protocols 754 through latest mcdata
 type modernCodec struct{}
 
-// Codec registers itself at package load
 func init() {
 	Register(modernCodec{})
 }
 
-// Protocol numbers this codec speaks
+// Returns all supported modern protocol numbers
 func (modernCodec) Protocols() []int32 {
 	var out []int32
 	for p := int32(ModernFloor); p < dataFloor; p++ {
@@ -50,7 +49,7 @@ func (modernCodec) Protocols() []int32 {
 	return out
 }
 
-// Shallow legacy worlds lift the hub above zero
+// Returns Y offset needed for pre-1.18 worlds
 func (modernCodec) YOffset(protocol int32) int {
 	if protocol <= 756 {
 		return legacyYOffset
@@ -58,13 +57,12 @@ func (modernCodec) YOffset(protocol int32) int {
 	return 0
 }
 
-// Bakes framed chunk packets for one grid
+// Encodes chunk packets for the given grid
 func (modernCodec) BakeChunks(grid *Grid, protocol int32) ([][]byte, error) {
 	return bakeModern(grid, protocol)
 }
 
-// Runs login tail then config then the join burst
-// Failures send the fail note in the phase they died in
+// Completes login, configuration, and initial world join
 func (modernCodec) NewSession(r io.Reader, w io.Writer, protocol int32, join JoinData) (Session, error) {
 	ids := ModernIDsFor(protocol)
 	if ids == nil {
@@ -92,7 +90,7 @@ func (modernCodec) NewSession(r io.Reader, w io.Writer, protocol int32, join Joi
 	return s, nil
 }
 
-// Login phase failure screen, best effort
+// Sends best-effort login disconnect packet on failure
 func (s *modernSession) failLogin(note string) {
 	if note == "" {
 		return
@@ -104,7 +102,7 @@ func (s *modernSession) failLogin(note string) {
 	mcproto.WriteLoginDisconnectJSON(s.w, raw)
 }
 
-// One modern client joined into the hub
+// Active play session for one modern client
 type modernSession struct {
 	r        io.Reader
 	w        io.Writer
@@ -119,12 +117,12 @@ type modernSession struct {
 	pos   Pos
 }
 
-// Frames one body onto the client stream
+// Writes a length-prefixed packet frame to the client
 func (s *modernSession) send(body []byte) error {
 	return packet.WriteFrame(s.w, body)
 }
 
-// Sends login success and eats the acknowledge
+// Sends login success and reads login acknowledgement
 func (s *modernSession) finishLogin(profile PlayerEntry) error {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, modernLoginSuccess)
@@ -157,7 +155,7 @@ func (s *modernSession) finishLogin(profile PlayerEntry) error {
 		return err
 	}
 
-	// Codec era clients jump straight into play
+	// Pre-1.20.2 clients enter play directly without config phase
 	if s.ids.NoConfigPhase {
 		return nil
 	}
@@ -176,8 +174,7 @@ func (s *modernSession) finishLogin(profile PlayerEntry) error {
 	return nil
 }
 
-// Declared clients get the refusal screen instead
-// Config refusals ride config, later ones ride play
+// Disconnects clients that replied to modded dialect probes
 func (s *modernSession) refuseDeclared(join JoinData, config bool) error {
 	if !s.declared || join.RefuseNote == "" {
 		return nil
@@ -192,7 +189,7 @@ func (s *modernSession) refuseDeclared(join JoinData, config bool) error {
 	return ErrHandedOff
 }
 
-// Feeds registries then waits for the finish ack
+// Runs configuration phase and waits for client acknowledgement
 func (s *modernSession) runConfig(join JoinData) error {
 	if err := s.runDialectFence(); err != nil {
 		return err
@@ -204,7 +201,7 @@ func (s *modernSession) runConfig(join JoinData) error {
 		if err := s.runMirrorConfig(join, regs); err != nil {
 			return err
 		}
-		// Late declarations past the ack refuse in play
+		// Disconnect late modded declarations in play state
 		return s.refuseDeclared(join, false)
 	}
 
@@ -237,11 +234,11 @@ func (s *modernSession) runConfig(join JoinData) error {
 	if err := s.awaitFinishAck(); err != nil {
 		return err
 	}
-	// Late declarations past the ack refuse in play
+	// Disconnect late modded declarations in play state
 	return s.refuseDeclared(join, false)
 }
 
-// Mirrors the client's own core pack through config
+// Sends registries using known packs negotiation
 func (s *modernSession) runMirrorConfig(join JoinData, regs []syncedRegistry) error {
 	var flags bytes.Buffer
 	mcproto.WriteVarInt(&flags, mcproto.VarInt(s.ids.CfgFeatureFlags))
@@ -268,7 +265,7 @@ func (s *modernSession) runMirrorConfig(join JoinData, regs []syncedRegistry) er
 	if err != nil {
 		return err
 	}
-	// Declarations landing with the packs still refuse
+	// Disconnect if modded declaration arrived with known packs
 	if err := s.refuseDeclared(join, true); err != nil {
 		return err
 	}
@@ -298,7 +295,7 @@ func (s *modernSession) runMirrorConfig(join JoinData, regs []syncedRegistry) er
 	return s.awaitFinishAck()
 }
 
-// Replays the vanilla tag payload captured for the protocol
+// Sends embedded vanilla registry tags during configuration
 func (s *modernSession) sendConfigTags() error {
 	set := syncedTagSet(s.protocol)
 	if len(set) == 0 {
@@ -321,7 +318,7 @@ func (s *modernSession) sendConfigTags() error {
 	return s.send(body.Bytes())
 }
 
-// Builds one registry frame, names only when confirmed
+// Builds registry packet omitting NBT when pack confirmed
 func (s *modernSession) mirrorRegistryBody(reg syncedRegistry, confirmed bool) ([]byte, error) {
 	var data func(string) packet.Tag
 	if !confirmed {
@@ -353,7 +350,7 @@ func (s *modernSession) mirrorRegistryBody(reg syncedRegistry, confirmed bool) (
 	return body.Bytes(), nil
 }
 
-// Inline element source for pack refusing clients
+// Returns inline registry NBT when client skips known packs
 func (s *modernSession) fallbackRegistryData(registry string) (func(string) packet.Tag, error) {
 	switch registry {
 	case "minecraft:dimension_type":
@@ -384,7 +381,7 @@ func (s *modernSession) fallbackRegistryData(registry string) (func(string) pack
 	return nil, nil
 }
 
-// Waits for the pack answer, echoing mirrorable traffic
+// Reads config frames until client responds to known packs
 func (s *modernSession) awaitKnownPacks(versions []string) (bool, error) {
 	for range maxConfigFrames {
 		frame, err := packet.ReadFrame(s.r)
@@ -428,7 +425,7 @@ func (s *modernSession) awaitKnownPacks(versions []string) (bool, error) {
 	return false, nil
 }
 
-// Client info and pack answers pass silently
+// Reads config frames until client finishes configuration
 func (s *modernSession) awaitFinishAck() error {
 	for range maxConfigFrames {
 		frame, err := packet.ReadFrame(s.r)
@@ -450,7 +447,7 @@ func (s *modernSession) awaitFinishAck() error {
 	return fmt.Errorf("client never acknowledged config")
 }
 
-// Sends dialect queries then fences on a ping
+// Probes modded plugin channels and waits for config pong
 func (s *modernSession) runDialectFence() error {
 	probes := dialectProbes(s.protocol)
 	if len(probes) == 0 || s.ids.CfgPingCB < 0 || s.ids.CfgPluginMsgCB < 0 {
@@ -492,7 +489,7 @@ func (s *modernSession) runDialectFence() error {
 	return fmt.Errorf("client never answered the fence ping")
 }
 
-// Answers dialect replies and echoes the brand
+// Handles NeoForge dialect replies and echoes client brand
 func (s *modernSession) mirrorConfigFrame(pid int32, rd *bytes.Reader) error {
 	if pid != s.ids.CfgPluginMsgSB || s.ids.CfgPluginMsgCB < 0 {
 		return nil
@@ -531,7 +528,7 @@ func (s *modernSession) mirrorConfigFrame(pid int32, rd *bytes.Reader) error {
 	return s.send(echo.Bytes())
 }
 
-// Sends the full join burst around baked chunks
+// Sends join game, chunks, spawn, and initial state
 func (s *modernSession) joinWorld(join JoinData) error {
 	var err error
 	if s.ids.NoConfigPhase {
@@ -543,7 +540,7 @@ func (s *modernSession) joinWorld(join JoinData) error {
 		return err
 	}
 
-	// Chunk waits only exist for batched eras
+	// Send start-chunks game event for 1.20.2+ clients
 	if s.protocol >= 764 {
 		var gev bytes.Buffer
 		mcproto.WriteVarInt(&gev, mcproto.VarInt(s.ids.GameEvent))
@@ -593,13 +590,13 @@ func (s *modernSession) joinWorld(join JoinData) error {
 		return err
 	}
 
-	// Hub nights stay frozen at midnight
+	// Lock hub world time at midnight
 	var clock bytes.Buffer
 	mcproto.WriteVarInt(&clock, mcproto.VarInt(s.ids.TimeUpdate))
 	packet.WriteNum(&clock, int64(0))
 	switch {
 	case s.ids.ClockTime:
-		// One frozen update for the overworld clock
+		// Send frozen midnight update for overworld clock
 		mcproto.WriteVarInt(&clock, 1)
 		mcproto.WriteVarInt(&clock, 0)
 		packet.WriteVarLong(&clock, 18000)
@@ -609,7 +606,7 @@ func (s *modernSession) joinWorld(join JoinData) error {
 		packet.WriteNum(&clock, int64(18000))
 		packet.WriteBool(&clock, false)
 	default:
-		// Negative time keeps the old client frozen
+		// Negative day time freezes daylight cycle on older clients
 		packet.WriteNum(&clock, int64(-18000))
 	}
 	if err := s.send(clock.Bytes()); err != nil {
@@ -623,7 +620,7 @@ func (s *modernSession) joinWorld(join JoinData) error {
 	return s.writeSyncPos(join.Spawn)
 }
 
-// Join packet for config phase eras
+// Sends 1.20.2+ join game packet
 func (s *modernSession) sendModernJoin(join JoinData) error {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.JoinGame))
@@ -668,7 +665,7 @@ func (s *modernSession) sendModernJoin(join JoinData) error {
 	return s.send(body.Bytes())
 }
 
-// Join packet carrying the registry codec inline
+// Sends pre-1.20.2 join game packet with inline codec
 func (s *modernSession) sendCodecJoin(join JoinData) error {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.JoinGame))
@@ -708,12 +705,12 @@ func (s *modernSession) sendCodecJoin(join JoinData) error {
 	return s.send(body.Bytes())
 }
 
-// Chunk coordinate under one absolute axis value
+// Converts a world coordinate to its chunk coordinate
 func chunkCoord(v float64) int32 {
 	return int32(math.Floor(v)) >> 4
 }
 
-// Adds one listed player to the tab list
+// Sends player info packet to add tab entry
 func (s *modernSession) sendPlayerAdd(entry PlayerEntry) error {
 	if s.ids.OldPlayerInfo {
 		var body bytes.Buffer
@@ -737,7 +734,7 @@ func (s *modernSession) sendPlayerAdd(entry PlayerEntry) error {
 		mcproto.WriteVarInt(&body, 0)
 		packet.WriteBool(&body, false)
 		if s.protocol >= 759 {
-			// Signing era entries end with no key data
+			// 1.19-1.19.2 entries end with has-signature false
 			packet.WriteBool(&body, false)
 		}
 		return s.send(body.Bytes())
@@ -764,7 +761,7 @@ func (s *modernSession) sendPlayerAdd(entry PlayerEntry) error {
 	return s.send(body.Bytes())
 }
 
-// Sends one absolute position sync to the client
+// Sends an absolute player position synchronization packet
 func (s *modernSession) writeSyncPos(pos Pos) error {
 	s.teleportID++
 	var body bytes.Buffer
@@ -795,7 +792,7 @@ func (s *modernSession) writeSyncPos(pos Pos) error {
 	return s.send(body.Bytes())
 }
 
-// Renders one event as client packets
+// Encodes and writes an outbound hub event
 func (s *modernSession) Encode(ev Event) error {
 	switch e := ev.(type) {
 	case EvPlayerAdd:
@@ -880,7 +877,7 @@ func (s *modernSession) Encode(ev Event) error {
 		}
 		switch {
 		case s.ids.LegacyChatPacket:
-			// System slot with a blank sender
+			// System chat position with nil sender UUID
 			body.WriteByte(1)
 			packet.WriteUUID(&body, [16]byte{})
 		case s.ids.ChatTypeVarInt:
@@ -911,7 +908,7 @@ func (s *modernSession) Encode(ev Event) error {
 		var body bytes.Buffer
 		mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.BlockEntityData))
 		packet.WriteNum(&body, packet.PositionNew(e.X, e.Y, e.Z))
-		// Mask eras take the sign action byte with coords inside
+		// Pre-1.18 uses action 9 with inline coordinates
 		if s.ids.BiomeIntArray {
 			body.WriteByte(9)
 			if err := packet.WriteNBT(&body, "", signEntityNBT(e.X, e.Y, e.Z, e.Lines, s.ids)); err != nil {
@@ -929,7 +926,7 @@ func (s *modernSession) Encode(ev Event) error {
 		var body bytes.Buffer
 		mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.BlockEntityData))
 		packet.WriteNum(&body, packet.PositionNew(e.X, e.Y, e.Z))
-		// Mask eras take the beacon action byte with coords inside
+		// Pre-1.18 uses action 3 with inline coordinates
 		if s.ids.BiomeIntArray {
 			body.WriteByte(3)
 			entity := packet.NBTCompound{
@@ -952,14 +949,14 @@ func (s *modernSession) Encode(ev Event) error {
 	return nil
 }
 
-// Moves one remote player absolutely
+// Sends an absolute position update for a remote player
 func (s *modernSession) sendEntityMove(e EvEntityMove) error {
 	var body bytes.Buffer
 	if s.ids.EntityPosSync >= 0 {
 		mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.EntityPosSync))
 		mcproto.WriteVarInt(&body, mcproto.VarInt(e.EntityID))
 		if s.ids.PathedPosSync {
-			// Linear path type straight to the position
+			// Use linear interpolation path type
 			mcproto.WriteVarInt(&body, 0)
 		}
 		packet.WriteNum(&body, e.Pos.X)
@@ -986,7 +983,7 @@ func (s *modernSession) sendEntityMove(e EvEntityMove) error {
 	return s.send(body.Bytes())
 }
 
-// Turns one client frame into an action
+// Decodes an inbound client packet into an action
 func (s *modernSession) Decode(frame []byte) (Action, error) {
 	buf := bytes.NewReader(frame)
 	pid, err := mcproto.ReadVarInt(buf)
@@ -1059,7 +1056,7 @@ func (s *modernSession) Decode(frame []byte) (Action, error) {
 	return ActNone{}, nil
 }
 
-// Applies one client move onto the tracked pose
+// Updates tracked player position under lock
 func (s *modernSession) mergePos(apply func(*Pos)) Pos {
 	s.posMu.Lock()
 	defer s.posMu.Unlock()
@@ -1067,7 +1064,7 @@ func (s *modernSession) mergePos(apply func(*Pos)) Pos {
 	return s.pos
 }
 
-// Ground flag byte shared by every move packet
+// Reads on-ground flag from a movement packet
 func readGround(buf *bytes.Reader) (bool, bool) {
 	b, err := buf.ReadByte()
 	if err != nil {
@@ -1076,7 +1073,7 @@ func readGround(buf *bytes.Reader) (bool, bool) {
 	return b&0x01 != 0, true
 }
 
-// Sends a keepalive probe
+// Sends a play-state keepalive packet
 func (s *modernSession) KeepAlive(id int64) error {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.KeepAliveCB))
@@ -1084,7 +1081,7 @@ func (s *modernSession) KeepAlive(id int64) error {
 	return s.send(body.Bytes())
 }
 
-// Sends the client to another address
+// Sends a transfer packet if supported by protocol
 func (s *modernSession) Transfer(host string, port int) (bool, error) {
 	if s.ids.Transfer < 0 {
 		return false, nil
@@ -1099,7 +1096,7 @@ func (s *modernSession) Transfer(host string, port int) (bool, error) {
 	return true, nil
 }
 
-// Sends a play state disconnect
+// Sends a play-state disconnect packet
 func (s *modernSession) Disconnect(reason string) error {
 	var body bytes.Buffer
 	mcproto.WriteVarInt(&body, mcproto.VarInt(s.ids.DisconnectCB))
@@ -1109,7 +1106,7 @@ func (s *modernSession) Disconnect(reason string) error {
 	return s.send(body.Bytes())
 }
 
-// Writes one text component in the group shape
+// Writes chat text as JSON or network NBT
 func (s *modernSession) writeText(w *bytes.Buffer, text string) error {
 	if s.ids.JSONText {
 		raw, err := json.Marshal(map[string]string{"text": text})
@@ -1121,8 +1118,7 @@ func (s *modernSession) writeText(w *bytes.Buffer, text string) error {
 	return packet.WriteNetworkNBT(w, packet.NBTString(text))
 }
 
-// Sends a config phase disconnect screen
-// Codec eras fall back to the play screen
+// Sends a config disconnect packet or play fallback
 func WriteConfigDisconnect(w io.Writer, protocol int32, reason string) error {
 	ids := ModernIDsFor(protocol)
 	if ids == nil {

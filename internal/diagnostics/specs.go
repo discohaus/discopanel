@@ -7,7 +7,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Every check the runner executes, in report order
+// Returns all diagnostic check definitions in display order
 func (r *Runner) specs() []spec {
 	const (
 		env      = v1.DiagnosticCategory_DIAGNOSTIC_CATEGORY_ENVIRONMENT

@@ -22,7 +22,7 @@ proxy:
         key_file: /etc/discopanel/certs/example.com.key
 ```
 
-The cert file should contain the full chain. List as many pairs as you need - DiscoPanel picks the right one per request by the requested hostname. Exact names beat wildcards, a wildcard like `*.mc.example.com` covers exactly one label, and expired entries are skipped.
+This list has no environment variable form, so it has to be in `config.yaml`. The cert file should contain the full chain. List as many pairs as you need - DiscoPanel picks the right one per request by the requested hostname. Exact names beat wildcards, a wildcard like `*.mc.example.com` covers exactly one label, and expired entries are skipped.
 
 Every port DiscoPanel listens on serves these certificates. Browsers get HTTPS, Minecraft clients on the same port are untouched.
 

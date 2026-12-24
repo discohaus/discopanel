@@ -4,7 +4,7 @@ package provisioner
 
 import "os"
 
-// Reflink ioctl is linux only, callers copy instead
+// Reflink is Linux-only so callers copy instead
 func tryReflink(dst, src *os.File) bool {
 	return false
 }

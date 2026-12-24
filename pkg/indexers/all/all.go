@@ -1,4 +1,4 @@
-// Package all links every built in indexer for registration
+// Imports built-in indexers so their init functions register them
 package all
 
 import (

@@ -9,16 +9,18 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/discohaus/discopanel/pkg/logger"
 	"github.com/discohaus/discopanel/pkg/mcproto"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+	"github.com/pires/go-proxyproto"
 	"golang.org/x/crypto/cryptobyte"
 )
 
-// One tcp socket dispatching minecraft, http, and relay lanes
+// TCP listener multiplexing Minecraft, HTTP, and raw relay traffic
 type ListenerSocket struct {
 	listenAddr string
 	logger     *logger.Logger
@@ -67,14 +69,14 @@ func NewListenerSocket(cfg *Config) *ListenerSocket {
 		hub:                  cfg.Hub,
 		observer:             cfg.Observer,
 		ingressProxyProtocol: cfg.IngressProxyProtocol,
-		trustedProxies:       cfg.TrustedProxies,
+		trustedProxies:       slices.Clone(cfg.TrustedProxies),
 	}
 	s.httpLane = newHTTPLane(cfg.Logger, cfg.TrustedEdge, s.statsFor)
 	s.httpLane.observer = cfg.Observer
 	return s
 }
 
-// Starts the socket and its http lane server
+// Starts the TCP listener and HTTP lane
 func (s *ListenerSocket) Start() error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -108,7 +110,7 @@ func (s *ListenerSocket) Start() error {
 	return nil
 }
 
-// Stops the socket, established relays drain on their own
+// Stops accepting new connections while active relays drain
 func (s *ListenerSocket) Stop() error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -134,32 +136,48 @@ func (s *ListenerSocket) Stop() error {
 	return nil
 }
 
-// Returns whether the socket is accepting
+// Reports whether the listener socket is running
 func (s *ListenerSocket) IsRunning() bool {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
 	return s.running
 }
 
-// Reports whether socket configuration has drifted from desired listener settings
+// Reports whether listener proxy protocol settings changed
 func (s *ListenerSocket) NeedsRebind(ingressProxyProtocol bool, trustedProxies []string) bool {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
 	if s.ingressProxyProtocol != ingressProxyProtocol {
 		return true
 	}
-	if len(s.trustedProxies) != len(trustedProxies) {
+	cur, curOK := canonicalTrustedProxies(s.trustedProxies)
+	next, nextOK := canonicalTrustedProxies(trustedProxies)
+	if curOK != nextOK {
 		return true
 	}
-	for i := range trustedProxies {
-		if !slices.Contains(s.trustedProxies, trustedProxies[i]) {
-			return true
-		}
-	}
-	return false
+	return !slices.Equal(cur, next)
 }
 
-// Registers the wake gate for paused servers
+// Returns sorted canonical trusted proxy strings for comparison
+func canonicalTrustedProxies(entries []string) ([]string, bool) {
+	prefixes, err := ParseTrustedProxies(entries)
+	if err != nil {
+		raw := make([]string, len(entries))
+		for i, e := range entries {
+			raw[i] = strings.TrimSpace(e)
+		}
+		slices.Sort(raw)
+		return raw, false
+	}
+	out := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		out[i] = p.String()
+	}
+	slices.Sort(out)
+	return slices.Compact(out), true
+}
+
+// Registers callback for waking paused servers
 func (s *ListenerSocket) SetGate(gate ServerGate) {
 	s.gateMu.Lock()
 	s.gate = gate
@@ -172,7 +190,7 @@ func (s *ListenerSocket) getGate() ServerGate {
 	return s.gate
 }
 
-// Replaces every lane's routes in one pass
+// Replaces Minecraft, HTTP, and relay routes atomically
 func (s *ListenerSocket) SetRoutes(routes []Route) {
 	newMC := make(map[string]*Route)
 	newHTTP := make(map[string]*Route)
@@ -203,7 +221,7 @@ func (s *ListenerSocket) SetRoutes(routes []Route) {
 	s.routesMu.Unlock()
 	s.httpLane.setRoutes(newHTTP)
 
-	// Counters for dropped routes go away with them
+	// Remove stats for routes no longer present
 	s.statsMu.Lock()
 	for id := range s.stats {
 		if !keepStats[id] {
@@ -213,7 +231,7 @@ func (s *ListenerSocket) SetRoutes(routes []Route) {
 	s.statsMu.Unlock()
 }
 
-// Removes one route from its lane
+// Removes one route from its protocol lane
 func (s *ListenerSocket) RemoveRoute(protocol v1.ModuleProtocol, hostname string) {
 	switch protocol {
 	case v1.ModuleProtocol_MODULE_PROTOCOL_MINECRAFT:
@@ -227,7 +245,7 @@ func (s *ListenerSocket) RemoveRoute(protocol v1.ModuleProtocol, hostname string
 	}
 }
 
-// Snapshot of every lane's routes
+// Returns a snapshot of all routes on this socket
 func (s *ListenerSocket) Routes() []Route {
 	var out []Route
 	s.routesMu.RLock()
@@ -242,7 +260,7 @@ func (s *ListenerSocket) Routes() []Route {
 	return out
 }
 
-// Relay backend if one is configured
+// Returns configured raw TCP relay route if any
 func (s *ListenerSocket) relayRoute() (Route, bool) {
 	s.routesMu.RLock()
 	defer s.routesMu.RUnlock()
@@ -252,7 +270,7 @@ func (s *ListenerSocket) relayRoute() (Route, bool) {
 	return *s.tcpRelay, true
 }
 
-// True when only the relay lane is populated
+// Reports whether socket has only a TCP relay route
 func (s *ListenerSocket) relayOnly() bool {
 	s.routesMu.RLock()
 	pure := s.tcpRelay != nil && len(s.mcRoutes) == 0
@@ -260,7 +278,7 @@ func (s *ListenerSocket) relayOnly() bool {
 	return pure && s.httpLane.empty()
 }
 
-// Buffers read bytes so a failed sniff can replay them
+// Wraps connection to buffer initial bytes for replay
 type recordedConn struct {
 	net.Conn
 	buf  bytes.Buffer
@@ -280,27 +298,23 @@ func (c *recordedConn) stopRecording() {
 	c.buf.Reset()
 }
 
-// Snapshots recorded bytes and stops recording
+// Returns recorded bytes and disables further buffering
 func (c *recordedConn) take() []byte {
 	pending := append([]byte(nil), c.buf.Bytes()...)
 	c.stopRecording()
 	return pending
 }
 
-// Forwards half-close so relay drains work through the wrapper
+// Forwards half-close to the underlying TCP connection
 func (c *recordedConn) CloseWrite() error {
-	type closeWriter interface{ CloseWrite() error }
-	if cw, ok := c.Conn.(closeWriter); ok {
-		return cw.CloseWrite()
-	}
-	return c.Conn.Close()
+	return closeConnWrite(c.Conn)
 }
 
-// Serves buffered sniff bytes ahead of the live socket
+// Replays buffered bytes before reading from underlying connection
 type replayConn struct {
 	net.Conn
 	pending []byte
-	// Marks conns that arrived through tls termination
+	// True when connection passed through TLS termination
 	secure bool
 }
 
@@ -313,22 +327,43 @@ func (c *replayConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-// Forwards half-close so relay drains work through the wrapper
+// Forwards half-close to the underlying TCP connection
 func (c *replayConn) CloseWrite() error {
-	type closeWriter interface{ CloseWrite() error }
-	if cw, ok := c.Conn.(closeWriter); ok {
-		return cw.CloseWrite()
-	}
-	return c.Conn.Close()
+	return closeConnWrite(c.Conn)
 }
 
-// Methods every http verb can open with
+// Exposes TCP half-close on a PROXY protocol connection
+type proxyProtoConn struct {
+	*proxyproto.Conn
+}
+
+func (c *proxyProtoConn) CloseWrite() error {
+	return closeConnWrite(c.Raw())
+}
+
+// Half-closes the underlying connection write side or closes it
+func closeConnWrite(conn net.Conn) error {
+	type closeWriter interface{ CloseWrite() error }
+	for conn != nil {
+		if cw, ok := conn.(closeWriter); ok {
+			return cw.CloseWrite()
+		}
+		if pc, ok := conn.(*proxyproto.Conn); ok {
+			conn = pc.Raw()
+			continue
+		}
+		return conn.Close()
+	}
+	return nil
+}
+
+// HTTP request prefixes recognized by protocol sniffing
 var httpMethods = []string{
 	"GET ", "HEAD ", "POST ", "PUT ", "DELETE ",
 	"OPTIONS ", "PATCH ", "TRACE ", "CONNECT ", "PRI ",
 }
 
-// Reports whether buffered bytes open an http request
+// Checks whether buffered bytes start with an HTTP method
 func sniffHTTP(br *bufio.Reader) bool {
 	for {
 		avail := br.Buffered()
@@ -354,28 +389,31 @@ func sniffHTTP(br *bufio.Reader) bool {
 		if !prefix || avail >= 8 {
 			return false
 		}
-		// Prefix of a method, wait for one more byte
+		// Partial method prefix requires reading another byte
 		if _, err := br.Peek(avail + 1); err != nil {
 			return false
 		}
 	}
 }
 
-// Sniffs the first bytes and dispatches to a lane
+// Sniffs initial connection bytes and dispatches to protocol lane
 func (s *ListenerSocket) handleConnection(raw net.Conn) {
+	if pc, ok := raw.(*proxyproto.Conn); ok {
+		raw = &proxyProtoConn{Conn: pc}
+	}
 	s.dispatch(raw, false)
 }
 
-// Peek and descend dispatch, tls unwraps at most once
+// Sniffs TLS, HTTP, or Minecraft and unwraps TLS once
 func (s *ListenerSocket) dispatch(conn net.Conn, terminated bool) {
 	rec := &recordedConn{Conn: conn}
 	conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	br := bufio.NewReaderSize(rec, mcproto.MaxHandshakeLength)
 
-	// Pure relay ports skip the sniff, hello peek excepted
+	// Skip full sniffing on pure TCP relay ports
 	if s.relayOnly() {
 		if !terminated && s.certsAvailable() {
-			// Short grace keeps server first protocols flowing
+			// Brief deadline avoids stalling server-first TCP protocols
 			conn.SetReadDeadline(time.Now().Add(relaySniffGrace))
 			if hdr, err := br.Peek(3); err == nil && hdr[0] == tlsRecordHandshake && hdr[1] == 0x03 {
 				conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
@@ -390,7 +428,7 @@ func (s *ListenerSocket) dispatch(conn net.Conn, terminated bool) {
 
 	first, err := br.Peek(1)
 	if err != nil {
-		// Silent clients still reach a configured relay
+		// Forward quiet connections to configured TCP relay
 		if _, ok := s.relayRoute(); ok {
 			s.serveRelay(conn, rec.take())
 			return
@@ -399,7 +437,7 @@ func (s *ListenerSocket) dispatch(conn net.Conn, terminated bool) {
 		return
 	}
 
-	// Hello detection, mc handshakes never carry 0x03 second
+	// Detect TLS ClientHello before checking Minecraft handshakes
 	if !terminated && first[0] == tlsRecordHandshake {
 		if hdr, herr := br.Peek(3); herr == nil && hdr[1] == 0x03 {
 			s.serveHello(conn, br, rec)
@@ -407,11 +445,11 @@ func (s *ListenerSocket) dispatch(conn net.Conn, terminated bool) {
 		}
 	}
 
-	// Legacy ping detection, big handshakes also start 0xfe
+	// Distinguish legacy pings from large Minecraft handshakes
 	if first[0] == mcproto.LegacyPingByte {
 		peeked, _ := br.Peek(br.Buffered())
 		if len(peeked) < 3 {
-			// Grace peek separates split handshakes from bare pings
+			// Brief peek separates split handshakes from legacy pings
 			conn.SetReadDeadline(time.Now().Add(legacyPeekGrace))
 			if more, err := br.Peek(3); err == nil {
 				peeked = more
@@ -444,27 +482,27 @@ func (s *ListenerSocket) dispatch(conn net.Conn, terminated bool) {
 	s.serveMinecraft(conn, br, handshake)
 }
 
-// First byte of a tls handshake record
+// TLS handshake record content type byte
 const tlsRecordHandshake = 0x16
 
-// Hello wait budget on otherwise sniffless relay ports
+// Timeout for peeking TLS ClientHello on relay ports
 const relaySniffGrace = 250 * time.Millisecond
 
-// Client hello size cap across records
+// Max TLS ClientHello bytes buffered across records
 const maxClientHello = 64 << 10
 
-// True when config file certificates cover this socket
+// Reports whether TLS certificates are loaded on this socket
 func (s *ListenerSocket) certsAvailable() bool {
 	return s.certs != nil && len(s.certs.entries) > 0
 }
 
-// Routes a hello to termination, relay, or refusal
+// Terminates TLS, forwards to relay, or closes connection
 func (s *ListenerSocket) serveHello(conn net.Conn, br *bufio.Reader, rec *recordedConn) {
 	if s.certsAvailable() {
 		s.serveTLS(conn, br, rec)
 		return
 	}
-	// Relay backends terminate their own traffic
+	// Let TCP relay backends terminate TLS themselves
 	if _, ok := s.relayRoute(); ok {
 		s.serveRelay(conn, rec.take())
 		return
@@ -473,7 +511,7 @@ func (s *ListenerSocket) serveHello(conn net.Conn, br *bufio.Reader, rec *record
 	conn.Close()
 }
 
-// Terminates tls when a certificate matches the hello
+// Terminates TLS when a loaded cert matches SNI
 func (s *ListenerSocket) serveTLS(conn net.Conn, br *bufio.Reader, rec *recordedConn) {
 	sni, ok := readClientHelloSNI(br)
 	pending := rec.take()
@@ -485,7 +523,7 @@ func (s *ListenerSocket) serveTLS(conn net.Conn, br *bufio.Reader, rec *recorded
 		}
 	}
 	if cert == nil {
-		// Unknown names pass through to a relay backend
+		// Forward unmatched SNI traffic to raw TCP relay
 		if _, hasRelay := s.relayRoute(); hasRelay {
 			s.serveRelay(conn, pending)
 			return
@@ -503,11 +541,11 @@ func (s *ListenerSocket) serveTLS(conn net.Conn, br *bufio.Reader, rec *recorded
 		return
 	}
 
-	// Plaintext re-enters the sniff exactly once
+	// Dispatch decrypted stream without allowing nested TLS termination
 	s.dispatch(tlsConn, true)
 }
 
-// Server tls config for one matched certificate
+// Builds TLS server config for a matched certificate
 func terminationConfig(cert *tls.Certificate) *tls.Config {
 	return &tls.Config{
 		Certificates: []tls.Certificate{*cert},
@@ -515,7 +553,7 @@ func terminationConfig(cert *tls.Certificate) *tls.Config {
 	}
 }
 
-// Reads the hello for sni, consumed bytes stay recorded
+// Extracts SNI hostname from a TLS ClientHello
 func readClientHelloSNI(br *bufio.Reader) (string, bool) {
 	msg, ok := readHandshakeMessage(br)
 	if !ok {
@@ -524,7 +562,7 @@ func readClientHelloSNI(br *bufio.Reader) (string, bool) {
 	return parseHelloSNI(msg)
 }
 
-// Reassembles one handshake message across records
+// Reassembles a TLS handshake message across records
 func readHandshakeMessage(br *bufio.Reader) ([]byte, bool) {
 	var msg []byte
 	need := -1
@@ -563,7 +601,7 @@ func readHandshakeMessage(br *bufio.Reader) ([]byte, bool) {
 	}
 }
 
-// Pulls the server name extension from a hello
+// Parses the SNI extension from a ClientHello payload
 func parseHelloSNI(msg []byte) (string, bool) {
 	s := cryptobyte.String(msg)
 	var msgType uint8
@@ -617,7 +655,7 @@ func parseHelloSNI(msg []byte) (string, bool) {
 	return "", false
 }
 
-// Forwards sniffed bytes then splices raw sockets
+// Forwards buffered bytes and relays raw TCP traffic
 func (s *ListenerSocket) serveRelay(raw net.Conn, pending []byte) {
 	defer raw.Close()
 
@@ -650,7 +688,7 @@ func (s *ListenerSocket) serveRelay(raw net.Conn, pending []byte) {
 	stats.countRelay(raw, backendConn)
 }
 
-// Hands an http connection to the lane server
+// Hands sniffed HTTP connection to the HTTP server
 func (s *ListenerSocket) serveHTTPConn(rec *recordedConn, conn net.Conn, secure bool) {
 	conn.SetReadDeadline(time.Time{})
 	if !s.feed.Push(&replayConn{Conn: conn, pending: rec.take(), secure: secure}) {
@@ -658,7 +696,7 @@ func (s *ListenerSocket) serveHTTPConn(rec *recordedConn, conn net.Conn, secure 
 	}
 }
 
-// Feeds sniffed connections to the http lane server
+// Virtual net.Listener feeding sniffed connections to net/http
 type connFeed struct {
 	ch   chan net.Conn
 	done chan struct{}
@@ -692,7 +730,7 @@ func (f *connFeed) Addr() net.Addr {
 	return f.addr
 }
 
-// Reports whether the conn was handed off
+// Queues a sniffed connection for the HTTP server
 func (f *connFeed) Push(conn net.Conn) bool {
 	select {
 	case f.ch <- conn:

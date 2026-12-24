@@ -1,1 +1,1 @@
-// Files here import through the $lib alias
+// Place shared modules here for $lib imports

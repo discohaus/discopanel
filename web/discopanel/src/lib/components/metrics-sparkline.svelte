@@ -37,7 +37,7 @@
 				.filter((s) => s.timestamp)
 				.map((s) => ({ ts: timestampDate(s.timestamp!), value: s.tps }));
 		} catch {
-			// A card without a sparkline is fine
+			// Ignore sparkline load failures
 		}
 	});
 </script>

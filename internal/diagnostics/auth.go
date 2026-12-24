@@ -12,10 +12,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/config"
 )
 
-// Callback path the panel serves for OIDC
+// Panel HTTP path for OIDC callback
 const oidcCallbackPath = "/api/v1/auth/oidc/callback"
 
-// Records login related settings as facts
+// Checks authentication settings and records config facts
 func (r *Runner) checkAuthSettings(ctx context.Context, c *check) {
 	a := r.cfg.Auth
 	c.fact("local_enabled", a.Local.Enabled)
@@ -43,7 +43,7 @@ func onOff(b bool) string {
 	return "off"
 }
 
-// Fetches the discovery document and exercises the panel client
+// Validates OIDC discovery document and panel client readiness
 func (r *Runner) checkOIDC(ctx context.Context, c *check) {
 	o := r.cfg.Auth.OIDC
 	if !o.Enabled {
@@ -97,7 +97,7 @@ func (r *Runner) checkOIDC(ctx context.Context, c *check) {
 	}
 }
 
-// Fetches and validates the discovery document, true when sound
+// Fetches and validates OIDC discovery document
 func (r *Runner) probeDiscovery(ctx context.Context, c *check, o config.OIDCConfig) bool {
 	client := r.http
 	if o.SkipTLSVerify {

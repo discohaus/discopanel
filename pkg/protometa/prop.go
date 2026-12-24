@@ -1,4 +1,3 @@
-// Reads settings field metadata straight from proto descriptors
 package protometa
 
 import (
@@ -10,7 +9,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// One settings column with its ui metadata
+// Protobuf field paired with its UI property metadata
 type Prop struct {
 	Field protoreflect.FieldDescriptor
 	Meta  *optionsv1.PropField
@@ -21,7 +20,7 @@ var (
 	propCache = map[protoreflect.FullName][]Prop{}
 )
 
-// Prop annotated fields of one message in declaration order
+// Returns annotated settings fields of a message in order
 func Props(md protoreflect.MessageDescriptor) []Prop {
 	propMu.RLock()
 	props, ok := propCache[md.FullName()]
@@ -42,7 +41,7 @@ func Props(md protoreflect.MessageDescriptor) []Prop {
 	return props
 }
 
-// String form of one scalar field, false when unset
+// Formats a set scalar protobuf field as a string
 func ScalarString(m protoreflect.Message, fd protoreflect.FieldDescriptor) (string, bool) {
 	if fd.HasPresence() && !m.Has(fd) {
 		return "", false
@@ -70,7 +69,7 @@ func ScalarString(m protoreflect.Message, fd protoreflect.FieldDescriptor) (stri
 	return "", false
 }
 
-// Parses a string into one scalar field, empty clears it
+// Sets scalar field from s or clears when empty
 func SetScalarString(m protoreflect.Message, fd protoreflect.FieldDescriptor, s string) error {
 	if s == "" {
 		m.Clear(fd)

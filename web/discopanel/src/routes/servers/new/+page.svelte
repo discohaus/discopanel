@@ -67,15 +67,14 @@
 	let hostTotalMb = $state(0);
 	let occupiedMb = $state(0);
 
-	// World zip picked now, uploaded on submit
+	// Selected world archive uploaded on form submit
 	let worldFile = $state<File | null>(null);
 
-	// Icon picked now, uploaded right after create
+	// Selected icon uploaded immediately after server creation
 	let iconImage = $state<Uint8Array<ArrayBuffer> | null>(null);
 	let iconPreview = $state('');
 	let iconInput = $state<HTMLInputElement | null>(null);
 
-	// Modpack selection
 	let sourceMode = $state<'blank' | 'modpack'>('blank');
 	const modeFlavor = {
 		blank: { name: 'Survival world', desc: 'Weekend survival with friends' },
@@ -85,7 +84,7 @@
 	let serverDescPlaceholder = $derived(modeFlavor[sourceMode].desc);
 
 	let selectedModpack = $state<IndexedModpack | null>(null);
-	// Pack art previews as the icon until upload wins
+	// Preview modpack logo until a custom icon is uploaded
 	let avatarPreview = $derived(iconPreview || selectedModpack?.logoUrl || '');
 	let favoriteModpacks = $state<IndexedModpack[]>([]);
 	let modpackVersions = $state<Version[]>([]);
@@ -102,7 +101,7 @@
 		})
 	);
 
-	// Tracks one auto filled field, user typed text wins
+	// Auto-fills a field without overwriting user edits
 	function autoField(get: () => string, set: (v: string) => void) {
 		let last = '';
 		return {
@@ -127,7 +126,7 @@
 		(v) => (formData.description = v)
 	);
 
-	// Unwraps one tolerant settled result, logging failures
+	// Returns fulfilled value or logs error and returns null
 	function settled<T>(r: PromiseSettledResult<T>, label: string): T | null {
 		if (r.status === 'fulfilled') return r.value;
 		console.error(`Failed to load ${label}:`, r.reason);
@@ -136,7 +135,7 @@
 
 	onMount(async () => {
 		try {
-			// Settle independently so one permission rejection cannot fail all
+			// Load optional data independently to tolerate partial permission errors
 			const [versionsData, loadersData, imagesData, proxyStatus, listeners, hostMemory] =
 				await Promise.allSettled([
 					rpcClient.minecraft.getMinecraftVersions({}),
@@ -181,7 +180,7 @@
 				}
 			}
 
-			// Proxy routing is the preferred default when available
+			// Default to proxy routing when listeners are available
 			useProxyMode = proxyEnabled && proxyListeners.length > 0;
 
 			await refreshAvailablePort();
@@ -265,9 +264,10 @@
 			autoDesc.fill(modpack.summary || '');
 			formData.modLoader = loaderInfo.loader;
 			formData.mcVersion = config['mc_version'] || modpack.mcVersion || '';
-			// Backend floors modpack memory at 4 GB
+			// Match backend minimum of 4 GB for modpacks
 			formData.memory = Math.max(Number(config['memory']) || modpack.recommendedRam || 0, 4096);
-			formData.dockerImage = config['docker_image'] || '';
+			// Backend picks the runtime from the installed Minecraft version
+			formData.dockerImage = '';
 			await loadModpackVersions(modpack.id);
 		} catch (error) {
 			notify.error('Failed to load modpack configuration');
@@ -346,7 +346,7 @@
 		}
 	}
 
-	// Marks the new server as the listener catch all
+	// Assign the new server as the listener catch-all
 	async function claimCatchAll(serverId: string) {
 		try {
 			await rpcClient.proxy.updateServerRouting({
@@ -366,7 +366,6 @@
 	let selectedLoaderName = $derived(selectedLoaderInfo?.name ?? '');
 	let selectedListener = $derived(proxyListeners.find((l) => l.id === formData.proxyListenerId));
 
-	// Address preview mirrored in the summary rail
 	let addressPreview = $derived.by(() => {
 		if (proxyEnabled && useProxyMode) {
 			const names = formData.proxyHostnames.length ? formData.proxyHostnames : ['your-hostname'];
@@ -407,7 +406,7 @@
 
 		loading = true;
 		try {
-			// Modrinth installs want the version number over the id
+			// Modrinth expects version numbers instead of version IDs
 			const selectedVersion = modpackVersions.find((v) => v.id === selectedVersionId);
 			const versionToSend =
 				selectedModpack?.indexer === 'modrinth' && selectedVersion?.versionNumber
@@ -425,9 +424,9 @@
 				modpackId: selectedModpack?.id || '',
 				modpackVersionId: versionToSend || '',
 				worldUploadSessionId: worldSessionId,
-				// Port zero routes through the proxy hostnames
+				// Port 0 tells the backend to use proxy routing
 				port: useProxyMode ? 0 : formData.port,
-				// Direct mode keeps any typed hostnames out of the request
+				// Omit proxy hostnames when using direct port mode
 				proxyHostnames: useProxyMode ? formData.proxyHostnames : []
 			};
 

@@ -23,10 +23,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Compile-time check that ProxyService implements the interface
 var _ discopanelv1connect.ProxyServiceHandler = (*ProxyService)(nil)
 
-// Implements the Proxy service
+// Manages proxy configuration, listeners, and server routing
 type ProxyService struct {
 	store         *storage.Store
 	docker        *docker.Client
@@ -61,17 +60,16 @@ func (s *ProxyService) GetProxyRoutes(ctx context.Context, req *connect.Request[
 	}), nil
 }
 
-// Live routes with stats merged and socket attribution
+// Builds proto route entries with merged stats and listener metadata
 func (s *ProxyService) buildProxyRoutes() []*v1.ProxyRoute {
 	entries := s.proxyManager.RouteEntries()
 	stats := s.proxyManager.GetRouteStats()
 
-	// Stats snapshots become the rows, route facts fill the rest
 	protoRoutes := make([]*v1.ProxyRoute, 0, len(entries))
 	for _, entry := range entries {
 		route := entry.Route
 		pr := &v1.ProxyRoute{}
-		// Rows copy shared counters before mutation
+		// Clone shared stats proto before mutating route fields
 		if counters := stats[route.ServerID]; counters != nil {
 			pr, _ = proto.Clone(counters).(*v1.ProxyRoute)
 		}
@@ -97,9 +95,8 @@ func (s *ProxyService) buildProxyRoutes() []*v1.ProxyRoute {
 	return protoRoutes
 }
 
-// Gets proxy status
+// Returns current proxy status, listeners, and lobby counters
 func (s *ProxyService) GetProxyStatus(ctx context.Context, req *connect.Request[v1.GetProxyStatusRequest]) (*connect.Response[v1.GetProxyStatusResponse], error) {
-	// Load proxy config from database
 	proxyConfig, _, err := s.store.GetProxyConfig(ctx)
 	if err != nil {
 		s.log.Error("Failed to load proxy configuration: %v", err)
@@ -112,7 +109,6 @@ func (s *ProxyService) GetProxyStatus(ctx context.Context, req *connect.Request[
 		}
 	}
 
-	// Get listeners
 	listeners, err := s.store.ListProxyListeners(ctx)
 	if err != nil {
 		s.log.Error("Failed to load proxy listeners: %v", err)
@@ -124,7 +120,7 @@ func (s *ProxyService) GetProxyStatus(ctx context.Context, req *connect.Request[
 		listenPorts[i] = l.Port
 	}
 
-	// Default listener carries the primary port
+	// Use default listener port as the primary listen port
 	var primaryPort int32
 	for _, l := range listeners {
 		if l.IsDefault {
@@ -136,7 +132,6 @@ func (s *ProxyService) GetProxyStatus(ctx context.Context, req *connect.Request[
 		primaryPort = listenPorts[0]
 	}
 
-	// Get running status and active routes count
 	running := false
 	activeRoutes := int32(0)
 	if s.proxyManager != nil {
@@ -174,7 +169,7 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	// Registry claim holds the names through the persist
+	// Reserve panel hostnames until saved to the database
 	var claim *proxy.NetClaim
 	if s.proxyManager != nil {
 		claim, err = s.proxyManager.CheckoutPanelHostnames(ctx, hostnames)
@@ -184,7 +179,7 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		defer claim.Release()
 	}
 
-	// Disable needs an approved conversion plan before persisting
+	// Require approved port conversion plan before disabling proxy
 	disabling := !msg.Enabled && s.proxyManager.Enabled()
 	if disabling {
 		if err := s.requireDisableConvert(ctx, msg); err != nil {
@@ -192,10 +187,17 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		}
 	}
 
-	// Old row comes back if the runtime apply fails
+	// Reject invalid PROXY protocol settings before modifying state
+	if msg.Enabled {
+		if err := s.validateEnabledProxyProtocol(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	// Keep previous config for rollback if applying fails
 	prevConfig, _, prevErr := s.store.GetProxyConfig(ctx)
 
-	// Absent lobby flags keep their saved values
+	// Preserve existing lobby settings when omitted in request
 	lobby, lobbyOnline := false, true
 	baseURL := ""
 	if prevConfig != nil {
@@ -215,7 +217,6 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		}
 	}
 
-	// Save to database
 	proxyConfig := &v1.ProxyConfig{
 		Id:          "default",
 		Enabled:     msg.Enabled,
@@ -234,7 +235,7 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 
 	s.log.Info("Proxy configuration saved to database: enabled=%v, hostnames=%v", msg.Enabled, hostnames)
 
-	// Old row comes back if apply or validation fails
+	// Restore previous config if applying new settings fails
 	restorePrev := func() {
 		if prevErr != nil || prevConfig == nil {
 			return
@@ -246,7 +247,7 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		}
 	}
 
-	// Manager owns runtime state and reconciles sockets
+	// Apply updated config and reconcile listener sockets
 	if s.proxyManager != nil {
 		if err := s.proxyManager.ApplyConfig(ctx, proxyConfig); err != nil {
 			s.log.Error("Failed to apply proxy configuration: %v", err)
@@ -255,14 +256,14 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		}
 	}
 
-	// Workloads convert only after the new config holds
+	// Convert proxied workloads to direct mode after sockets stop
 	if disabling {
 		recreateServers, recreateModules, convErr := s.convertForDisable(ctx, msg)
 		if convErr != nil {
 			s.log.Error("Failed to convert proxied workloads after disable: %v", convErr)
 		}
 
-		// Converted containers rebind once sockets are gone
+		// Recreate converted containers now that proxy sockets stopped
 		for _, id := range recreateServers {
 			server, err := s.store.GetServer(ctx, id)
 			if err != nil {
@@ -281,11 +282,10 @@ func (s *ProxyService) UpdateProxyConfig(ctx context.Context, req *connect.Reque
 		}
 	}
 
-	// Return updated status, callers read it like GetProxyStatus
 	return s.GetProxyStatus(ctx, connect.NewRequest(&v1.GetProxyStatusRequest{}))
 }
 
-// Rejects a disable without an approved conversion plan
+// Rejects proxy disable unless conversion plan is confirmed
 func (s *ProxyService) requireDisableConvert(ctx context.Context, msg *v1.UpdateProxyConfigRequest) error {
 	overrides := make(map[string]int32, len(msg.Assignments))
 	for _, a := range msg.Assignments {
@@ -313,7 +313,7 @@ func (s *ProxyService) requireDisableConvert(ctx context.Context, msg *v1.Update
 	return nil
 }
 
-// Preview what disabling the proxy converts
+// Previews direct port assignments required to disable the proxy
 func (s *ProxyService) GetProxyDisableImpact(ctx context.Context, req *connect.Request[v1.GetProxyDisableImpactRequest]) (*connect.Response[v1.GetProxyDisableImpactResponse], error) {
 	impact, err := s.computeDisableImpact(ctx, nil)
 	if err != nil {
@@ -327,7 +327,7 @@ func (s *ProxyService) GetProxyDisableImpact(ctx context.Context, req *connect.R
 	return connect.NewResponse(impact), nil
 }
 
-// Ports that stay busy once the proxy turns off
+// Computes ports that remain occupied after disabling the proxy
 func (s *ProxyService) postDisableBusy(ctx context.Context) (map[int]bool, map[int]bool, error) {
 	reservations, err := s.proxyManager.Reservations(ctx)
 	if err != nil {
@@ -338,7 +338,7 @@ func (s *ProxyService) postDisableBusy(ctx context.Context) (map[int]bool, map[i
 		return nil, nil, err
 	}
 
-	// Manual listener rows keep their ports across a disable
+	// Manual listener rows keep their ports reserved across disable
 	manualPorts := make(map[int32]bool)
 	for _, l := range listeners {
 		if !l.AutoCreated {
@@ -366,12 +366,12 @@ func (s *ProxyService) postDisableBusy(ctx context.Context) (map[int]bool, map[i
 	return busyTCP, busyUDP, nil
 }
 
-// Plans direct ports for everything the proxy serves
+// Plans direct host ports for all proxied servers and modules
 func (s *ProxyService) computeDisableImpact(ctx context.Context, overrides map[string]int32) (*v1.GetProxyDisableImpactResponse, error) {
 	impact := &v1.GetProxyDisableImpactResponse{}
 	exclude := make(map[int]bool)
 
-	// Routed and relay claims vanish on disable, plan without them
+	// Exclude routed and relay reservations released when proxy disables
 	busyTCP, busyUDP, err := s.postDisableBusy(ctx)
 	if err != nil {
 		return nil, err
@@ -390,7 +390,7 @@ func (s *ProxyService) computeDisableImpact(ctx context.Context, overrides map[s
 		}
 		port := int(overrides[server.Id])
 		if port > 0 {
-			// User picks fail fast with a concrete reason
+			// Validate user-chosen port and its RCON port immediately
 			if !tcpFree(port) || !tcpFree(port+docker.RCONPortOffset) {
 				return nil, &proxy.NetConflictError{Port: port, Reason: fmt.Sprintf("port %d or its rcon shadow is not free after disable", port)}
 			}
@@ -414,7 +414,7 @@ func (s *ProxyService) computeDisableImpact(ctx context.Context, overrides map[s
 		})
 	}
 
-	// Server extra ports convert no matter the routing mode
+	// Convert additional proxied ports on all servers
 	for _, server := range servers {
 		for _, port := range server.AdditionalPorts {
 			if port == nil || !port.ProxyEnabled || port.HostPort <= 0 {
@@ -425,7 +425,7 @@ func (s *ProxyService) computeDisableImpact(ctx context.Context, overrides map[s
 				busy = busyUDP
 			}
 			proposed := int(port.HostPort)
-			// Ports keep their number when it stays free
+			// Reuse existing host port number if still available
 			if busy[proposed] || exclude[proposed] {
 				found := 0
 				for p := s.config.Proxy.PortRangeMin; p <= 65535; p++ {
@@ -463,7 +463,7 @@ func (s *ProxyService) computeDisableImpact(ctx context.Context, overrides map[s
 				busy = busyUDP
 			}
 			proposed := int(port.HostPort)
-			// Ports keep their number when it stays free
+			// Reuse existing host port number if still available
 			if busy[proposed] || exclude[proposed] {
 				found := 0
 				for p := s.config.Module.PortRangeMin; p <= s.config.Module.PortRangeMax; p++ {
@@ -490,7 +490,7 @@ func (s *ProxyService) computeDisableImpact(ctx context.Context, overrides map[s
 	return impact, nil
 }
 
-// Converts proxied servers and module ports to direct binds
+// Converts proxied server and module ports to direct bindings
 func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProxyConfigRequest) ([]string, []string, error) {
 	overrides := make(map[string]int32, len(msg.Assignments))
 	for _, a := range msg.Assignments {
@@ -517,13 +517,13 @@ func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProx
 				len(impact.Servers), len(impact.ModulePorts)+len(impact.ServerPorts)))
 	}
 
-	// Landing ports queue up in plan iteration order
+	// Collect planned direct ports in impact order
 	serverPortPlan := make(map[string][]int32)
 	for _, sp := range impact.ServerPorts {
 		serverPortPlan[sp.ServerId] = append(serverPortPlan[sp.ServerId], sp.ProposedHostPort)
 	}
 
-	// Rows all load before the first persist
+	// Load all affected rows before writing database updates
 	portsByModule := make(map[string]map[string]int32)
 	for _, mp := range impact.ModulePorts {
 		if portsByModule[mp.ModuleId] == nil {
@@ -531,7 +531,7 @@ func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProx
 		}
 		portsByModule[mp.ModuleId][mp.PortName] = mp.ProposedHostPort
 	}
-	// Routing conversions carry a proposed direct port
+	// Map server IDs to their proposed direct ports
 	proposed := make(map[string]int32, len(impact.Servers))
 	for _, sv := range impact.Servers {
 		proposed[sv.ServerId] = sv.ProposedPort
@@ -559,7 +559,7 @@ func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProx
 		modulesByID[moduleID] = mod
 	}
 
-	// Persist pass runs every row, errors pool up
+	// Persist all conversions and collect any errors
 	var errs []error
 	var recreateServers []string
 	for serverID, server := range serversByID {
@@ -578,7 +578,7 @@ func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProx
 		}
 	}
 
-	// Module rows flip to direct binds on their landing ports
+	// Switch module ports to direct host bindings
 	var recreate []string
 	for moduleID, landing := range portsByModule {
 		mod := modulesByID[moduleID]
@@ -602,7 +602,7 @@ func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProx
 		}
 	}
 
-	// Auto listener rows retire with their routed demand
+	// Delete unused auto-managed listener rows after conversion
 	if listeners, lerr := s.store.ListProxyListeners(ctx); lerr == nil {
 		referenced := make(map[string]bool)
 		if servers, serr := s.store.ListServers(ctx); serr == nil {
@@ -621,14 +621,14 @@ func (s *ProxyService) convertForDisable(ctx context.Context, msg *v1.UpdateProx
 		}
 	}
 
-	// Survivors still rebind, the pooled error reports the rest
+	// Return combined errors while still recreating converted workloads
 	if len(errs) > 0 {
 		return recreateServers, recreate, connect.NewError(connect.CodeInternal, errors.Join(errs...))
 	}
 	return recreateServers, recreate, nil
 }
 
-// Flips a server's proxied ports onto their planned numbers
+// Converts a server's proxied additional ports to direct ports
 func (s *ProxyService) flipServerPorts(ctx context.Context, server *v1.Server, landing []int32) error {
 	if !proxy.HasProxyPorts(server.AdditionalPorts) {
 		return nil
@@ -651,7 +651,7 @@ func (s *ProxyService) flipServerPorts(ctx context.Context, server *v1.Server, l
 	return nil
 }
 
-// Rebinds a converted server's container onto direct ports
+// Recreates a server container with its new direct ports
 func (s *ProxyService) recreateForConvert(ctx context.Context, server *v1.Server) {
 	if server.ContainerId == "" || s.docker == nil {
 		return
@@ -692,14 +692,13 @@ func (s *ProxyService) GetProxyListeners(ctx context.Context, req *connect.Reque
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get proxy listeners"))
 	}
 
-	// Get all servers to count usage
 	servers, _ := s.store.ListServers(ctx)
 	serverCounts := make(map[string]int32, len(listeners))
 	for _, server := range servers {
 		serverCounts[server.ProxyListenerId]++
 	}
 
-	// One registry derivation serves every listener row
+	// Count routed and relay demand per listener port once
 	demand := s.listenerDemandByPort(ctx)
 
 	protoListeners := make([]*v1.ProxyListenerWithCount, len(listeners))
@@ -720,10 +719,15 @@ func (s *ProxyService) GetProxyListeners(ctx context.Context, req *connect.Reque
 func (s *ProxyService) CreateProxyListener(ctx context.Context, req *connect.Request[v1.CreateProxyListenerRequest]) (*connect.Response[v1.CreateProxyListenerResponse], error) {
 	msg := req.Msg
 
-	// Concurrent creates must see each other, so id comes first
+	trustedProxies, err := validateTrustedProxyConfig(msg.IngressProxyProtocol, msg.TrustedProxies)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+
+	// Generate ID up front so concurrent checkouts conflict properly
 	listenerID := uuid.New().String()
 
-	// Registry checkout guards the socket until the row persists
+	// Reserve listener port until database record is saved
 	netClaim, err := s.proxyManager.CheckoutNetwork(ctx, proxy.NetOwner{Kind: proxy.OwnerListener, ID: listenerID},
 		[]proxy.NetRequest{{
 			Port:   int(msg.Port),
@@ -743,7 +747,7 @@ func (s *ProxyService) CreateProxyListener(ctx context.Context, req *connect.Req
 		Enabled:              msg.Enabled,
 		IsDefault:            msg.IsDefault,
 		IngressProxyProtocol: msg.IngressProxyProtocol,
-		TrustedProxies:       msg.TrustedProxies,
+		TrustedProxies:       trustedProxies,
 	}
 
 	if err := s.store.CreateProxyListener(ctx, listener); err != nil {
@@ -752,10 +756,10 @@ func (s *ProxyService) CreateProxyListener(ctx context.Context, req *connect.Req
 	}
 	netClaim.Confirm()
 
-	// Reconcile starts the socket when the proxy is on
+	// Start listener socket if proxy is enabled
 	syncRoutes(ctx, s.proxyManager, s.log, "after listener create")
 
-	// Unbound rows are removed and the caller hears why
+	// Roll back database row if socket failed to bind
 	if err := s.listenerBound(listener); err != nil {
 		if derr := s.store.DeleteProxyListener(ctx, listener.Id); derr != nil {
 			s.log.Error("Failed to remove unbound listener %s: %v", listener.Id, derr)
@@ -764,7 +768,7 @@ func (s *ProxyService) CreateProxyListener(ctx context.Context, req *connect.Req
 		return nil, err
 	}
 
-	// A new default demotes every other default
+	// Clear default flag on previous default listeners
 	if listener.IsDefault {
 		if listeners, lerr := s.store.ListProxyListeners(ctx); lerr == nil {
 			for _, l := range listeners {
@@ -780,7 +784,51 @@ func (s *ProxyService) CreateProxyListener(ctx context.Context, req *connect.Req
 	return connect.NewResponse(&v1.CreateProxyListenerResponse{Listener: listener}), nil
 }
 
-// Unavailable error when an enabled listener has no bound socket
+// Validates trusted proxy settings before modifying listeners
+func validateTrustedProxyConfig(enabled bool, raw []string) ([]string, error) {
+	trusted, err := proxy.NormalizeTrustedProxies(raw)
+	if err != nil {
+		return nil, err
+	}
+	if enabled && len(trusted) == 0 {
+		return nil, fmt.Errorf("at least one trusted proxy IP or CIDR is required when PROXY protocol is enabled")
+	}
+	return trusted, nil
+}
+
+// Validates PROXY protocol settings on all enabled listeners
+func (s *ProxyService) validateEnabledProxyProtocol(ctx context.Context) error {
+	var globalIngress bool
+	var globalTrusted []string
+	if s.config != nil {
+		globalIngress = s.config.Proxy.IngressProxyProtocol
+		globalTrusted = s.config.Proxy.TrustedProxies
+		if _, err := validateTrustedProxyConfig(globalIngress, globalTrusted); err != nil {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("proxy config: %w", err))
+		}
+	}
+	listeners, err := s.store.ListProxyListeners(ctx)
+	if err != nil {
+		return nil
+	}
+	for _, l := range listeners {
+		if !l.Enabled {
+			continue
+		}
+		ingress := l.IngressProxyProtocol || globalIngress
+		trusted := l.TrustedProxies
+		if len(trusted) == 0 {
+			trusted = globalTrusted
+		}
+		if _, err := validateTrustedProxyConfig(ingress, trusted); err != nil {
+			return connect.NewError(connect.CodeInvalidArgument,
+				fmt.Errorf("listener %s (port %d): %w", l.Name, l.Port, err))
+		}
+	}
+	return nil
+}
+
+// Returns error if an enabled listener failed to bind
 func (s *ProxyService) listenerBound(listener *v1.ProxyListener) error {
 	if !listener.Enabled {
 		return nil
@@ -792,7 +840,7 @@ func (s *ProxyService) listenerBound(listener *v1.ProxyListener) error {
 	return nil
 }
 
-// Reconciles proxy sockets and routes, logging any failure
+// Reconciles proxy sockets and routes and logs any failure
 func syncRoutes(ctx context.Context, pm *proxy.Manager, log *logger.Logger, why string) {
 	if pm == nil {
 		return
@@ -802,18 +850,18 @@ func syncRoutes(ctx context.Context, pm *proxy.Manager, log *logger.Logger, why 
 	}
 }
 
-// Claims network slices, failed checkouts retire stray rows
+// Reserves network ports and verifies required listener sockets bind
 func checkoutNetwork(ctx context.Context, pm *proxy.Manager, log *logger.Logger, owner proxy.NetOwner, netReqs []proxy.NetRequest) (*proxy.NetClaim, error) {
 	if err := pm.EnsureListenersFor(ctx, netReqs); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	claim, err := pm.CheckoutNetwork(ctx, owner, netReqs)
 	if err != nil {
-		// Reconcile retires any listener row made just above
+		// Clean up any auto listener created above
 		syncRoutes(ctx, pm, log, "after checkout failure")
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	// Listener sockets must bind before a workload commits to them
+	// Verify listener sockets bind before accepting workload changes
 	if ports := proxy.ListenerPortsNeeded(netReqs); len(ports) > 0 {
 		syncRoutes(ctx, pm, log, "after listener ensure")
 		for _, port := range ports {
@@ -827,7 +875,7 @@ func checkoutNetwork(ctx context.Context, pm *proxy.Manager, log *logger.Logger,
 	return claim, nil
 }
 
-// Routed and relay reservation counts bucketed by port
+// Counts active routed and relay reservations by port
 func (s *ProxyService) listenerDemandByPort(ctx context.Context) map[int32]int {
 	counts := make(map[int32]int)
 	reservations, err := s.proxyManager.Reservations(ctx)
@@ -844,7 +892,7 @@ func (s *ProxyService) listenerDemandByPort(ctx context.Context) map[int32]int {
 	return counts
 }
 
-// Routed and relay reservations riding a listener port
+// Returns active routed and relay reservation count for a port
 func (s *ProxyService) listenerDemand(ctx context.Context, port int32) int {
 	return s.listenerDemandByPort(ctx)[port]
 }
@@ -853,7 +901,7 @@ func (s *ProxyService) listenerDemand(ctx context.Context, port int32) int {
 func (s *ProxyService) UpdateProxyListener(ctx context.Context, req *connect.Request[v1.UpdateProxyListenerRequest]) (*connect.Response[v1.UpdateProxyListenerResponse], error) {
 	msg := req.Msg
 
-	// Panel listener follows the server config, never edits
+	// Panel listener is managed by server config and read-only
 	if msg.Id == proxy.PanelListenerID {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("the panel listener follows the server config"))
 	}
@@ -863,13 +911,13 @@ func (s *ProxyService) UpdateProxyListener(ctx context.Context, req *connect.Req
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("listener not found"))
 	}
 
-	// Ports pin at creation, routed workloads name them
+	// Disallow changing port on existing listeners
 	if msg.Port != 0 && msg.Port != listener.Port {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("listener ports cannot change, create a new listener instead"))
 	}
 
-	// The sole default stays default until another takes over
+	// Require another default listener before unsetting default
 	if listener.IsDefault && !msg.IsDefault {
 		hasOther := false
 		if listeners, lerr := s.store.ListProxyListeners(ctx); lerr == nil {
@@ -886,7 +934,7 @@ func (s *ProxyService) UpdateProxyListener(ctx context.Context, req *connect.Req
 		}
 	}
 
-	// Disable needs the routed workloads moved first
+	// Reject disabling listeners that still have routed workloads
 	if listener.Enabled && !msg.Enabled {
 		if demand := s.listenerDemand(ctx, listener.Port); demand > 0 {
 			return nil, connect.NewError(connect.CodeFailedPrecondition,
@@ -894,24 +942,29 @@ func (s *ProxyService) UpdateProxyListener(ctx context.Context, req *connect.Req
 		}
 	}
 
-	// Stored settings return when the new ones cannot bind
+	trustedProxies, err := validateTrustedProxyConfig(msg.IngressProxyProtocol, msg.TrustedProxies)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+
+	// Keep previous listener state for rollback on bind failure
 	prev := proto.Clone(listener).(*v1.ProxyListener)
 
-	// Update fields
 	listener.Name = msg.Name
 	listener.Description = msg.Description
 	listener.Enabled = msg.Enabled
 	listener.IsDefault = msg.IsDefault
 	listener.IngressProxyProtocol = msg.IngressProxyProtocol
-	listener.TrustedProxies = msg.TrustedProxies
+	listener.TrustedProxies = trustedProxies
 
-	// If setting as default, unset other defaults
+	var demoted []*v1.ProxyListener
 	if msg.IsDefault {
 		listeners, _ := s.store.ListProxyListeners(ctx)
 		for _, l := range listeners {
 			if l.Id != msg.Id && l.IsDefault {
 				l.IsDefault = false
 				s.store.UpdateProxyListener(ctx, l)
+				demoted = append(demoted, l)
 			}
 		}
 	}
@@ -921,12 +974,19 @@ func (s *ProxyService) UpdateProxyListener(ctx context.Context, req *connect.Req
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to update proxy listener"))
 	}
 
-	// Reconcile moves sockets and keeps routes registered
+	// Sync sockets and re-register routes after listener update
 	syncRoutes(ctx, s.proxyManager, s.log, "after listener update")
 
 	if err := s.listenerBound(listener); err != nil {
 		if rerr := s.store.UpdateProxyListener(ctx, prev); rerr != nil {
 			s.log.Error("Failed to restore listener %s after bind failure: %v", prev.Id, rerr)
+		}
+		// Restore previous default listeners if rollback occurred
+		for _, l := range demoted {
+			l.IsDefault = true
+			if rerr := s.store.UpdateProxyListener(ctx, l); rerr != nil {
+				s.log.Error("Failed to restore default listener %s after bind failure: %v", l.Id, rerr)
+			}
 		}
 		syncRoutes(ctx, s.proxyManager, s.log, "after listener bind failure")
 		return nil, err
@@ -937,7 +997,7 @@ func (s *ProxyService) UpdateProxyListener(ctx context.Context, req *connect.Req
 
 // Deletes a proxy listener
 func (s *ProxyService) DeleteProxyListener(ctx context.Context, req *connect.Request[v1.DeleteProxyListenerRequest]) (*connect.Response[v1.DeleteProxyListenerResponse], error) {
-	// Panel listener exists as long as the panel does
+	// Prevent deleting the built-in panel listener
 	if req.Msg.Id == proxy.PanelListenerID {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("the panel listener cannot be removed"))
 	}
@@ -947,10 +1007,9 @@ func (s *ProxyService) DeleteProxyListener(ctx context.Context, req *connect.Req
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("listener not found"))
 	}
 
-	// The proxy keeps one listener minimum while enabled
+	// Require at least one non-panel listener while proxy is enabled
 	if s.proxyManager.Enabled() {
 		if listeners, lerr := s.store.ListProxyListeners(ctx); lerr == nil {
-			// Panel row does not count toward the minimum
 			real := 0
 			for _, l := range listeners {
 				if l.Id != proxy.PanelListenerID {
@@ -978,7 +1037,7 @@ func (s *ProxyService) DeleteProxyListener(ctx context.Context, req *connect.Req
 		}
 	}
 
-	// Reconcile stops the socket and promotes a new default
+	// Stop deleted socket and promote a new default listener
 	syncRoutes(ctx, s.proxyManager, s.log, "after listener delete")
 
 	return connect.NewResponse(&v1.DeleteProxyListenerResponse{}), nil
@@ -991,7 +1050,6 @@ func (s *ProxyService) GetServerRouting(ctx context.Context, req *connect.Reques
 		return nil, err
 	}
 
-	// Check if proxy is enabled and get current route
 	var currentRoute *v1.ServerRoute
 	if s.proxyManager != nil {
 		for _, entry := range s.proxyManager.RouteEntries() {
@@ -1004,7 +1062,6 @@ func (s *ProxyService) GetServerRouting(ctx context.Context, req *connect.Reques
 		}
 	}
 
-	// Get listen port from the listener if assigned
 	var listenPort int32
 	if server.ProxyListenerId != "" {
 		if listener, err := s.store.GetProxyListener(ctx, server.ProxyListenerId); err == nil {
@@ -1012,7 +1069,7 @@ func (s *ProxyService) GetServerRouting(ctx context.Context, req *connect.Reques
 		}
 	}
 	if listenPort == 0 {
-		// Default listener row carries the fallback port
+		// Fall back to default listener port when unassigned
 		if listeners, err := s.store.ListProxyListeners(ctx); err == nil {
 			for _, l := range listeners {
 				if l.IsDefault {
@@ -1036,7 +1093,7 @@ func (s *ProxyService) GetServerRouting(ctx context.Context, req *connect.Reques
 	}), nil
 }
 
-// Full network snapshot for the topology view
+// Returns full network reservations, routes, and IP topology snapshot
 func (s *ProxyService) GetNetworkTopology(ctx context.Context, req *connect.Request[v1.GetNetworkTopologyRequest]) (*connect.Response[v1.GetNetworkTopologyResponse], error) {
 	if s.proxyManager == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("proxy manager not available"))
@@ -1087,19 +1144,17 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	// Routing needs the proxy on
+	// Reject hostname routing while proxy is disabled
 	if len(hostnames) > 0 && !s.proxyManager.Enabled() {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("proxy is disabled"))
 	}
 
-	// Determine new listener ID
 	listenerID := msg.ProxyListenerId
 	if listenerID == "" && len(hostnames) > 0 {
-		// Uses existing or default listener when enabling without one
+		// Reuse existing listener or fall back to default listener
 		if oldProxyListenerID != "" {
 			listenerID = oldProxyListenerID
 		} else {
-			// Find default listener
 			listeners, err := s.store.ListProxyListeners(ctx)
 			if err == nil {
 				for _, l := range listeners {
@@ -1108,7 +1163,6 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 						break
 					}
 				}
-				// If no default, use first enabled listener
 				if listenerID == "" {
 					for _, l := range listeners {
 						if l.Enabled {
@@ -1124,7 +1178,6 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 		}
 	}
 
-	// Clear listener if disabling proxy
 	if len(hostnames) == 0 {
 		listenerID = ""
 	}
@@ -1133,7 +1186,7 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 	if msg.Port != nil {
 		requestedPort = *msg.Port
 	}
-	// Catch all only means something in proxied mode
+	// Catch-all only applies when server uses proxy routing
 	catchAll := msg.ProxyCatchAll && len(hostnames) > 0
 	if err := s.applyServerRouting(ctx, server, hostnames, listenerID, requestedPort, catchAll, false); err != nil {
 		return nil, err
@@ -1145,23 +1198,21 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 	}), nil
 }
 
-// Applies a routing shape to one server end to end
+// Applies updated proxy or direct routing settings to a server
 func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server, hostnames []string, listenerID string, requestedPort int32, catchAll bool, planned bool) error {
 	oldProxyHostnames := server.ProxyHostnames
 	oldProxyListenerID := server.ProxyListenerId
 
-	// Detect what changed
 	hostnamesChanged := !slices.Equal(oldProxyHostnames, hostnames)
 	listenerChanged := oldProxyListenerID != listenerID
 	proxyModeChanged := (len(oldProxyHostnames) == 0) != (len(hostnames) == 0)
 
-	// Direct mode binds the requested host port
 	oldPort := server.Port
 	newPort := oldPort
 	if len(hostnames) == 0 && requestedPort > 0 {
 		newPort = requestedPort
 	}
-	// Conversions without a pick get a registry port
+	// Pick a free host port when switching to direct mode
 	if len(hostnames) == 0 && len(oldProxyHostnames) > 0 && requestedPort <= 0 {
 		free, ferr := s.proxyManager.FindFreePort(ctx, proxy.FreePortOpts{
 			Protocol:   v1.ModuleProtocol_MODULE_PROTOCOL_TCP,
@@ -1175,12 +1226,12 @@ func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server
 		newPort = int32(free)
 	}
 	if len(hostnames) > 0 {
-		// Proxied containers always listen on the default inside
+		// Proxied server containers always listen on default Minecraft port
 		newPort = storage.MinecraftDefaultPort
 	}
 	portChanged := newPort != oldPort
 
-	// Registry checkout guards the new network shape until persist
+	// Reserve new ports and hostnames until saved to DB
 	var netClaim *proxy.NetClaim
 	if !planned {
 		proxyOn := s.proxyManager.Enabled()
@@ -1202,16 +1253,15 @@ func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server
 		defer netClaim.Release()
 	}
 
-	// Planned conversions rebind after the sockets release
+	// Planned disable conversions recreate containers after proxy sockets stop
 	needsRecreation := !planned &&
 		(proxyModeChanged || (listenerChanged && len(hostnames) > 0 && len(oldProxyHostnames) > 0) || (portChanged && len(hostnames) == 0))
 
-	// Update server fields
 	server.ProxyHostnames = hostnames
 	server.ProxyListenerId = listenerID
 	server.ProxyCatchAll = catchAll
 	server.Port = newPort
-	// Map updates bypass serializers, store json text
+	// Marshal hostnames manually because map updates bypass GORM serializers
 	hostnamesJSON, _ := json.Marshal(hostnames)
 	fields := map[string]any{
 		"proxy_hostnames":   string(hostnamesJSON),
@@ -1220,7 +1270,7 @@ func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server
 		"port":              newPort,
 	}
 
-	// Recreate inputs load before anything commits
+	// Load container recreation inputs before saving database changes
 	recreate := needsRecreation && server.ContainerId != "" && s.docker != nil
 	var serverConfig *v1.ServerProperties
 	if recreate {
@@ -1240,17 +1290,16 @@ func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server
 		s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_ROUTING_UPDATE, metrics.Attrs{"hostnames": strings.Join(hostnames, ","), "listener": listenerID}, "%s", msgText)
 	}
 
-	// Routing lands durably before the container is touched
+	// Persist routing updates before recreating the container
 	if err := s.store.UpdateServerFields(ctx, server.Id, fields); err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("failed to update server"))
 	}
 	netClaim.Confirm()
-	// Managed properties follow the port the container binds
+	// Keep managed server properties synced with new container port
 	if err := s.store.SyncServerPropertiesWithServer(ctx, server); err != nil {
 		s.log.Error("Failed to sync server properties after routing change: %v", err)
 	}
 
-	// Handle container recreation if needed
 	if recreate {
 		result, err := s.docker.RecreateContainer(ctx, server.ContainerId, server, serverConfig, nil)
 		if err != nil {
@@ -1271,7 +1320,7 @@ func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server
 			}
 		}
 
-		// New identity persists right after the destructive swap
+		// Save new container ID immediately after container swap
 		if perr := s.store.UpdateServerFields(ctx, server.Id, map[string]any{
 			"container_id": server.ContainerId,
 			"status":       server.Status,
@@ -1284,7 +1333,7 @@ func (s *ProxyService) applyServerRouting(ctx context.Context, server *v1.Server
 			server.Name, oldProxyHostnames, hostnames, oldProxyListenerID, listenerID)
 	}
 
-	// Reconcile drops stale routes and registers new ones
+	// Sync routes to remove stale entries and register updates
 	syncRoutes(ctx, s.proxyManager, s.log, "after routing change")
 
 	return nil

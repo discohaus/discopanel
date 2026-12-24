@@ -37,39 +37,31 @@
 
 	let { server, active = false }: Props = $props();
 
-	// --- File state ---
 	const tree = new FileTreeState(server.id);
 
-	// --- Upload state ---
 	let uploading = $state(false);
 	let uploadProgress = $state<UploadProgress | null>(null);
 	let currentUploadFilename = $state('');
 	let uploadAbortController = $state<AbortController | null>(null);
 
-	// --- Extraction state ---
 	let extracting = $state(false);
 	let extractionFilesExtracted = $state(0);
 	let extractionFilename = $state('');
 	let extractionPollId: ReturnType<typeof setInterval> | null = null;
 
-	// --- Tree state ---
 	let filterText = $state('');
 
-	// --- Selection state ---
 	let selectedPaths = $state<Set<string>>(new Set());
 	let focusedPath = $state('');
 	let lastClickedPath = $state('');
 
-	// --- Context menu state ---
 	let contextMenuVisible = $state(false);
 	let contextMenuX = $state(0);
 	let contextMenuY = $state(0);
 	let contextMenuFile = $state<FileInfo | null>(null);
 
-	// --- Drag and drop state ---
 	let dragOverPath = $state('');
 
-	// --- Dialog state ---
 	let editingFile = $state<FileInfo | null>(null);
 	let showEditor = $state(false);
 	let showNewFileDialog = $state(false);
@@ -81,7 +73,6 @@
 	let newItemName = $state('');
 	let renamingItem = $state<FileInfo | null>(null);
 
-	// --- Delete confirmation state ---
 	let confirmDeleteOpen = $state(false);
 	let deleteTarget = $state<FileInfo | null>(null);
 	let confirmBulkDeleteOpen = $state(false);
@@ -90,20 +81,17 @@
 	let hasLoaded = false;
 	let previousServerId: string;
 
-	// --- Derived ---
 	let flatFiles = $derived(
 		flattenTree(tree.files, { expanded: tree.expanded, filter: filterText })
 	);
 	let selectedFiles = $derived(collectFiles(tree.files, selectedPaths));
 	let canExtractSelection = $derived(selectedFiles.length === 1 && isArchiveFile(selectedFiles[0]));
 
-	// --- Lifecycle ---
 	$effect(() => {
 		if (server.id !== previousServerId) {
 			previousServerId = server.id;
-			// Stops in flight uploads targeting the old server
+			// Abort uploads and stop polling for previous server
 			uploadAbortController?.abort();
-			// Stops extraction polling aimed at the old server
 			stopExtractionPoll();
 			extracting = false;
 			uploading = false;
@@ -138,15 +126,13 @@
 		return count === 1 ? '1 item' : `${count} items`;
 	}
 
-	// Blocks moving a folder into itself
+	// Prevent moving a folder into itself or a child
 	function violatesNesting(paths: string[], destinationPath: string): boolean {
 		return paths.some((p) => destinationPath === p || destinationPath.startsWith(p + '/'));
 	}
 
-	// --- Selection logic ---
 	function handleSelect(file: FileInfo, event: MouseEvent) {
 		if (event.ctrlKey || event.metaKey) {
-			// Toggles membership
 			const next = new SvelteSet(selectedPaths);
 			if (next.has(file.path)) {
 				next.delete(file.path);
@@ -156,7 +142,7 @@
 			selectedPaths = next;
 			lastClickedPath = file.path;
 		} else if (event.shiftKey && lastClickedPath) {
-			// Selects range over visible rows
+			// Select range of visible rows
 			const startIdx = flatFiles.findIndex((f) => f.path === lastClickedPath);
 			const endIdx = flatFiles.findIndex((f) => f.path === file.path);
 			if (startIdx !== -1 && endIdx !== -1) {
@@ -168,7 +154,6 @@
 				selectedPaths = next;
 			}
 		} else {
-			// Plain click navigates dirs or opens editor
 			if (file.isDir) {
 				tree.toggle(file.path);
 			} else if (file.isEditable) {
@@ -203,7 +188,6 @@
 		selectedPaths = new SvelteSet();
 	}
 
-	// --- Keyboard navigation ---
 	function scrollFocusedIntoView() {
 		queueMicrotask(() => {
 			if (!focusedPath) return;
@@ -264,7 +248,6 @@
 		}
 	}
 
-	// --- Context menu ---
 	function handleContextMenu(file: FileInfo, event: MouseEvent) {
 		contextMenuFile = file;
 		contextMenuX = event.clientX;
@@ -272,10 +255,9 @@
 		contextMenuVisible = true;
 	}
 
-	// --- Drag and drop ---
 	function handleDragStart(file: FileInfo, event: DragEvent) {
 		if (!event.dataTransfer) return;
-		// Drags whole selection when row belongs to it
+		// Drag full selection if dragged row is selected
 		let paths: string[];
 		if (selectedPaths.has(file.path)) {
 			paths = Array.from(selectedPaths);
@@ -310,7 +292,7 @@
 			return;
 		}
 
-		// Guards against dropping into self or descendants
+		// Prevent dropping a folder into itself or descendants
 		for (const p of paths) {
 			if (file.path === p || file.path.startsWith(p + '/')) {
 				notify.error('Cannot move a folder into itself');
@@ -345,7 +327,6 @@
 		}
 	}
 
-	// --- File operations ---
 	function editFile(file: FileInfo) {
 		if (file.isDir || !file.isEditable) return;
 		editingFile = file;
@@ -420,7 +401,7 @@
 				path: oldPath,
 				newName: newItemName
 			});
-			// Remaps selection and focus onto the new path
+			// Update selection and focus to renamed path
 			const parent = oldPath.includes('/') ? oldPath.slice(0, oldPath.lastIndexOf('/')) : '';
 			const newPath = parent ? `${parent}/${newItemName}` : newItemName;
 			if (selectedPaths.has(oldPath)) {
@@ -443,7 +424,7 @@
 	async function createNewFile() {
 		if (!newItemName.trim()) return;
 		const fullPath = dialogTargetPath ? `${dialogTargetPath}/${newItemName}` : newItemName;
-		// Refuses names that would truncate existing files
+		// Prevent overwriting an existing file
 		if (findFile(tree.files, fullPath)) {
 			notify.error(`"${newItemName}" already exists here`);
 			return;
@@ -482,7 +463,6 @@
 		}
 	}
 
-	// --- Bulk operations ---
 	function bulkDelete() {
 		if (selectedPaths.size === 0) return;
 		bulkDeletePaths = Array.from(selectedPaths);
@@ -509,7 +489,7 @@
 	async function bulkDownload() {
 		const paths = Array.from(selectedPaths);
 		if (paths.length === 0) return;
-		// Single plain file downloads directly
+		// Download single file directly without archiving
 		if (paths.length === 1) {
 			const file = selectedFiles[0];
 			if (file && !file.isDir) {
@@ -617,7 +597,6 @@
 				path: target.path
 			});
 
-			// Polls progress until done
 			extractionPollId = setInterval(async () => {
 				try {
 					const status = await rpcClient.file.getExtractionStatus(
@@ -649,7 +628,7 @@
 		}
 	}
 
-	// Context actions, picks selection or the right-clicked file
+	// Return selected paths or the right-clicked file
 	function ctxPaths(): string[] {
 		if (selectedPaths.size > 0) return Array.from(selectedPaths);
 		if (contextMenuFile) return [contextMenuFile.path];
@@ -665,7 +644,7 @@
 	function ctxCopy() {
 		const paths = ctxPaths();
 		if (paths.length === 0) return;
-		// Seeds selection so copy dialog works
+		// Populate selection before opening copy dialog
 		selectedPaths = new SvelteSet(paths);
 		showCopyDialog = true;
 	}
@@ -712,7 +691,6 @@
 		}
 	}
 
-	// --- Upload ---
 	function triggerUpload(path: string = '') {
 		const input = document.createElement('input');
 		input.type = 'file';
@@ -772,7 +750,6 @@
 </script>
 
 <div class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-card">
-	<!-- Toolbar -->
 	<FileToolbar
 		{filterText}
 		onNewFile={() => {
@@ -789,7 +766,6 @@
 		onFilterChange={(v) => (filterText = v)}
 	/>
 
-	<!-- Upload progress -->
 	{#if uploading && uploadProgress}
 		<div class="border-b bg-muted/20 px-3 py-2">
 			<div class="mb-1 flex items-center justify-between gap-2">
@@ -818,7 +794,6 @@
 		</div>
 	{/if}
 
-	<!-- Extraction progress -->
 	{#if extracting}
 		<div class="border-b bg-muted/20 px-3 py-2">
 			<div class="mb-1 flex items-center justify-between gap-2">
@@ -834,7 +809,6 @@
 		</div>
 	{/if}
 
-	<!-- Bulk actions bar -->
 	<FileBulkActions
 		selectedCount={selectedPaths.size}
 		canExtract={canExtractSelection}
@@ -865,7 +839,6 @@
 			</Button>
 		</EmptyState>
 	{:else}
-		<!-- File tree -->
 		<FileTree
 			{flatFiles}
 			expandedDirs={tree.expanded}
@@ -887,7 +860,6 @@
 		/>
 	{/if}
 
-	<!-- Status bar -->
 	<div
 		class="flex items-center justify-between border-t bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground"
 	>
@@ -898,7 +870,6 @@
 	</div>
 </div>
 
-<!-- Context menu -->
 <FileContextMenu
 	visible={contextMenuVisible}
 	x={contextMenuX}
@@ -920,7 +891,6 @@
 	onDelete={ctxDelete}
 />
 
-<!-- File editor -->
 <FileEditorDialog
 	serverId={server.id}
 	file={editingFile}
@@ -934,7 +904,6 @@
 	}}
 />
 
-<!-- New file dialog -->
 <FileNameDialog
 	bind:open={showNewFileDialog}
 	id="new-file-name"
@@ -948,7 +917,6 @@
 	onConfirm={createNewFile}
 />
 
-<!-- New folder dialog -->
 <FileNameDialog
 	bind:open={showNewFolderDialog}
 	id="new-folder-name"
@@ -962,7 +930,6 @@
 	onConfirm={createNewFolder}
 />
 
-<!-- Rename dialog -->
 <FileNameDialog
 	bind:open={showRenameDialog}
 	id="rename-item"
@@ -976,7 +943,6 @@
 	onConfirm={confirmRename}
 />
 
-<!-- Move dialog -->
 <FileMoveDialog
 	bind:open={showMoveDialog}
 	title="Move {itemsLabel(selectedPaths.size)}"
@@ -985,7 +951,6 @@
 	onConfirm={confirmMove}
 />
 
-<!-- Copy dialog -->
 <FileMoveDialog
 	bind:open={showCopyDialog}
 	title="Copy {itemsLabel(selectedPaths.size)}"
@@ -994,7 +959,6 @@
 	onConfirm={confirmCopy}
 />
 
-<!-- Delete confirmation -->
 <ConfirmDialog
 	bind:open={confirmDeleteOpen}
 	title={`Delete "${deleteTarget?.name ?? ''}"?`}
@@ -1006,7 +970,6 @@
 	onConfirm={performDelete}
 />
 
-<!-- Bulk delete confirmation -->
 <ConfirmDialog
 	bind:open={confirmBulkDeleteOpen}
 	title="Delete {itemsLabel(bulkDeletePaths.length)}?"

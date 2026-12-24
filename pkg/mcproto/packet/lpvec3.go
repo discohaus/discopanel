@@ -7,11 +7,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto"
 )
 
-// Largest quantized component the packing holds
+// Maximum quantized component value in packed vector
 const lpMaxQuantized = 32766.0
 
-// Reads one packed low precision vector
-// Zero vectors ride a single zero byte
+// Reads a packed low-precision 3D vector
 func ReadLpVec3(r io.Reader) (x, y, z float64, err error) {
 	var head [1]byte
 	if _, err = io.ReadFull(r, head[:]); err != nil {
@@ -47,7 +46,7 @@ func ReadLpVec3(r io.Reader) (x, y, z float64, err error) {
 	return unpack(3) * scale, unpack(18) * scale, unpack(33) * scale, nil
 }
 
-// Writes one zero packed vector
+// Writes a zero low-precision vector as one byte
 func WriteLpVec3Zero(w io.Writer) error {
 	_, err := w.Write([]byte{0})
 	return err

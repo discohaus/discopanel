@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -23,23 +24,23 @@ import (
 )
 
 const (
-	// Time allowed to write a message to the peer
+	// Max duration for writing a WebSocket frame
 	writeWait = 10 * time.Second
 
-	// Time allowed to read next pong from peer
+	// Max wait for next pong frame
 	pongWait = 60 * time.Second
 
-	// Send pings to peer, must stay under pongWait
+	// Ping interval, must stay below pongWait
 	pingPeriod = (pongWait * 9) / 10
 
-	// Maximum message size allowed from peer
-	maxMessageSize = 512 * 1024 // 512KB
+	// Max incoming WebSocket message size
+	maxMessageSize = 512 * 1024
 
-	// Cadence of live metrics pushes to subscribed clients
+	// Interval for pushing live metrics updates
 	metricsPushInterval = 5 * time.Second
 )
 
-// Manages WebSocket connections and log subscriptions
+// Manages active WebSocket connections and subscriptions
 type Hub struct {
 	logStreamer *logger.LogStreamer
 	authManager *auth.Manager
@@ -54,35 +55,35 @@ type Hub struct {
 
 	upgrader websocket.Upgrader
 
-	// Active clients
 	clients   map[*Client]bool
 	clientsMu sync.RWMutex
 
-	// Register/unregister channels
 	register   chan *Client
 	unregister chan *Client
 }
 
-// Represents a single WebSocket connection
+// Represents one connected WebSocket client
 type Client struct {
 	hub  *Hub
 	conn *websocket.Conn
 	send chan []byte
 	done chan struct{}
 
-	// Authentication
+	// Auth state guarded by authMu across pumps
+	authMu        sync.RWMutex
 	user          *v1.User
 	authenticated bool
+	authMode      authMode
+	token         string
 
-	// Maps serverId to its log channel
+	// Log subscription channels keyed by server ID
 	subscriptions   map[string]chan *v1.LogEntry
 	subscriptionsMu sync.RWMutex
 
-	// Metrics subscriptions by server id
+	// Subscribed server IDs for metrics updates
 	metricsSubs map[string]bool
 }
 
-// Creates a new WebSocket hub
 func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer *rbac.Enforcer, store *storage.Store, docker *docker.Client, sender *command.Sender, metricsCollector *metrics.Collector, rec *metrics.Recorder, log *logger.Logger, completion *command.Completion) *Hub {
 	return &Hub{
 		logStreamer: logStreamer,
@@ -96,7 +97,7 @@ func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer
 		rec:         rec,
 		completion:  completion,
 		upgrader: websocket.Upgrader{
-			// Same-origin check blocks cross-site hijack, non-browser clients pass through
+			// Enforce same-origin for browsers while allowing non-browser clients
 			CheckOrigin: func(r *http.Request) bool {
 				origin := r.Header.Get("Origin")
 				if origin == "" {
@@ -115,7 +116,7 @@ func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer
 	}
 }
 
-// Starts the hub's main loop
+// Runs main hub registration and metrics loop
 func (h *Hub) Run() {
 	ticker := time.NewTicker(metricsPushInterval)
 	defer ticker.Stop()
@@ -140,7 +141,7 @@ func (h *Hub) Run() {
 	}
 }
 
-// Fans one live sample per server to its clients
+// Broadcasts current live metrics to subscribed clients
 func (h *Hub) pushMetrics() {
 	if h.metrics == nil {
 		return
@@ -167,7 +168,7 @@ func (h *Hub) pushMetrics() {
 	}
 }
 
-// Marshals current live sample for one server, nil if down
+// Encodes current live metrics sample for a running server
 func (h *Hub) encodeMetrics(serverID string) []byte {
 	if !h.metrics.ServerAlive(serverID) {
 		return nil
@@ -191,7 +192,7 @@ func (h *Hub) encodeMetrics(serverID string) []byte {
 	return data
 }
 
-// Handles WebSocket upgrade requests
+// Upgrades HTTP request to a WebSocket client
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -210,17 +211,25 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.register <- client
 
-	// Start read/write pumps
 	go client.writePump()
 	go client.readPump()
 }
 
-// Reads messages from the WebSocket connection
+// Reads incoming messages until connection closes
 func (c *Client) readPump() {
 	defer func() {
+		if r := recover(); r != nil {
+			if c.hub != nil && c.hub.log != nil {
+				c.hub.log.Error("WebSocket readPump panic: %v\n%s", r, debug.Stack())
+			}
+		}
 		c.cleanup()
-		c.hub.unregister <- c
-		c.conn.Close()
+		if c.hub != nil {
+			c.hub.unregister <- c
+		}
+		if c.conn != nil {
+			c.conn.Close()
+		}
 	}()
 
 	c.conn.SetReadLimit(maxMessageSize)
@@ -243,12 +252,19 @@ func (c *Client) readPump() {
 	}
 }
 
-// Writes messages to the WebSocket connection
+// Writes outbound frames and periodic keepalive pings
 func (c *Client) writePump() {
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
+		if r := recover(); r != nil {
+			if c.hub != nil && c.hub.log != nil {
+				c.hub.log.Error("WebSocket writePump panic: %v\n%s", r, debug.Stack())
+			}
+		}
 		ticker.Stop()
-		c.conn.Close()
+		if c.conn != nil {
+			c.conn.Close()
+		}
 	}()
 
 	for {
@@ -265,15 +281,24 @@ func (c *Client) writePump() {
 			}
 
 		case <-ticker.C:
+			// Send ping before revalidating auth to avoid timeouts
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+			if !c.revalidate() {
+				// Notify client of session expiry before closing
+				if data, err := proto.Marshal(authFailMessage("session expired")); err == nil {
+					c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+					c.conn.WriteMessage(websocket.BinaryMessage, data)
+				}
 				return
 			}
 		}
 	}
 }
 
-// Processes incoming WebSocket messages
+// Decodes and dispatches incoming client protobuf messages
 func (c *Client) handleMessage(data []byte) {
 	msg := &v1.WebSocketClientMessage{}
 	if err := proto.Unmarshal(data, msg); err != nil {
@@ -300,17 +325,16 @@ func (c *Client) handleMessage(data []byte) {
 	}
 }
 
-// Authenticates the client
+// Authenticates client via session, API token, or anonymous access
 func (c *Client) handleAuth(msg *v1.AuthMessage) {
 	if msg == nil {
 		c.sendAuthFail("missing auth message")
 		return
 	}
 
-	// No auth providers enabled, grants full admin access
+	// Grant system admin access when auth is disabled
 	if !c.hub.authManager.IsAnyAuthEnabled() {
-		c.user = c.hub.authManager.SystemUser()
-		c.authenticated = true
+		c.setIdentity(c.hub.authManager.SystemUser(), authModeSystem, "")
 		c.sendAuthOk()
 		return
 	}
@@ -326,25 +350,24 @@ func (c *Client) handleAuth(msg *v1.AuthMessage) {
 			user, err = c.hub.authManager.ValidateSession(ctx, msg.Token)
 		}
 		if err != nil {
-			// Presented tokens must validate, anonymous is for tokenless connects
+			// Reject invalid tokens instead of falling back to anonymous
 			c.sendAuthFail("invalid token")
 			return
 		}
-		c.user = user
-		c.authenticated = true
+		c.setIdentity(user, authModeToken, msg.Token)
 		c.sendAuthOk()
 	} else if c.hub.authManager.IsAnonymousAccessEnabled() {
-		c.user = c.hub.authManager.AnonymousUser()
-		c.authenticated = true
+		c.setIdentity(c.hub.authManager.AnonymousUser(), authModeAnonymous, "")
 		c.sendAuthOk()
 	} else {
 		c.sendAuthFail("authentication required")
 	}
 }
 
-// Subscribes to server logs
+// Subscribes client to server logs or live metrics
 func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
-	if !c.authenticated {
+	user, authenticated := c.identity()
+	if !authenticated || user == nil {
 		c.sendError("not authenticated")
 		return
 	}
@@ -354,14 +377,12 @@ func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
 		return
 	}
 
-	// Check permission
-	allowed, err := c.hub.enforcer.Enforce(c.user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_READ, msg.ServerId)
+	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_READ, msg.ServerId)
 	if err != nil || !allowed {
 		c.sendError("permission denied")
 		return
 	}
 
-	// Validate the server exists
 	ctx := context.Background()
 	server, err := c.hub.store.GetServer(ctx, msg.ServerId)
 	if err != nil {
@@ -369,7 +390,7 @@ func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
 		return
 	}
 
-	// A metrics subscription skips the log machinery entirely
+	// Handle metrics subscription without attaching log streams
 	if msg.Metrics {
 		c.subscriptionsMu.Lock()
 		c.metricsSubs[msg.ServerId] = true
@@ -386,7 +407,7 @@ func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
 		tail = 500
 	}
 
-	// Subscription keyed by server id, lives for the connection
+	// Subscribe once per server ID for this connection
 	c.subscriptionsMu.Lock()
 	if _, exists := c.subscriptions[msg.ServerId]; !exists {
 		ch := c.hub.logStreamer.Subscribe(msg.ServerId)
@@ -395,22 +416,20 @@ func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
 	}
 	c.subscriptionsMu.Unlock()
 
-	// Attach a follow if container exists but none is active
+	// Start container log stream if not already active
 	if server.ContainerId != "" {
 		if err := c.hub.logStreamer.StartStreaming(msg.ServerId, server.ContainerId); err != nil {
 			c.hub.log.Warn("Failed to start log streaming for server %s: %v", msg.ServerId, err)
 		}
 	}
 
-	// Send initial logs
 	logs := c.hub.logStreamer.GetLogs(msg.ServerId, tail)
 	c.sendLogs(msg.ServerId, logs)
 
-	// Confirm subscription
 	c.sendSubscribed(msg.ServerId)
 }
 
-// Forwards log entries from streamer to the client
+// Forwards streamed log entries to client
 func (c *Client) forwardLogs(serverId string, ch chan *v1.LogEntry) {
 	for entry := range ch {
 		c.sendLog(serverId, entry)
@@ -436,7 +455,7 @@ func (c *Client) handleUnsubscribe(msg *v1.UnsubscribeMessage) {
 	c.sendUnsubscribed(msg.ServerId)
 }
 
-// Lists the server ids this client wants metrics for
+// Returns server IDs subscribed to live metrics
 func (c *Client) metricsSubscriptions() []string {
 	c.subscriptionsMu.RLock()
 	defer c.subscriptionsMu.RUnlock()
@@ -447,9 +466,10 @@ func (c *Client) metricsSubscriptions() []string {
 	return ids
 }
 
-// Executes a command on the server
+// Runs a console command on a target server
 func (c *Client) handleCommand(msg *v1.CommandMessage) {
-	if !c.authenticated {
+	user, authenticated := c.identity()
+	if !authenticated || user == nil {
 		c.sendError("not authenticated")
 		return
 	}
@@ -464,18 +484,15 @@ func (c *Client) handleCommand(msg *v1.CommandMessage) {
 		silent = *msg.Silent
 	}
 
-	// Check command permission
-	if c.user != nil {
-		allowed, err := c.hub.enforcer.Enforce(c.user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
-		if err != nil || !allowed {
-			c.sendCommandResult(msg.ServerId, false, "", "permission denied")
-			return
-		}
+	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
+	if err != nil || !allowed {
+		c.sendCommandResult(msg.ServerId, false, "", "permission denied")
+		return
 	}
 
 	ctx := metrics.WithTrace(context.Background())
-	if c.user != nil && c.user.Username != "" {
-		ctx = metrics.WithSource(ctx, c.user.Username)
+	if user.Username != "" {
+		ctx = metrics.WithSource(ctx, user.Username)
 	}
 
 	output, err := c.hub.sender.Run(ctx, msg.ServerId, msg.Command, silent)
@@ -487,9 +504,10 @@ func (c *Client) handleCommand(msg *v1.CommandMessage) {
 	c.sendCommandResult(msg.ServerId, true, output, "")
 }
 
-// Predicts completions for a command
+// Fetches command autocomplete suggestions for a server
 func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
-	if !c.authenticated {
+	user, authenticated := c.identity()
+	if !authenticated || user == nil {
 		c.sendError("not authenticated")
 		return
 	}
@@ -499,12 +517,15 @@ func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 		return
 	}
 
-	if c.user != nil {
-		allowed, err := c.hub.enforcer.Enforce(c.user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_READ, msg.ServerId)
-		if err != nil || !allowed {
-			c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
-			return
-		}
+	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
+	if err != nil || !allowed {
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		return
+	}
+
+	if c.hub.completion == nil {
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		return
 	}
 
 	ctx := context.Background()
@@ -518,7 +539,7 @@ func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 	c.sendCommandCompletionsResult(msg.ServerId, msg.Command, mcconsole.ProtoTokens(tokens))
 }
 
-// Sends completion tokens tagged with the command they answer
+// Sends autocomplete tokens paired with original command text
 func (c *Client) sendCommandCompletionsResult(serverId, command string, tokens []*v1.CommandToken) {
 	c.sendMessage(&v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_COMMAND_COMPLETIONS_RESULT,
@@ -532,7 +553,7 @@ func (c *Client) sendCommandCompletionsResult(serverId, command string, tokens [
 	})
 }
 
-// Removes all subscriptions when client disconnects
+// Cleans up subscriptions and signals write pump on disconnect
 func (c *Client) cleanup() {
 	c.subscriptionsMu.Lock()
 	defer c.subscriptionsMu.Unlock()
@@ -545,17 +566,16 @@ func (c *Client) cleanup() {
 	c.metricsSubs = make(map[string]bool)
 }
 
-// Queues pre-marshaled bytes, drops when client lags or left
+// Queues encoded message, dropping if buffer is full
 func (c *Client) sendRaw(data []byte) {
 	select {
 	case <-c.done:
 	case c.send <- data:
 	default:
-		// Channel full, skip
 	}
 }
 
-// Marshals and sends a server message
+// Marshals and queues a server message
 func (c *Client) sendMessage(msg *v1.WebSocketServerMessage) {
 	data, err := proto.Marshal(msg)
 	if err != nil {
@@ -569,9 +589,9 @@ func (c *Client) sendMessage(msg *v1.WebSocketServerMessage) {
 func (c *Client) sendAuthOk() {
 	userId := ""
 	username := ""
-	if c.user != nil {
-		userId = c.user.Id
-		username = c.user.Username
+	if user, _ := c.identity(); user != nil {
+		userId = user.Id
+		username = user.Username
 	}
 	c.sendMessage(&v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_AUTH_OK,
@@ -585,14 +605,18 @@ func (c *Client) sendAuthOk() {
 }
 
 func (c *Client) sendAuthFail(errMsg string) {
-	c.sendMessage(&v1.WebSocketServerMessage{
+	c.sendMessage(authFailMessage(errMsg))
+}
+
+func authFailMessage(errMsg string) *v1.WebSocketServerMessage {
+	return &v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_AUTH_FAIL,
 		Payload: &v1.WebSocketServerMessage_AuthFail{
 			AuthFail: &v1.AuthFailMessage{
 				Error: errMsg,
 			},
 		},
-	})
+	}
 }
 
 func (c *Client) sendSubscribed(serverId string) {

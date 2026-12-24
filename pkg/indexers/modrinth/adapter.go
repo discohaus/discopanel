@@ -26,7 +26,6 @@ func init() {
 	)
 }
 
-// Implements ModpackIndexer
 var _ indexers.ModpackIndexer = (*ModrinthIndexer)(nil)
 
 // Adapts the Modrinth client to the ModpackIndexer interface
@@ -34,19 +33,18 @@ type ModrinthIndexer struct {
 	client *Client
 }
 
-// Creates a new Modrinth indexer, no API key needed
+// Creates a Modrinth indexer (no API key required)
 func NewIndexer(userAgent string) *ModrinthIndexer {
 	return &ModrinthIndexer{
 		client: NewClient(userAgent),
 	}
 }
 
-// Get the name of this indexer
 func (m *ModrinthIndexer) GetIndexerName() string {
 	return "modrinth"
 }
 
-// Maps Modrinth version types onto the proto enum
+// Converts a Modrinth version type to proto ReleaseType
 func releaseType(versionType string) v1.ReleaseType {
 	if rt, ok := protometa.FromName[v1.ReleaseType](strings.ToLower(versionType)); ok {
 		return rt
@@ -54,22 +52,18 @@ func releaseType(versionType string) v1.ReleaseType {
 	return v1.ReleaseType_RELEASE_TYPE_RELEASE
 }
 
-// Search for modpacks
 func (m *ModrinthIndexer) SearchModpacks(ctx context.Context, query string, gameVersion string, modLoader string, offset, limit int) (*v1.SearchModpacksResponse, error) {
-	// Search using Modrinth API
 	resp, err := m.client.SearchModpacks(ctx, query, gameVersion, modLoader, offset, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// Normalizes Modrinth projects into proto rows
 	modpacks := make([]*v1.IndexedModpack, len(resp.Hits))
 	for i, project := range resp.Hits {
-		// Parse dates
 		dateCreated, _ := time.Parse(time.RFC3339, project.DateCreated)
 		dateModified, _ := time.Parse(time.RFC3339, project.DateModified)
 
-		// Extract mod loaders from categories (Modrinth puts loaders in categories)
+		// Modrinth search includes loaders inside categories
 		modLoaders := []string{}
 		for _, cat := range project.Categories {
 			if loader, ok := minecraft.DetectModpackLoader(cat); ok {
@@ -77,7 +71,7 @@ func (m *ModrinthIndexer) SearchModpacks(ctx context.Context, query string, game
 			}
 		}
 
-		// Use display_categories if available, otherwise use categories
+		// Prefer display_categories when present
 		categories := project.DisplayCategories
 		if len(categories) == 0 {
 			categories = project.Categories
@@ -100,7 +94,7 @@ func (m *ModrinthIndexer) SearchModpacks(ctx context.Context, query string, game
 			LatestFileId:  project.LatestVersion,
 			DateCreated:   timestamppb.New(dateCreated),
 			DateModified:  timestamppb.New(dateModified),
-			DateReleased:  timestamppb.New(dateCreated), // Modrinth search carries no release date
+			DateReleased:  timestamppb.New(dateCreated), // Search hits omit separate release dates
 		}
 	}
 
@@ -110,28 +104,23 @@ func (m *ModrinthIndexer) SearchModpacks(ctx context.Context, query string, game
 	}, nil
 }
 
-// Get a specific modpack
 func (m *ModrinthIndexer) GetModpack(ctx context.Context, modpackID string) (*v1.IndexedModpack, error) {
-	// Get full project details
 	project, err := m.client.GetModpack(ctx, modpackID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Parse dates
 	dateCreated, _ := time.Parse(time.RFC3339, project.Published)
 	dateModified, _ := time.Parse(time.RFC3339, project.Updated)
 
-	// Use project.Loaders for mod loaders
 	modLoaders := make([]string, len(project.Loaders))
 	for i, loader := range project.Loaders {
 		modLoaders[i] = strings.ToLower(loader)
 	}
 
-	// Use display categories (non-loader categories)
+	// Exclude loader tags from project categories
 	categories := []string{}
 	for _, cat := range project.Categories {
-		// Skip loader categories
 		if _, isLoader := minecraft.DetectModpackLoader(cat); !isLoader {
 			categories = append(categories, cat)
 		}
@@ -140,7 +129,7 @@ func (m *ModrinthIndexer) GetModpack(ctx context.Context, modpackID string) (*v1
 		categories = append(categories, project.AdditionalCategories...)
 	}
 
-	// Project versions list is chronological, oldest first
+	// Project versions are ordered oldest first
 	latestVersionID := ""
 	if len(project.Versions) > 0 {
 		latestVersionID = project.Versions[len(project.Versions)-1]
@@ -153,7 +142,7 @@ func (m *ModrinthIndexer) GetModpack(ctx context.Context, modpackID string) (*v1
 		Name:          project.Title,
 		Slug:          project.Slug,
 		Summary:       project.Description,
-		Description:   project.Body, // Full description from project body
+		Description:   project.Body,
 		LogoUrl:       project.IconURL,
 		WebsiteUrl:    fmt.Sprintf("https://modrinth.com/modpack/%s", project.Slug),
 		DownloadCount: int32(project.Downloads),
@@ -167,7 +156,6 @@ func (m *ModrinthIndexer) GetModpack(ctx context.Context, modpackID string) (*v1
 	}, nil
 }
 
-// Get files for a modpack
 func (m *ModrinthIndexer) GetModpackFiles(ctx context.Context, modpackID string, gameVersion string, modLoader string) ([]*v1.IndexedModpackFile, error) {
 	var loaders, gameVersions []string
 	if modLoader != "" {
@@ -181,14 +169,13 @@ func (m *ModrinthIndexer) GetModpackFiles(ctx context.Context, modpackID string,
 		return nil, err
 	}
 
-	// Normalizes versions to proto rows, keeps newest-first order
+	// Preserve API newest-first ordering when converting versions
 	result := make([]*v1.IndexedModpackFile, 0, len(versions))
 	for _, version := range versions {
 		if len(version.Files) == 0 {
 			continue
 		}
 
-		// Find primary file or use first one
 		var primaryFile *File
 		for i := range version.Files {
 			if version.Files[i].Primary {
@@ -200,16 +187,14 @@ func (m *ModrinthIndexer) GetModpackFiles(ctx context.Context, modpackID string,
 			primaryFile = &version.Files[0]
 		}
 
-		// Parse date
 		fileDate, _ := time.Parse(time.RFC3339, version.DatePublished)
 
-		// Get primary mod loader
 		fileLoader := ""
 		if len(version.Loaders) > 0 {
 			fileLoader = strings.ToLower(version.Loaders[0])
 		}
 
-		// No separate server pack files, uses the primary file
+		// Modrinth modpacks use the primary file without server packs
 		result = append(result, &v1.IndexedModpackFile{
 			Id:               version.ID,
 			ModpackId:        fmt.Sprintf("modrinth-%s", modpackID),

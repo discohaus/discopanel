@@ -7,18 +7,15 @@
 	let scrollElement = $state<Element | Window | null>(null);
 
 	onMount(() => {
-		// Function to find the scrollable element
 		const findScrollableElement = () => {
-			// Pages with a pinned header mark their own scroll pane
+			// Prefer explicitly marked scroll container
 			const marked = document.querySelector('[data-scroll-root]');
 			if (marked) {
 				return marked;
 			}
 
-			// Check the main element
 			const mainElement = document.querySelector('main');
 			if (mainElement) {
-				// Check if main scrolls
 				const mainStyle = window.getComputedStyle(mainElement);
 				if (mainStyle.overflowY === 'scroll' || mainStyle.overflowY === 'auto') {
 					if (mainElement.scrollHeight > mainElement.clientHeight) {
@@ -26,7 +23,7 @@
 					}
 				}
 
-				// Check main's parent (SidebarInset)
+				// Fall back to SidebarInset parent container
 				const parent = mainElement.parentElement;
 				if (parent) {
 					const parentStyle = window.getComputedStyle(parent);
@@ -38,7 +35,6 @@
 				}
 			}
 
-			// Default to window
 			return window;
 		};
 
@@ -52,11 +48,9 @@
 			}
 		};
 
-		// Add scroll listener
 		const target = scrollElement === window ? window : (scrollElement as Element);
 		target.addEventListener('scroll', handleScroll);
 
-		// Check initial scroll position
 		handleScroll();
 
 		return () => {

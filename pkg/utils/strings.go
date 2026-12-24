@@ -5,28 +5,28 @@ import (
 	"unicode"
 )
 
-// Tunable weights for score
+// Weights for fuzzy string similarity scoring
 const (
-	containmentBase = 0.50 // Floor for any substring containment
-	containmentSpan = 0.40 // Added across coverage in (0,1]
-	wholeTokenBonus = 0.07 // Containment whose match lands on token boundaries both sides
-	midWordPenalty  = 0.15 // Containment buried inside a larger word on both sides
-	containmentCap  = 0.99 // Keep containment strictly below an exact match
+	containmentBase = 0.50 // Base score for substring match
+	containmentSpan = 0.40 // Coverage weight scaled by length ratio
+	wholeTokenBonus = 0.07 // Bonus when match aligns with token boundaries
+	midWordPenalty  = 0.15 // Penalty when match falls inside a larger word
+	containmentCap  = 0.99 // Cap containment below exact match score
 
-	tokenBase = 0.50 // Floor when at least one whole candidate token is found
-	tokenSpan = 0.45 // Added across the fraction of candidate tokens found
+	tokenBase = 0.50 // Base score when at least one token matches
+	tokenSpan = 0.45 // Weight scaled by fraction of matched tokens
 
 	editWeight = 0.60 // Edit-distance similarity scaled below other bands
 )
 
-// Scored candidate returned by Best / BestAbove
+// Highest-scoring fuzzy match candidate
 type Match struct {
-	Value string  // The candidate string
-	Index int     // Its position in the input slice (-1 when no match)
-	Score float64 // Similarity to the query, in [0,1]
+	Value string
+	Index int     // Index in candidates slice or -1 if unmatched
+	Score float64 // Normalized similarity score between 0 and 1
 }
 
-// Measures how closely candidate matches query, 0 to 1
+// Returns normalized similarity between query and candidate
 func Score(query, candidate string) float64 {
 	q := normalize(query)
 	c := normalize(candidate)
@@ -47,7 +47,7 @@ func Score(query, candidate string) float64 {
 	return best
 }
 
-// Gets highest scoring candidate for query
+// Returns the highest-scoring candidate matching query
 func Best(query string, candidates []string) (Match, bool) {
 	best := Match{Index: -1}
 	found := false
@@ -61,7 +61,7 @@ func Best(query string, candidates []string) (Match, bool) {
 	return best, found
 }
 
-// Scores substring containment weighted by coverage and token boundary fit
+// Scores substring match weighted by coverage and token boundaries
 func containmentScore(q, c string) float64 {
 	short, long := q, c
 	if len(long) < len(short) {
@@ -79,16 +79,16 @@ func containmentScore(q, c string) float64 {
 	rightBoundary := idx+len(short) == len(long) || !isWordByte(long[idx+len(short)])
 	switch {
 	case leftBoundary && rightBoundary:
-		// Matched a complete token, e.g. "neoforge" within "neoforge-21.1.228"
+		// Reward matches aligned with token boundaries on both sides
 		score += wholeTokenBonus
 	case !leftBoundary && !rightBoundary:
-		// Buried inside a larger word, likely spurious
+		// Penalize matches embedded inside a larger word
 		score -= midWordPenalty
 	}
 	return min(max(score, 0), containmentCap)
 }
 
-// Finds index of short within long with most boundary matches
+// Finds occurrence of short in long with best boundaries
 func bestContainmentIndex(long, short string) int {
 	best, bestRank := -1, -1
 	for start := 0; ; {
@@ -152,7 +152,7 @@ func normalize(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// Splits s into runs of letters and digits, discarding separators
+// Splits s into alphanumeric tokens
 func tokens(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)

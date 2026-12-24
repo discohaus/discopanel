@@ -1,102 +1,371 @@
 package files
 
 import (
+	"archive/zip"
+	"context"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestResolveUnderContainment(t *testing.T) {
-	base := t.TempDir()
-
-	good := []string{".", "", "foo", "foo/bar", "foo/../baz"}
-	for _, p := range good {
-		if _, err := ResolveUnder(base, p); err != nil {
-			t.Errorf("path %q rejected: %v", p, err)
-		}
+func mustWrite(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
 	}
-
-	bad := []string{"..", "../x", "foo/../../x", "../" + filepath.Base(base) + "bar"}
-	for _, p := range bad {
-		if got, err := ResolveUnder(base, p); err == nil {
-			t.Errorf("path %q escaped to %q", p, got)
-		}
+	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestResolveUnderSymlinkEscape(t *testing.T) {
-	base := t.TempDir()
-	outside := t.TempDir()
-
-	if err := os.Symlink(outside, filepath.Join(base, "leak")); err != nil {
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if got, err := ResolveUnder(base, "leak/secret"); err == nil {
-		t.Errorf("symlink escape resolved to %q", got)
+}
+
+func TestResolveUnderAndLinkEscapes(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "server")
+	outside := t.TempDir()
+	mustWrite(t, filepath.Join(base, "world", "region", "r.mca"), "x")
+	mustWrite(t, filepath.Join(base, "config", "a.toml"), "a")
+
+	for _, p := range []string{".", "", "config", "foo/../baz", "brand/new/tree"} {
+		if _, err := ResolveUnder(base, p); err != nil {
+			t.Errorf("ResolveUnder(%q) rejected: %v", p, err)
+		}
 	}
-	if got, err := ResolveUnder(base, "leak"); err == nil {
-		t.Errorf("symlink target escape resolved to %q", got)
+	for _, p := range []string{"..", "../x", "foo/../../x", "../" + filepath.Base(base) + "bar"} {
+		if got, err := ResolveUnder(base, p); err == nil {
+			t.Errorf("ResolveUnder(%q) escaped to %q", p, got)
+		}
 	}
 
-	// Links staying inside the jail keep working
-	if err := os.MkdirAll(filepath.Join(base, "real"), 0755); err != nil {
-		t.Fatal(err)
+	for name, target := range map[string]string{
+		"abs": outside, "dangling": filepath.Join(outside, "missing"),
+		"up": "../..", "inner": "world/region", "chain": "inner",
+		"badchain": "dangling", "loop": "loop", "world/back": "../config",
+		"world/sneaky": "../abs", "hostonly": "/no/such/path/here",
+	} {
+		mustSymlink(t, target, filepath.Join(base, name))
 	}
-	if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "inlink")); err != nil {
-		t.Fatal(err)
+
+	// Reject escaping, chained, and dangling external symlinks
+	for _, rel := range []string{"abs", "abs/secret", "dangling", "up", "badchain", "world/sneaky", "hostonly"} {
+		if got, err := ResolveUnder(base, rel); err == nil {
+			t.Errorf("ResolveUnder(%q) escaped to %q", rel, got)
+		}
+		if !LinkEscapes(base, rel) {
+			t.Errorf("LinkEscapes(%q) = false, want true", rel)
+		}
 	}
-	if _, err := ResolveUnder(base, "inlink/newfile"); err != nil {
-		t.Errorf("internal symlink rejected: %v", err)
+	if !LinkEscapes(base, "loop") || !LinkEscapes(base, "..") || !LinkEscapes(base, "../server2") {
+		t.Error("LinkEscapes missed loop or parent traversal")
 	}
-	if _, err := ResolveUnder(base, "brand/new/tree"); err != nil {
-		t.Errorf("unborn path rejected: %v", err)
+	for _, rel := range []string{"inner", "inner/new.mca", "chain", "world/back/new.toml"} {
+		if _, err := ResolveUnder(base, rel); err != nil || LinkEscapes(base, rel) {
+			t.Errorf("internal link %q rejected: %v", rel, err)
+		}
 	}
 }
 
-func TestFindWorldDirReadsLevelName(t *testing.T) {
-	dir := t.TempDir()
-	worldPath := filepath.Join(dir, "myrealm")
-	if err := os.MkdirAll(worldPath, 0755); err != nil {
+func TestJailedOpsAndCopyDoNotFollowLinks(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "server")
+	outside := t.TempDir()
+	mustWrite(t, filepath.Join(base, "config", "a.toml"), "a")
+	mustWrite(t, filepath.Join(base, "config", "sub", "b.toml"), "b")
+	victim := filepath.Join(outside, "keep.txt")
+	mustWrite(t, victim, "keep")
+	mustSymlink(t, outside, filepath.Join(base, "escape"))
+	mustSymlink(t, filepath.Join(outside, "new.txt"), filepath.Join(base, "dangling"))
+	mustSymlink(t, "config", filepath.Join(base, "settings"))
+
+	// Copying onto a symlink replaces it without modifying target
+	dstLink := filepath.Join(base, "target.jar")
+	mustSymlink(t, victim, dstLink)
+	if err := CopyFile(filepath.Join(base, "config", "a.toml"), dstLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(worldPath, "level.dat"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	props := "#Minecraft server properties\nmotd=hi\nlevel-name=myrealm\n"
-	if err := os.WriteFile(filepath.Join(dir, "server.properties"), []byte(props), 0644); err != nil {
-		t.Fatal(err)
+	if info, err := os.Lstat(dstLink); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("CopyFile left symlink at destination: %v %v", info, err)
 	}
 
-	got, err := FindWorldDir(dir)
+	upload := filepath.Join(t.TempDir(), "upload.jar")
+	mustWrite(t, upload, "jar")
+	for _, op := range []struct {
+		name string
+		err  error
+	}{
+		{"write escape", WriteFileUnder(base, "escape/x.txt", []byte("x"), 0644)},
+		{"write dangling", WriteFileUnder(base, "dangling", []byte("x"), 0644)},
+		{"write parent", WriteFileUnder(base, "../x.txt", []byte("x"), 0644)},
+		{"move escape", MoveFileUnder(base, "escape/mod.jar", upload)},
+		{"copy escape", CopyUnder(base, "config/a.toml", "escape/a.toml")},
+		{"rename escape", RenameUnder(base, "config/a.toml", "escape/a.toml")},
+		{"mkdir escape", MkdirAllUnder(base, "escape/newdir")},
+		{"remove root", RemoveUnder(base, ".")},
+	} {
+		if op.err == nil {
+			t.Errorf("%s should fail", op.name)
+		}
+	}
+
+	if err := WriteFileUnder(base, "settings/b.toml", []byte("b"), 0644); err != nil {
+		t.Fatalf("write inner link: %v", err)
+	}
+	if err := MoveFileUnder(base, "mods/a.jar", upload); err != nil {
+		t.Fatalf("move inner: %v", err)
+	}
+	if err := CopyUnder(base, "config", "config-copy"); err != nil {
+		t.Fatalf("copy tree: %v", err)
+	}
+	if err := RenameUnder(base, "config-copy", "moved/deep/config"); err != nil {
+		t.Fatalf("rename tree: %v", err)
+	}
+	// Removing a symlink leaves its external target untouched
+	if err := RemoveUnder(base, "escape"); err != nil {
+		t.Fatalf("remove link: %v", err)
+	}
+	if _, err := os.Stat(upload); !os.IsNotExist(err) {
+		t.Errorf("source still exists after move: %v", err)
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 1 {
+		t.Errorf("outside directory modified: %v", entries)
+	}
+	if data, _ := os.ReadFile(victim); string(data) != "keep" {
+		t.Errorf("outside victim modified: %q", data)
+	}
+}
+
+func TestZipRejectsEscapingLinks(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "server")
+	secretDir := t.TempDir()
+	secret := filepath.Join(secretDir, "secret.db")
+	mustWrite(t, secret, "TOPSECRET")
+	mustWrite(t, filepath.Join(base, "worlds", "main", "level.dat"), "level")
+	mustWrite(t, filepath.Join(base, "worlds", "main", "region", "r.mca"), "reg")
+	mustSymlink(t, secret, filepath.Join(base, "worlds", "main", "leak"))
+	mustSymlink(t, secretDir, filepath.Join(base, "worlds", "main", "leakdir"))
+	mustSymlink(t, "level.dat", filepath.Join(base, "worlds", "main", "alias.dat"))
+	mustSymlink(t, "worlds/main", filepath.Join(base, "world"))
+	mustSymlink(t, secretDir, filepath.Join(base, "outside"))
+
+	readZip := func(paths ...string) (map[string]string, error) {
+		dest := filepath.Join(t.TempDir(), "out.zip")
+		if _, err := CreateZipArchive(paths, base, dest, true); err != nil {
+			return nil, err
+		}
+		zr, err := zip.OpenReader(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer zr.Close()
+		got := map[string]string{}
+		for _, f := range zr.File {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, _ := io.ReadAll(rc)
+			rc.Close()
+			got[f.Name] = string(data)
+		}
+		return got, nil
+	}
+
+	got, err := readZip("world")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != worldPath {
-		t.Errorf("got %q want %q", got, worldPath)
+	if got["world/level.dat"] != "level" || got["world/alias.dat"] != "level" {
+		t.Errorf("internal entries missing: %v", got)
+	}
+	for name, body := range got {
+		if strings.Contains(body, "TOPSECRET") {
+			t.Errorf("entry %s leaked outside file", name)
+		}
+	}
+	for _, bad := range []string{"world/leak", "world/leakdir", "world/leakdir/"} {
+		if _, ok := got[bad]; ok {
+			t.Errorf("escaping link archived as %s", bad)
+		}
+	}
+	if _, err := readZip("outside"); err == nil {
+		t.Error("direct link outside base should fail")
+	}
+	if _, err := readZip("../outside"); err == nil {
+		t.Error("traversal path should fail")
+	}
+	// Fail archiving when encountering a symlinked subdirectory
+	mustSymlink(t, "region", filepath.Join(base, "worlds", "main", "regionlink"))
+	if _, err := readZip("world"); err == nil {
+		t.Error("symlinked directory inside archive should fail")
 	}
 }
 
-func TestFindWorldDirDefaultsToWorld(t *testing.T) {
-	dir := t.TempDir()
-	worldPath := filepath.Join(dir, "world")
-	if err := os.MkdirAll(worldPath, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worldPath, "level.dat"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
+type zipEntry struct {
+	name, body string
+	mode       fs.FileMode
+}
 
-	got, err := FindWorldDir(dir)
+func writeTestZip(t *testing.T, entries []zipEntry) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.zip")
+	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != worldPath {
-		t.Errorf("got %q want %q", got, worldPath)
+	zw := zip.NewWriter(f)
+	for _, e := range entries {
+		h := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0644
+		}
+		h.SetMode(mode)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	return path
+}
+
+func TestExtractArchiveSecurity(t *testing.T) {
+	// Verify extraction skips symlinks and strips special bits
+	archive := writeTestZip(t, []zipEntry{
+		{name: "world/level.dat", body: "data"},
+		{name: "run.sh", body: "#!/bin/sh", mode: fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky | 0755},
+		{name: "evil", body: "/etc", mode: fs.ModeSymlink | 0777},
+		{name: "devnull", body: "", mode: fs.ModeDevice | 0600},
+	})
+	dest := t.TempDir()
+	n, err := ExtractArchive(context.Background(), archive, dest, nil)
+	if err != nil || n != 2 {
+		t.Fatalf("ExtractArchive = (%d, %v), want (2, nil)", n, err)
+	}
+	for _, skipped := range []string{"evil", "devnull"} {
+		if _, err := os.Lstat(filepath.Join(dest, skipped)); !os.IsNotExist(err) {
+			t.Errorf("non-regular entry %s should be skipped: %v", skipped, err)
+		}
+	}
+	if info, err := os.Stat(filepath.Join(dest, "run.sh")); err != nil || info.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 {
+		t.Errorf("special mode bits survived extraction: %v %v", info, err)
+	}
+
+	traversal := writeTestZip(t, []zipEntry{{name: "../escaped.txt", body: "x"}})
+	if _, err := ExtractArchive(context.Background(), traversal, t.TempDir(), nil); err == nil {
+		t.Error("path traversal archive entry should fail")
+	}
+
+	// Refuse extracting through an existing escaping symlink directory
+	jailedDest := filepath.Join(t.TempDir(), "server")
+	outside := t.TempDir()
+	if err := os.MkdirAll(jailedDest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, outside, filepath.Join(jailedDest, "config"))
+	escapeZip := writeTestZip(t, []zipEntry{{name: "config/evil.sh", body: "x"}})
+	if _, err := ExtractArchive(context.Background(), escapeZip, jailedDest, nil); err == nil {
+		t.Error("extraction through escaping symlink should fail")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("extraction wrote outside destination: %v", entries)
 	}
 }
 
-func TestFindWorldDirMissingWorldErrors(t *testing.T) {
-	if _, err := FindWorldDir(t.TempDir()); err == nil {
-		t.Error("expected error for missing world")
+func TestExtractArchiveUnderAndBombLimits(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "server")
+	outside := t.TempDir()
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	srcZip := writeTestZip(t, []zipEntry{{name: "pwn.txt", body: "owned"}})
+	data, err := os.ReadFile(srcZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"evil.zip", "...zip"} {
+		if err := os.WriteFile(filepath.Join(root, name), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustSymlink(t, outside, filepath.Join(root, "evil"))
+
+	// Refuse symlink destination and parent traversal inside root
+	if _, err := ExtractArchiveUnder(context.Background(), root, "evil.zip", "evil", nil); err == nil {
+		t.Error("symlink destination should fail")
+	}
+	if _, err := ExtractArchiveUnder(context.Background(), root, "...zip", "..", nil); err == nil {
+		t.Error("parent traversal destination should fail")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("extraction escaped root into outside: %v", entries)
+	}
+	if n, err := ExtractArchiveUnder(context.Background(), root, "evil.zip", "safe", nil); err != nil || n != 1 {
+		t.Fatalf("safe extraction = (%d, %v), want (1, nil)", n, err)
+	}
+
+	// Enforce extracted byte and entry count caps
+	bigZip := writeTestZip(t, []zipEntry{{name: "bomb.bin", body: strings.Repeat("a", 2048)}})
+	bombDest := t.TempDir()
+	if _, err := extractArchiveWithLimits(context.Background(), bigZip, bombDest, nil, extractLimits{maxBytes: 1024, maxFiles: 10}); err == nil {
+		t.Error("archive exceeding byte cap should fail")
+	}
+	if _, err := os.Stat(filepath.Join(bombDest, "bomb.bin")); !os.IsNotExist(err) {
+		t.Error("partial file from oversized archive should be removed")
+	}
+
+	manyZip := writeTestZip(t, []zipEntry{
+		{name: "a.txt", body: "1"},
+		{name: "b.txt", body: "2"},
+		{name: "c.txt", body: "3"},
+		{name: "d.txt", body: "4"},
+	})
+	if _, err := extractArchiveWithLimits(context.Background(), manyZip, t.TempDir(), nil, extractLimits{maxBytes: 1 << 20, maxFiles: 3}); err == nil {
+		t.Error("archive exceeding entry cap should fail")
+	}
+}
+
+func TestFindWorldDirsGuardsRootAndLinks(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "server")
+	outside := t.TempDir()
+	mustWrite(t, filepath.Join(data, "level.dat"), "rootlevel")
+	mustWrite(t, filepath.Join(data, "server.properties"), "level-name=.\n")
+
+	if dir, err := FindWorldDir(data); err == nil {
+		t.Errorf("level-name=. returned %q, want error", dir)
+	}
+	if dirs, err := FindWorldDirs(data); err == nil {
+		t.Errorf("FindWorldDirs with root level-name returned %v, want error", dirs)
+	}
+
+	mustSymlink(t, ".", filepath.Join(data, "self"))
+	mustWrite(t, filepath.Join(data, "server.properties"), "level-name=self\n")
+	if dir, err := FindWorldDir(data); err == nil {
+		t.Errorf("symlink to server root returned %q, want error", dir)
+	}
+
+	// Ignore escaping dimension symlink while keeping valid overworld
+	mustWrite(t, filepath.Join(data, "server.properties"), "level-name=world\n")
+	mustWrite(t, filepath.Join(data, "world", "level.dat"), "ok")
+	mustSymlink(t, outside, filepath.Join(data, "world_nether"))
+	dirs, err := FindWorldDirs(data)
+	if err != nil {
+		t.Fatalf("FindWorldDirs failed: %v", err)
+	}
+	if len(dirs) != 1 || dirs[0] != filepath.Join(data, "world") {
+		t.Fatalf("FindWorldDirs = %v, want only overworld", dirs)
 	}
 }

@@ -18,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Serves the telemetry stream from each runtime supervisor
+// Handles bidirectional telemetry streams from server agents
 type AgentService struct {
 	store *storage.Store
 	hub   *metrics.Hub
@@ -29,7 +29,7 @@ func NewAgentService(store *storage.Store, hub *metrics.Hub, log *logger.Logger)
 	return &AgentService{store: store, hub: hub, log: log}
 }
 
-// Holds the long-lived bidirectional stream from one container
+// Runs the bidirectional session stream for one agent
 func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[agentv1.AgentMessage, agentv1.PanelMessage]) error {
 	server, err := s.authenticate(ctx, stream.RequestHeader().Get("Authorization"))
 	if err != nil {
@@ -48,14 +48,14 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 		return connect.NewError(connect.CodePermissionDenied, errors.New("hello server id does not match token"))
 	}
 
-	// Displacement cancels this context, ending both pump loops
+	// Cancel stream goroutines if a newer agent session connects
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	sess := s.hub.Attach(server.Id, server.DataPath, hello, cancel)
 	defer s.hub.Detach(server.Id, sess)
 
-	// Pumps panel-to-agent messages while the main loop consumes telemetry
+	// Forward outbound panel commands concurrently with incoming telemetry
 	sendErr := make(chan error, 1)
 	go func() {
 		for {
@@ -74,7 +74,7 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 		}
 	}()
 
-	// Receives on its own goroutine so cancellation is honored
+	// Read in a goroutine so context cancellation unblocks
 	recvMsg := make(chan *agentv1.AgentMessage)
 	recvErr := make(chan error, 1)
 	go func() {
@@ -120,7 +120,7 @@ func (s *AgentService) authenticate(ctx context.Context, authHeader string) (*v1
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("invalid agent token"))
 		}
-		// Store hiccup is retryable, not a bad token
+		// Return unavailable on database errors instead of invalid token
 		s.log.Error("agent: token lookup failed: %v", err)
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("token lookup failed, retry"))
 	}

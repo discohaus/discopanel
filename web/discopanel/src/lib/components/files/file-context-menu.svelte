@@ -62,7 +62,7 @@
 		onClose();
 	}
 
-	// Clamps position so menu stays on screen
+	// Keep context menu inside viewport bounds
 	let menuStyle = $derived.by(() => {
 		const maxX = typeof window !== 'undefined' ? window.innerWidth - 200 : x;
 		const maxY = typeof window !== 'undefined' ? window.innerHeight - 300 : y;

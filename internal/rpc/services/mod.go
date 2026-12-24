@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,10 +31,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Compile-time check that ModService implements the interface
 var _ discopanelv1connect.ModServiceHandler = (*ModService)(nil)
 
-// ModService implements the Mod service
+// Manages server mods and CurseForge display name lookups
 type ModService struct {
 	store         *storage.Store
 	docker        *docker.Client
@@ -50,16 +50,16 @@ type ModService struct {
 	cfRetryAt map[string]time.Time
 }
 
-// Failed sweeps wait this long before asking the api again
+// Retry cooldown after a failed CurseForge fingerprint sweep
 const cfSweepRetry = 10 * time.Minute
 
-// One jar queued for a fingerprint sweep
+// Jar file queued for CurseForge fingerprint lookup
 type cfSweepFile struct {
 	path string
 	size int64
 }
 
-// NewModService creates a new mod service
+// Creates a new mod service
 func NewModService(store *storage.Store, docker *docker.Client, cfg *config.Config, uploadManager *transfer.UploadManager, prov *provisioner.Provisioner, rec *metrics.Recorder, log *logger.Logger) *ModService {
 	return &ModService{
 		store:         store,
@@ -76,12 +76,12 @@ func NewModService(store *storage.Store, docker *docker.Client, cfg *config.Conf
 	}
 }
 
-// Stable mod id from server and file name
+// Derives a stable mod ID from server and filename
 func modEntryID(serverID, fileName string) string {
 	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(serverID+fileName)).String()
 }
 
-// Display name from a jar file name
+// Strips file extension to form a mod display name
 func modDisplayName(fileName string) string {
 	if ext := filepath.Ext(fileName); ext != "" {
 		return fileName[:len(fileName)-len(ext)]
@@ -89,7 +89,7 @@ func modDisplayName(fileName string) string {
 	return fileName
 }
 
-// Builds one mod entry with jar declared metadata
+// Builds a mod proto entry using jar metadata
 func modFromFile(serverID, dir, name string, enabled bool, info os.FileInfo) *v1.Mod {
 	mod := &v1.Mod{
 		Id:          modEntryID(serverID, name),
@@ -112,7 +112,7 @@ func modFromFile(serverID, dir, name string, enabled bool, info os.FileInfo) *v1
 	return mod
 }
 
-// Builds mod entries for every jar in one directory
+// Scans a directory and returns valid mod entries
 func scanModDir(serverID, dir string, loader v1.ModLoader, enabled bool) []*v1.Mod {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -132,7 +132,7 @@ func scanModDir(serverID, dir string, loader v1.ModLoader, enabled bool) []*v1.M
 	return mods
 }
 
-// Locates a mod by id across active and disabled dirs
+// Finds a mod file across enabled and disabled directories
 func findModFile(serverID, modsDir string, loader v1.ModLoader, modID string) (dir, name string, enabled bool, info os.FileInfo, ok bool) {
 	for _, scan := range []struct {
 		dir     string
@@ -162,20 +162,18 @@ func findModFile(serverID, modsDir string, loader v1.ModLoader, modID string) (d
 func (s *ModService) ListMods(ctx context.Context, req *connect.Request[v1.ListModsRequest]) (*connect.Response[v1.ListModsResponse], error) {
 	msg := req.Msg
 
-	// Get server to find data path and mod loader
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get the mods directory path
-	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
-	if modsDir == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this server type does not support mods"))
+	modsDir, err := serverModsDir(server)
+	if err != nil {
+		return nil, err
 	}
 
 	mods := scanModDir(msg.ServerId, modsDir, server.ModLoader, true)
-	// Enabled copy hides a disabled twin of the same name
+	// Hide disabled duplicate when an enabled copy exists
 	listed := make(map[string]bool, len(mods))
 	for _, m := range mods {
 		listed[m.FileName] = true
@@ -192,18 +190,18 @@ func (s *ModService) ListMods(ctx context.Context, req *connect.Request[v1.ListM
 	}), nil
 }
 
-// Cache key ties an identity verdict to one file state
+// Builds a cache key combining file path and size
 func cfNameKey(path string, size int64) string {
 	return fmt.Sprintf("%s|%d", path, size)
 }
 
-// Applies cached CurseForge names and sweeps unknown jars once
+// Applies cached CurseForge names and starts async sweep for unknowns
 func (s *ModService) applyCFNames(ctx context.Context, serverID, modsDir string, mods []*v1.Mod) {
 	apiKey := ""
 	if global, _, err := s.store.GetGlobalSettings(ctx); err == nil && global != nil && global.CfApiKey != nil {
 		apiKey = *global.CfApiKey
 	}
-	// Through the index the hub answers with its own key
+	// Central index provides its own CurseForge key
 	if apiKey == "" && !hub.IndexEnabled() {
 		return
 	}
@@ -227,7 +225,7 @@ func (s *ModService) applyCFNames(ctx context.Context, serverID, modsDir string,
 			unknown = append(unknown, m)
 		}
 	}
-	// A failed sweep parks the server until the retry time
+	// Skip sweep if already running or waiting on retry cooldown
 	blocked := s.cfSweeps[serverID] || time.Now().Before(s.cfRetryAt[serverID])
 	if len(unknown) > 0 && !blocked {
 		s.cfSweeps[serverID] = true
@@ -244,7 +242,7 @@ func (s *ModService) applyCFNames(ctx context.Context, serverID, modsDir string,
 	go s.sweepCFNames(serverID, apiKey, files)
 }
 
-// Fingerprints jars and records their CurseForge project names
+// Fingerprints mod jars and caches their CurseForge project names
 func (s *ModService) sweepCFNames(serverID, apiKey string, files []cfSweepFile) {
 	defer func() {
 		s.cfNamesMu.Lock()
@@ -255,7 +253,7 @@ func (s *ModService) sweepCFNames(serverID, apiKey string, files []cfSweepFile) 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	// Prints from a failed sweep are reused, jars stream once
+	// Reuse cached fingerprints from failed attempts to avoid re-reading jars
 	paths := make(map[uint32]string, len(files))
 	prints := make([]uint32, 0, len(files))
 	for _, f := range files {
@@ -311,14 +309,14 @@ func (s *ModService) sweepCFNames(serverID, apiKey string, files []cfSweepFile) 
 	s.cfNamesMu.Lock()
 	for _, key := range paths {
 		s.cfNames[key] = names[modByKey[key]]
-		// Named jars never sweep again so their prints go
+		// Drop cached fingerprint once project name is resolved
 		delete(s.cfPrints, key)
 	}
 	delete(s.cfRetryAt, serverID)
 	s.cfNamesMu.Unlock()
 }
 
-// Records an api failure so later lists skip the sweep
+// Records sweep failure cooldown so subsequent lists skip retrying
 func (s *ModService) deferCFSweep(serverID, stage string, err error) {
 	s.cfNamesMu.Lock()
 	s.cfRetryAt[serverID] = time.Now().Add(cfSweepRetry)
@@ -326,20 +324,18 @@ func (s *ModService) deferCFSweep(serverID, stage string, err error) {
 	s.log.Debug("CF %s sweep failed, retrying after %s: %v", stage, cfSweepRetry, err)
 }
 
-// GetMod gets a specific mod
+// Returns a single mod by server and mod ID
 func (s *ModService) GetMod(ctx context.Context, req *connect.Request[v1.GetModRequest]) (*connect.Response[v1.GetModResponse], error) {
 	msg := req.Msg
 
-	// Get server to validate and find mod
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get the mods directory path
-	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
-	if modsDir == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this server type does not support mods"))
+	modsDir, err := serverModsDir(server)
+	if err != nil {
+		return nil, err
 	}
 
 	dir, name, enabled, info, ok := findModFile(msg.ServerId, modsDir, server.ModLoader, msg.ModId)
@@ -352,29 +348,26 @@ func (s *ModService) GetMod(ctx context.Context, req *connect.Request[v1.GetModR
 	}), nil
 }
 
-// ImportUploadedMod imports a mod
+// Imports an uploaded mod jar into a server
 func (s *ModService) ImportUploadedMod(ctx context.Context, req *connect.Request[v1.ImportUploadedModRequest]) (*connect.Response[v1.ImportUploadedModResponse], error) {
 	msg := req.Msg
 
-	// Validate upload session
 	if msg.UploadSessionId == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("upload_session_id is required"))
 	}
 
-	// Get server to find data path and mod loader
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get temp file path and original filename from upload manager
 	tempPath, originalFilename, err := s.uploadManager.GetTempPath(msg.UploadSessionId)
 	if err != nil {
 		s.log.Error("Failed to get upload session: %v", err)
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("upload session not found or not completed"))
 	}
 
-	// Upload wins over enabled jars declaring the same mod id
+	// Uploaded jar supersedes existing enabled jars with same mod ID
 	mod, superseded, err := s.placeMod(ctx, server, tempPath, originalFilename, true, metrics.Attrs{"file": originalFilename})
 	if err != nil {
 		return nil, err
@@ -388,7 +381,7 @@ func (s *ModService) ImportUploadedMod(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-// Installs a mod sourced by id through the indexers
+// Downloads and installs a mod by ID from indexers
 func (s *ModService) InstallMod(ctx context.Context, req *connect.Request[v1.InstallModRequest]) (*connect.Response[v1.InstallModResponse], error) {
 	msg := req.Msg
 	if msg.ModId == "" {
@@ -413,7 +406,7 @@ func (s *ModService) InstallMod(ctx context.Context, req *connect.Request[v1.Ins
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("no indexer could source %s: %w", msg.ModId, err))
 	}
-	// Newest copy stays enabled, the fresh jar breaks ties
+	// Keep newest version enabled and let new jar break ties
 	mod, superseded, err := s.placeMod(ctx, server, path, filepath.Base(path), false, metrics.Attrs{"file": filepath.Base(path), "mod_id": msg.ModId})
 	if err != nil {
 		return nil, err
@@ -421,28 +414,29 @@ func (s *ModService) InstallMod(ctx context.Context, req *connect.Request[v1.Ins
 	return connect.NewResponse(&v1.InstallModResponse{Mod: mod, Superseded: superseded}), nil
 }
 
-// Places a jar in the mods dir with full bookkeeping
+// Moves a mod jar into place and updates conflict state
 func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, name string, keptWins bool, attrs metrics.Attrs) (*v1.Mod, []string, error) {
+	// Reject uploaded filenames containing path separators or control chars
+	if !isPlainFileName(name) {
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("mod file name must be a plain file name"))
+	}
 	if !minecraft.IsValidModFile(name, server.ModLoader) {
 		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid file type for this mod loader"))
 	}
-	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
-	if modsDir == "" {
-		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this server type does not support mods"))
+	modsDir, err := serverModsDir(server)
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := os.MkdirAll(modsDir, 0755); err != nil {
-		s.log.Error("Failed to create mods directory: %v", err)
-		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to create mods directory"))
+	modRel, err := filepath.Rel(server.DataPath, filepath.Join(modsDir, name))
+	if err != nil {
+		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to save mod"))
 	}
-	modPath := filepath.Join(modsDir, name)
-	if err := os.Rename(srcPath, modPath); err != nil {
-		if err := files.CopyFile(srcPath, modPath); err != nil {
-			s.log.Error("Failed to move mod file: %v", err)
-			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to save mod"))
-		}
-		os.Remove(srcPath)
+	// Move jar safely within the server data directory
+	if err := files.MoveFileUnder(server.DataPath, modRel, srcPath); err != nil {
+		s.log.Error("Failed to move mod file: %v", err)
+		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to save mod"))
 	}
-	// Fresh jar replaces a disabled twin of the same name
+	// Remove any disabled duplicate with the same filename
 	if err := os.Remove(filepath.Join(modsDir+"_disabled", name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.log.Error("Failed to remove disabled copy of %s: %v", name, err)
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("mod installed but its disabled copy could not be removed"))
@@ -454,7 +448,7 @@ func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, n
 		s.log.Error("Failed to disable superseded mod: %v", err)
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("mod installed but %v", err))
 	}
-	// An outranked fresh jar lands disabled with a choice row
+	// Reflect disabled state when newly installed jar was superseded
 	dir, enabled := modsDir, true
 	if slices.Contains(superseded, name) {
 		dir, enabled = modsDir+"_disabled", false
@@ -466,7 +460,7 @@ func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, n
 	}
 	mod := modFromFile(server.Id, dir, name, enabled, info)
 	if enabled {
-		// Fresh enabled jar clears any stored toggle for the name
+		// Clear stored toggle override for newly enabled jar
 		if err := s.store.DeleteMod(ctx, mod.Id); err != nil {
 			s.log.Error("Failed to clear mod row: %v", err)
 		}
@@ -474,7 +468,7 @@ func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, n
 	return mod, superseded, nil
 }
 
-// Disables jars the fresh jar outranks, choices outlive reinstalls
+// Disables older duplicate jars and persists disabled choices
 func (s *ModService) disableSupersededMods(ctx context.Context, server *v1.Server, modsDir, fileName string, keptWins bool) ([]string, error) {
 	metas := minecraft.ScanModsDir(modsDir)
 	dialects := minecraft.ResolveDialects(server.ModLoader, server.DataPath, modsDir)
@@ -485,7 +479,7 @@ func (s *ModService) disableSupersededMods(ctx context.Context, server *v1.Serve
 	}
 	disabled := make([]string, 0, len(losers))
 	for _, name := range slices.Sorted(maps.Keys(losers)) {
-		// Only pairs involving the fresh jar belong to this install
+		// Only disable conflicts involving the newly installed jar
 		if name != fileName && losers[name] != fileName {
 			continue
 		}
@@ -508,19 +502,18 @@ func (s *ModService) disableSupersededMods(ctx context.Context, server *v1.Serve
 	return disabled, nil
 }
 
-// UpdateMod updates a mod
+// Enables or disables a mod on a server
 func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.UpdateModRequest]) (*connect.Response[v1.UpdateModResponse], error) {
 	msg := req.Msg
 
-	// Get server to find mod path
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
-	if modsDir == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this server type does not support mods"))
+	modsDir, err := serverModsDir(server)
+	if err != nil {
+		return nil, err
 	}
 
 	disabledDir := modsDir + "_disabled"
@@ -530,12 +523,10 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("mod not found"))
 	}
 
-	// Handle enabling/disabling
 	finalEnabled := currentlyEnabled
 	toggled := msg.Enabled != nil && *msg.Enabled != currentlyEnabled
 	if toggled {
 		if *msg.Enabled {
-			// Move from disabled to mods directory
 			oldPath := filepath.Join(disabledDir, modFileName)
 			newPath := filepath.Join(modsDir, modFileName)
 			if err := os.Rename(oldPath, newPath); err != nil {
@@ -545,7 +536,6 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 			finalEnabled = true
 			s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_ENABLE, metrics.Attrs{"file": modFileName}, "enabled mod %s", modFileName)
 		} else {
-			// Move from mods to disabled directory
 			os.MkdirAll(disabledDir, 0755)
 			oldPath := filepath.Join(modsDir, modFileName)
 			newPath := filepath.Join(disabledDir, modFileName)
@@ -558,7 +548,6 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 		}
 	}
 
-	// Build response from the post move location
 	finalDir := modsDir
 	if !finalEnabled {
 		finalDir = disabledDir
@@ -566,7 +555,7 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 	mod := modFromFile(msg.ServerId, finalDir, modFileName, finalEnabled, modInfo)
 	mod.UpdatedAt = timestamppb.Now()
 
-	// Row stores the choice, automated passes obey it
+	// Persist manual toggle so automated syncs respect user choice
 	if toggled {
 		if err := s.store.SaveModChoice(ctx, mod); err != nil {
 			s.log.Error("Failed to save mod choice for %s: %v", modFileName, err)
@@ -577,19 +566,18 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 	return connect.NewResponse(&v1.UpdateModResponse{Mod: mod}), nil
 }
 
-// DeleteMod deletes a mod
+// Deletes a mod jar and its saved toggle record
 func (s *ModService) DeleteMod(ctx context.Context, req *connect.Request[v1.DeleteModRequest]) (*connect.Response[v1.DeleteModResponse], error) {
 	msg := req.Msg
 
-	// Get server to find file path
 	server, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
-	if modsDir == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this server type does not support mods"))
+	modsDir, err := serverModsDir(server)
+	if err != nil {
+		return nil, err
 	}
 
 	dir, deletedName, _, _, found := findModFile(msg.ServerId, modsDir, server.ModLoader, msg.ModId)
@@ -600,7 +588,7 @@ func (s *ModService) DeleteMod(ctx context.Context, req *connect.Request[v1.Dele
 		s.log.Error("Failed to delete mod file: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to delete mod file"))
 	}
-	// Choice row goes with the file
+	// Delete persisted toggle record alongside the file
 	if err := s.store.DeleteMod(ctx, msg.ModId); err != nil {
 		s.log.Error("Failed to delete mod row: %v", err)
 	}
@@ -609,4 +597,38 @@ func (s *ModService) DeleteMod(ctx context.Context, req *connect.Request[v1.Dele
 	return connect.NewResponse(&v1.DeleteModResponse{
 		Message: "Mod deleted successfully",
 	}), nil
+}
+
+// Resolves server mods dir and rejects escaping symlinks
+func serverModsDir(server *v1.Server) (string, error) {
+	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
+	if modsDir == "" {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("this server type does not support mods"))
+	}
+	for _, dir := range []string{modsDir, modsDir + "_disabled"} {
+		rel, err := filepath.Rel(server.DataPath, dir)
+		if err == nil {
+			_, err = files.ResolveUnder(server.DataPath, rel)
+		}
+		if err != nil {
+			return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("mods folder leaves the server directory through a link"))
+		}
+	}
+	return modsDir, nil
+}
+
+// Reports whether name is a safe plain filename
+func isPlainFileName(name string) bool {
+	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/\\") {
+		return false
+	}
+	if name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }

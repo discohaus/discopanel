@@ -1,6 +1,6 @@
-// Deterministic banded column layout keeps poll rebuilds stable
+// Deterministic column layout for network topology graphs
 
-// Minimal shape zone math needs from any node
+// Node fields required for zone bounds calculation
 export interface ZoneItem {
 	id: string;
 	column: number;
@@ -19,7 +19,7 @@ export interface LayoutEdge {
 	target: string;
 }
 
-// Columns are internet router listeners services backends
+// Column order is internet, router, listeners, services, backends
 export const COLUMN_X = [20, 332, 644, 956, 1300];
 export const COLUMN_W = [224, 224, 224, 256, 240];
 const NODE_GAP = 18;
@@ -28,7 +28,7 @@ const INDENT_X = 28;
 const ZONE_PAD = 20;
 const ZONE_HEADER = 44;
 
-// Positions nodes into columns split by band
+// Compute x/y positions for nodes grouped by band
 export function layoutColumns(
 	items: LayoutItem[],
 	edges: LayoutEdge[]
@@ -46,7 +46,7 @@ export function layoutColumns(
 	const xFor = (item: LayoutItem): number =>
 		(COLUMN_X[item.column] ?? item.column * 270) + (item.indent ? INDENT_X : 0);
 
-	// Mean center of placed neighbors on one side
+	// Average vertical center of placed neighbor nodes
 	const meanCenter = (id: string, incoming: boolean): number | null => {
 		let sum = 0;
 		let count = 0;
@@ -62,7 +62,7 @@ export function layoutColumns(
 		return count === 0 ? null : sum / count;
 	};
 
-	// Stacks a list, pulling each node level with its neighbors
+	// Stack nodes vertically while aligning toward neighbor centers
 	const place = (
 		list: LayoutItem[],
 		startY: number,
@@ -80,7 +80,7 @@ export function layoutColumns(
 
 	const alignToSources = (item: LayoutItem) => meanCenter(item.id, true);
 
-	// First band places left to right so edges never cross
+	// Place top-band columns left to right to reduce crossings
 	const bandHeights = new Map<number, number>();
 	for (const column of [...byColumn.keys()].sort((a, b) => a - b)) {
 		if (column === 4) continue;
@@ -96,7 +96,7 @@ export function layoutColumns(
 		bandHeights.set(column, place(bandZero, 0, alignToSources));
 	}
 
-	// Backends order by grouped barycenter of their sources
+	// Group backend nodes by average upstream neighbor position
 	interface Group {
 		key: string;
 		members: LayoutItem[];
@@ -114,7 +114,7 @@ export function layoutColumns(
 			g.band = Math.min(g.band, item.band);
 			byGroup.set(key, g);
 		}
-		// Group center follows every feeder of its members
+		// Compute average upstream center across all group members
 		for (const group of byGroup.values()) {
 			const centers = group.members
 				.map((m) => meanCenter(m.id, true))
@@ -138,7 +138,7 @@ export function layoutColumns(
 			group.members.sort(
 				(a, b) => Number(a.indent ?? false) - Number(b.indent ?? false) || a.order - b.order
 			);
-			// Whole group rides level with what feeds it
+			// Align stacked backend group with its upstream average
 			const block =
 				group.members.reduce((sum, m) => sum + m.height, 0) + NODE_GAP * (group.members.length - 1);
 			let top = group.mean === Number.MAX_VALUE ? y : Math.max(y, group.mean - block / 2);
@@ -151,7 +151,7 @@ export function layoutColumns(
 		if (!done) bandHeights.set(4, Math.max(0, y - NODE_GAP));
 	}
 
-	// Trunk nodes center against everything they feed
+	// Center internet and router nodes against downstream columns
 	for (const column of [1, 0]) {
 		const list = (byColumn.get(column) ?? []).filter((i) => i.band === 0);
 		if (list.length === 0) continue;
@@ -161,7 +161,7 @@ export function layoutColumns(
 		);
 	}
 
-	// Second band starts below the tallest first band
+	// Place lower band below tallest top-band column
 	const bandZeroMax = Math.max(0, ...bandHeights.values());
 	for (const column of [...byColumn.keys()].sort((a, b) => a - b)) {
 		if (column === 4) continue;
@@ -169,7 +169,7 @@ export function layoutColumns(
 		if (bandOne.length > 0) place(bandOne, bandZeroMax + BAND_GAP, alignToSources);
 	}
 
-	// Lower band backends shift under the same divider
+	// Offset lower-band backend groups below top band
 	let shift = 0;
 	for (const group of groups) {
 		if (group.band === 0) continue;
@@ -193,7 +193,7 @@ export interface ZoneRect {
 	height: number;
 }
 
-// Bounds one zone band around its member columns
+// Compute bounding rectangle for a zone column group
 export function zoneRect(
 	columns: number[],
 	items: ZoneItem[],
@@ -213,7 +213,7 @@ export function zoneRect(
 		maxX = Math.max(maxX, pos.x + (COLUMN_W[item.column] ?? 224));
 	}
 	if (!found) {
-		// Empty zones still draw at their column slot
+		// Use default column width when zone has no nodes
 		const col = columns[0];
 		minX = COLUMN_X[col] ?? 0;
 		maxX = minX + (COLUMN_W[col] ?? 224);
@@ -226,7 +226,7 @@ export function zoneRect(
 	};
 }
 
-// Shared vertical extent across every zone band
+// Compute shared vertical bounds across all zones
 export function contentBounds(
 	items: ZoneItem[],
 	positions: Map<string, { x: number; y: number }>

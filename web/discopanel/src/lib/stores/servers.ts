@@ -5,7 +5,7 @@ import { rpcClient, silentCallOptions } from '$lib/api/rpc-client';
 import { create } from '@bufbuild/protobuf';
 import { ListServersRequestSchema } from '$lib/proto/discopanel/v1/server_pb';
 
-// Pages that need docker-level stats hold a claim while mounted
+// Reference count of mounted views needing Docker stats
 let fullStatsClaims = 0;
 
 export function claimFullStats(): () => void {
@@ -22,7 +22,7 @@ export function claimFullStats(): () => void {
 function createServersStore() {
 	const { subscribe, set, update } = writable<Server[]>([]);
 
-	// Guards against stale responses landing after newer ones
+	// Drop out-of-order responses from older fetches
 	let fetchSeq = 0;
 	let appliedSeq = 0;
 
@@ -71,11 +71,11 @@ function getTimestampMs(ts: { seconds: bigint } | undefined): number {
 	return Number(ts.seconds) * 1000;
 }
 
-// Pins newest first, then players, then running, then idle
+// Pins newest server then sorts by status and activity
 export function sortServersByActivity(servers: Server[]): Server[] {
 	if (servers.length <= 1) return servers;
 
-	// Find the most recently created or updated server to pin
+	// Pin the most recently created or updated server
 	let pinnedIdx = 0;
 	let pinnedTime = 0;
 	for (let i = 0; i < servers.length; i++) {
@@ -94,18 +94,16 @@ export function sortServersByActivity(servers: Server[]): Server[] {
 	rest.sort((a, b) => {
 		const aRunning = a.status === ServerStatus.RUNNING ? 1 : 0;
 		const bRunning = b.status === ServerStatus.RUNNING ? 1 : 0;
-		// Running servers first
 		if (aRunning !== bRunning) return bRunning - aRunning;
 
-		// Both running: sort by players online desc
+		// Sort running servers by player count then start time
 		if (aRunning && bRunning) {
 			const playerDiff = (b.playersOnline || 0) - (a.playersOnline || 0);
 			if (playerDiff !== 0) return playerDiff;
-			// Tiebreak by lastStarted (most recent first)
 			return getTimestampMs(b.lastStarted) - getTimestampMs(a.lastStarted);
 		}
 
-		// Both not running: sort by updatedAt desc
+		// Sort stopped servers by last updated time
 		return getTimestampMs(b.updatedAt) - getTimestampMs(a.updatedAt);
 	});
 

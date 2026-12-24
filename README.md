@@ -86,6 +86,10 @@ services:
     container_name: discopanel
     restart: unless-stopped
 
+    # SELinux hosts (Fedora/RHEL/CentOS/Rocky): uncomment so the panel can use the Docker socket
+    # security_opt:
+    #   - label=disable
+
     # Option 1 (RECOMENDED FOR SIMPLICITY): Use host network mode
     network_mode: host
 
@@ -102,7 +106,9 @@ services:
 
     volumes:
       # Docker socket for managing containers
-      # NOTE FOR FEDORA/RHEL/CENTOS/ETC.: SE Linux requires :z to be added as a suffix to volume mounts. EX: - /var/run/docker.sock:/var/run/docker.sock:z
+      # NOTE FOR FEDORA/RHEL/CENTOS/ROCKY (SELinux enforcing): add :z to the data volume mounts below,
+      # and uncomment `security_opt` at the top of this service. Relabelling the socket with :z is not enough,
+      # SELinux still blocks the container from talking to the daemon ("permission denied").
       - /var/run/docker.sock:/var/run/docker.sock
   
       # IMPORTANT: This is where your server(s) data will be stored on the host.
@@ -176,7 +182,7 @@ services:
 ### Security
 - Enabled by default - local accounts with an admin created on first visit
 - Built-in user authentication system with role-based access
-- Admin, Editor, and Viewer roles
+- Admin and user roles out of the box, plus custom roles scoped down to single servers
 - Recovery key system (because passwords get forgotten)
 - Session management and JWT tokens
 
@@ -203,8 +209,8 @@ DiscoPanel uses a `config.yaml` file. Here's what matters:
 
 ```yaml
 storage:
-  data_dir: "./data/servers"
-  backup_dir: "./data/backups"
+  data_dir: "./data"        # moving this does not move database.path (./data/discopanel.db)
+  backup_dir: "./backups"
 
 proxy:
   enabled: true
@@ -224,17 +230,22 @@ proxy:
 DiscoPanel has a full REST API if you're into that sort of thing:
 
 ```bash
+# Mint an API token on your Profile page first
+
 # List servers
 curl -X POST http://localhost:8080/discopanel.v1.ServerService/ListServers \
+  -H "Authorization: Bearer <api-token>" \
   -H "Content-Type: application/json" -d '{}'
 
 # Create a server
 curl -X POST http://localhost:8080/discopanel.v1.ServerService/CreateServer \
+  -H "Authorization: Bearer <api-token>" \
   -H "Content-Type: application/json" \
-  -d '{"name":"My Server","mc_version":"1.20.1","mod_loader":"vanilla"}'
+  -d '{"name":"My Server","mc_version":"1.20.1","mod_loader":"MOD_LOADER_VANILLA","port":25566}'
 
 # Start a server
 curl -X POST http://localhost:8080/discopanel.v1.ServerService/StartServer \
+  -H "Authorization: Bearer <api-token>" \
   -H "Content-Type: application/json" -d '{"id":"<server-id>"}'
 ```
 

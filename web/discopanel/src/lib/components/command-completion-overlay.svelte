@@ -50,7 +50,7 @@
 					<span class="truncate font-mono">{token.text}</span>
 					{#if isPlayerToken(token)}
 						<img
-							src="https://mc-heads.net/avatar/{token.text}"
+							src="https://mc-heads.net/avatar/{encodeURIComponent(token.text)}"
 							alt={token.text}
 							class="size-4 shrink-0 rounded-sm border border-terminal-foreground/10"
 							loading="lazy"

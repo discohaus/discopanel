@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,10 +18,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Create-time config fingerprint, compared at start to trigger recreate
+// Container config hash compared on start to detect drift
 const LabelConfigHash = "discopanel.config.hash"
 
-// Fingerprints create-time server inputs, excludes image which drifts separately
+// Hashes server container config excluding image changes
 func (c *Client) DesiredConfigHash(server *v1.Server, serverConfig *v1.ServerProperties) string {
 	h := sha256.New()
 	w := func(parts ...string) {
@@ -29,7 +31,7 @@ func (c *Client) DesiredConfigHash(server *v1.Server, serverConfig *v1.ServerPro
 		}
 	}
 
-	// V3 added extra-port proxy flag which changes host binds
+	// V3 includes extra port proxy flags
 	w("v3")
 	for _, e := range buildEnvFromConfig(serverConfig) {
 		w("env", e)
@@ -44,11 +46,13 @@ func (c *Client) DesiredConfigHash(server *v1.Server, serverConfig *v1.ServerPro
 	w("data", TranslateToHostPath(server.DataPath))
 	w("memory", strconv.Itoa(int(server.Memory)))
 	w("dns", c.config.DNS)
-	logDriver := c.config.LogDriver
-	if logDriver == "" {
-		logDriver = "local"
+	w("logdriver", c.DefaultLogDriver())
+	for _, k := range slices.Sorted(maps.Keys(c.config.Labels)) {
+		if strings.HasPrefix(k, "discopanel.") {
+			continue
+		}
+		w("label", k, c.config.Labels[k])
 	}
-	w("logdriver", logDriver)
 
 	if server.DockerOverrides != nil {
 		if raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(server.DockerOverrides); err == nil {
@@ -60,15 +64,15 @@ func (c *Client) DesiredConfigHash(server *v1.Server, serverConfig *v1.ServerPro
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-// Returns creation-time config hash, empty if predating the label
+// Reads stored config hash label from container
 func (c *Client) ContainerConfigHash(ctx context.Context, containerID string) (string, error) {
 	return c.containerLabel(ctx, containerID, LabelConfigHash)
 }
 
-// Create-time module fingerprint, compared to trigger recreate
+// Module container config hash label
 const LabelModuleConfigHash = "discopanel.module.confighash"
 
-// V1 fingerprints module create inputs, rotating token env excluded
+// Hashes module container config excluding rotating API tokens
 func (c *Client) DesiredModuleConfigHash(module *v1.Module, template *v1.ModuleTemplate, server *v1.Server, serverConfig *v1.ServerProperties, cfg *config.Config, siblings map[string]*v1.Module) string {
 	h := sha256.New()
 	w := func(parts ...string) {
@@ -106,7 +110,7 @@ func (c *Client) DesiredModuleConfigHash(module *v1.Module, template *v1.ModuleT
 	for _, v := range vols {
 		w("vol", v.Type, v.Source, v.Target, strconv.FormatBool(v.ReadOnly))
 	}
-	// Cert mount drift must also trigger recreate
+	// Include cert mounts so cert changes recreate container
 	if template.CertMountPath != "" && module.CertPem != "" && module.KeyPem != "" {
 		w("cert", template.CertMountPath, module.CertPem, module.KeyPem)
 	}
@@ -124,17 +128,20 @@ func (c *Client) DesiredModuleConfigHash(module *v1.Module, template *v1.ModuleT
 	}
 	logDriver := module.LogDriver
 	if logDriver == "" {
-		logDriver = cfg.Docker.LogDriver
-	}
-	if logDriver == "" {
-		logDriver = "local"
+		logDriver = c.DefaultLogDriver()
 	}
 	w("logdriver", logDriver)
+	for _, k := range slices.Sorted(maps.Keys(c.config.Labels)) {
+		if strings.HasPrefix(k, "discopanel.") {
+			continue
+		}
+		w("label", k, c.config.Labels[k])
+	}
 
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-// Returns a module container's create-time hash label
+// Reads stored module config hash label from container
 func (c *Client) ModuleContainerConfigHash(ctx context.Context, containerID string) (string, error) {
 	return c.containerLabel(ctx, containerID, LabelModuleConfigHash)
 }

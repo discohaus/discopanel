@@ -6,27 +6,27 @@ import (
 	"github.com/discohaus/discopanel/pkg/hub"
 )
 
-// Heartbeat cadence
+// Heartbeat timing and retry constants
 const (
-	// Wait after startup before the first heartbeat
+	// Initial delay after startup before first heartbeat
 	FirstDelay = time.Minute
-	// Interval when the hub names none
+	// Default interval when hub omits next_in_seconds
 	DefaultInterval = time.Hour
-	// Bounds on the interval the hub names
+	// Min and max bounds for hub-requested intervals
 	MinInterval = time.Minute
 	MaxInterval = 24 * time.Hour
-	// Retry schedule after a failure
+	// Exponential backoff bounds after failed heartbeats
 	BackoffStart = time.Minute
 	BackoffCap   = time.Hour
-	// Wait after the hub reports telemetry paused
+	// Wait duration when hub reports telemetry paused
 	PausedDelay = time.Hour
-	// One heartbeat's budget, gathering facts included
+	// Timeout for collecting facts and sending one heartbeat
 	beatTimeout = 30 * time.Second
-	// Failure warnings are logged at most this often
+	// Minimum interval between repeated failure warning logs
 	warnEvery = 10 * time.Minute
 )
 
-// Delay until the next heartbeat after a success, from the hub's answer
+// Computes clamped delay until next heartbeat from hub response
 func NextDelay(resp *hub.HeartbeatResponse) time.Duration {
 	if resp == nil || resp.NextInSeconds <= 0 {
 		return DefaultInterval
@@ -35,7 +35,7 @@ func NextDelay(resp *hub.HeartbeatResponse) time.Duration {
 	return min(max(d, MinInterval), MaxInterval)
 }
 
-// Exponential delay for the nth consecutive failure, capped
+// Returns capped exponential backoff for consecutive failures
 func Backoff(failures int) time.Duration {
 	if failures < 1 {
 		failures = 1
@@ -47,8 +47,7 @@ func Backoff(failures int) time.Duration {
 	return min(d, BackoffCap)
 }
 
-// Delay until the next attempt after the nth consecutive failure
-// A paused hub waits an hour, a rate limit honours Retry-After
+// Computes retry delay honoring hub pause and Retry-After headers
 func RetryDelay(failures int, err error) time.Duration {
 	if he := hub.AsError(err); he != nil {
 		if he.Paused() {

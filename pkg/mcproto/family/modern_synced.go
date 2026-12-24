@@ -2,13 +2,13 @@ package family
 
 import "github.com/discohaus/discopanel/pkg/mcproto/mcdata"
 
-// One synced registry in vanilla wire order
+// Synced registry entries in vanilla wire order
 type syncedRegistry struct {
 	Name    string
 	Entries []string
 }
 
-// Synced set for one protocol with generated tables
+// Returns synced registries for a protocol from mcdata
 func syncedRegistrySet(protocol int32) ([]syncedRegistry, bool) {
 	p := mcdata.Lookup(protocol)
 	if p == nil {
@@ -21,7 +21,7 @@ func syncedRegistrySet(protocol int32) ([]syncedRegistry, bool) {
 	return out, true
 }
 
-// Wire id of one entry inside one synced registry
+// Looks up an entry ID within a synced registry
 func syncedEntryID(protocol int32, registry, entry string) (int32, bool) {
 	p := mcdata.Lookup(protocol)
 	if p == nil {
@@ -30,7 +30,7 @@ func syncedEntryID(protocol int32, registry, entry string) (int32, bool) {
 	return p.EntryID(registry, entry)
 }
 
-// Tag payload one protocol requires to load
+// Returns required registry tags for a protocol
 func syncedTagSet(protocol int32) []mcdata.TagRegistry {
 	p := mcdata.Lookup(protocol)
 	if p == nil {
@@ -39,7 +39,7 @@ func syncedTagSet(protocol int32) []mcdata.TagRegistry {
 	return p.Tags
 }
 
-// Baked biome cell id for one protocol
+// Returns plains biome registry ID for a protocol
 func plainsBiomeID(protocol int32) int32 {
 	if id, ok := syncedEntryID(protocol, "minecraft:worldgen/biome", "plains"); ok {
 		return id

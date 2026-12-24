@@ -14,6 +14,7 @@
 	import { PropertiesForm, categorySlug } from '$lib/components/properties/properties-form.svelte';
 	import { EmptyState } from '$lib/components/app';
 	import { copyToClipboard } from '$lib/utils/clipboard';
+	import { guardUnsavedChanges } from '$lib/utils/unsaved-guard.svelte';
 
 	interface Props {
 		server: Server;
@@ -23,6 +24,7 @@
 	let { server, onUpdate }: Props = $props();
 
 	const form = new PropertiesForm(true);
+	guardUnsavedChanges(() => form.dirty);
 
 	let loading = $state(true);
 	let saving = $state(false);
@@ -35,7 +37,7 @@
 	let stopped = $derived(server.status === ServerStatus.STOPPED);
 	let searching = $derived(searchQuery.trim().length > 0);
 
-	// Reload from scratch when viewing a different server
+	// Reload properties when server changes
 	let previousServerId = $state(server.id);
 	$effect(() => {
 		if (server.id !== previousServerId) {
@@ -103,7 +105,7 @@
 		);
 	}
 
-	// Search flattens across categories, otherwise show the active one
+	// Flatten all categories during search
 	let visibleGroups = $derived.by(() => {
 		if (searching) {
 			const q = searchQuery.trim().toLowerCase();

@@ -12,41 +12,41 @@ import (
 	"github.com/discohaus/discopanel/pkg/hub"
 )
 
-// Pseudo indexer name for uploaded modpack archives
+// Synthetic indexer name for manually uploaded modpack archives
 const ManualIndexer = "manual"
 
-// Interface for modpack indexing services
+// Contract for modpack search and file indexers
 type ModpackIndexer interface {
-	// Searches for modpacks, fills modpacks and total only
+	// Searches modpacks and returns summary entries with total count
 	SearchModpacks(ctx context.Context, query string, gameVersion string, modLoader string, offset, limit int) (*v1.SearchModpacksResponse, error)
 
-	// Retrieves detailed info for one modpack
+	// Fetches full metadata for a single modpack
 	GetModpack(ctx context.Context, modpackID string) (*v1.IndexedModpack, error)
 
-	// Retrieves available files, empty filters mean all
+	// Lists modpack files matching optional version and loader filters
 	GetModpackFiles(ctx context.Context, modpackID string, gameVersion string, modLoader string) ([]*v1.IndexedModpackFile, error)
 
-	// Name of this indexer, e.g. fuego or modrinth
+	// Returns the unique registered name of this indexer
 	GetIndexerName() string
 }
 
-// Asks an indexer for jars providing one mod id
+// Query parameters for locating jars providing a mod ID
 type ModQuery struct {
 	ModID     string
 	McVersion string
-	Loaders   []string // Loader facets the server can load
+	Loaders   []string // Compatible mod loaders
 }
 
-// One downloadable jar, callers verify it declares the id
+// Candidate mod jar for callers to verify
 type ModCandidate struct {
-	Origin   string // Human label naming the source project
+	Origin   string // Display label for the source project
 	FileName string
 	URL      string
-	HashAlgo string // Hash name, empty skips verification
+	HashAlgo string // Hash algorithm name or empty to skip verification
 	HashSum  string
 }
 
-// Optional capability sourcing single mod jars by id
+// Optional interface for finding individual mod jars by ID
 type ModSourcer interface {
 	SourceMod(ctx context.Context, q ModQuery) ([]ModCandidate, error)
 }
@@ -54,35 +54,35 @@ type ModSourcer interface {
 // Creates a ModpackIndexer from an API key and user agent
 type IndexerFactory func(apiKey string, userAgent string) ModpackIndexer
 
-// Registration facts one indexer declares about itself
+// Metadata registered for a modpack indexer
 type IndexerInfo struct {
 	Name                 string
 	CredentialProperty   string               // Property key holding this indexer's API key
 	ForceIncludeProperty string               // Property key holding protected file patterns
-	PackSource           optionsv1.PackSource // Platform this indexer serves
-	RequestsPerSec       float64              // Request pacing, zero uses the default
+	PackSource           optionsv1.PackSource // Modpack platform served by this indexer
+	RequestsPerSec       float64              // Requests per second (zero uses default)
 	RequestBurst         int
 }
 
-// Tunes registration metadata for one indexer
+// Option configuring registered indexer metadata
 type IndexerOption func(*IndexerInfo)
 
-// Declares the property key holding the API key
+// Sets the property key storing this indexer's API key
 func WithCredentialProperty(key string) IndexerOption {
 	return func(i *IndexerInfo) { i.CredentialProperty = key }
 }
 
-// Declares the property key holding force include patterns
+// Sets the property key for force-include file patterns
 func WithForceIncludeProperty(key string) IndexerOption {
 	return func(i *IndexerInfo) { i.ForceIncludeProperty = key }
 }
 
-// Declares the modpack platform this indexer serves
+// Sets the modpack platform served by this indexer
 func WithPackSource(source optionsv1.PackSource) IndexerOption {
 	return func(i *IndexerInfo) { i.PackSource = source }
 }
 
-// Declares request pacing toward the upstream API
+// Sets rate limit and burst for upstream requests
 func WithRequestRate(perSec float64, burst int) IndexerOption {
 	return func(i *IndexerInfo) {
 		i.RequestsPerSec = perSec
@@ -122,13 +122,12 @@ func NewIndexer(name string, apiKey string, userAgent string) (ModpackIndexer, e
 	return entry.factory(apiKey, userAgent), nil
 }
 
-// True when the indexer cannot work without its credential: it declares one and upstreams are contacted directly
-// Through the index the hub supplies its own credential, so the operator's is optional
+// Reports whether this indexer requires a local API key
 func CredentialRequired(info IndexerInfo) bool {
 	return info.CredentialProperty != "" && !hub.IndexEnabled()
 }
 
-// Looks up one registered indexer's declared facts
+// Looks up registered metadata for an indexer by name
 func LookupIndexer(name string) (IndexerInfo, bool) {
 	registryMu.RLock()
 	defer registryMu.RUnlock()
@@ -136,7 +135,7 @@ func LookupIndexer(name string) (IndexerInfo, bool) {
 	return entry.info, ok
 }
 
-// Pack source behind an indexed modpack row
+// Returns the PackSource associated with an indexer name
 func PackSourceFor(indexer string) optionsv1.PackSource {
 	if indexer == ManualIndexer {
 		return optionsv1.PackSource_PACK_SOURCE_ZIP
@@ -147,7 +146,7 @@ func PackSourceFor(indexer string) optionsv1.PackSource {
 	return optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED
 }
 
-// Indexers serving the pack's source go first
+// Sorts indexers matching source ahead of others
 func OrderByPackSource(infos []IndexerInfo, source optionsv1.PackSource) []IndexerInfo {
 	none := optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED
 	out := make([]IndexerInfo, 0, len(infos))
@@ -164,7 +163,7 @@ func OrderByPackSource(infos []IndexerInfo, source optionsv1.PackSource) []Index
 	return out
 }
 
-// Lists every registered indexer sorted by name
+// Returns all registered indexers sorted by name
 func Indexers() []IndexerInfo {
 	registryMu.RLock()
 	defer registryMu.RUnlock()

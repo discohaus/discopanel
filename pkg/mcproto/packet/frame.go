@@ -9,10 +9,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto"
 )
 
-// Caps any single frame body
+// Maximum uncompressed packet frame size
 const MaxFrameLength = 8 << 20
 
-// Reads one uncompressed frame body
+// Reads a length-prefixed uncompressed packet frame
 func ReadFrame(r io.Reader) ([]byte, error) {
 	length, err := mcproto.ReadVarInt(r)
 	if err != nil {
@@ -28,12 +28,12 @@ func ReadFrame(r io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-// Writes one uncompressed frame body
+// Writes a length-prefixed uncompressed packet frame
 func WriteFrame(w io.Writer, body []byte) error {
 	return mcproto.WriteFramed(w, body)
 }
 
-// Reads one frame under a compression threshold
+// Reads a packet frame with optional zlib compression
 func ReadFrameZ(r io.Reader, threshold int) ([]byte, error) {
 	if threshold < 0 {
 		return ReadFrame(r)
@@ -76,7 +76,7 @@ func ReadFrameZ(r io.Reader, threshold int) ([]byte, error) {
 	return body, nil
 }
 
-// Writes one frame under a compression threshold
+// Writes a packet frame with optional zlib compression
 func WriteFrameZ(w io.Writer, body []byte, threshold int) error {
 	if threshold < 0 {
 		return WriteFrame(w, body)

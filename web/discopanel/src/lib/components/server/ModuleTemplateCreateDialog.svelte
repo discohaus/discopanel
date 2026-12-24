@@ -83,7 +83,6 @@
 	let submitting = $state(false);
 	let activeSection = $state<ConfigSection>('basic');
 
-	// Form state
 	let name = $state('');
 	let description = $state('');
 	let dockerImage = $state('');
@@ -197,7 +196,6 @@
 		field.options = field.options.filter((_, i) => i !== index);
 	}
 
-	// Display order for field type choices
 	const FIELD_TYPE_OPTIONS: ModuleConfigFieldType[] = [
 		ModuleConfigFieldType.STRING,
 		ModuleConfigFieldType.PASSWORD,
@@ -212,7 +210,7 @@
 		ModuleConfigSeverity.DENY
 	];
 
-	// Regex only makes sense for free text kinds
+	// Allow regex validation only on text field types
 	function fieldSupportsRegex(type: ModuleConfigFieldType): boolean {
 		return (
 			type === ModuleConfigFieldType.STRING ||
@@ -221,7 +219,7 @@
 		);
 	}
 
-	// Snapshots template once so reloads keep edits
+	// Snapshot template on open so reloads preserve edits
 	$effect(() => {
 		if (open) {
 			untrack(() => {
@@ -266,7 +264,7 @@
 		activeSection = 'basic';
 	}
 
-	// Empty template carries every create mode default
+	// Seed form with default create-mode template values
 	function resetForm() {
 		loadTemplateData(create(ModuleTemplateSchema, { requiresServer: true, supportsProxy: true }));
 	}
@@ -780,7 +778,6 @@
 				</CollectionSection>
 			{:else if activeSection === 'advanced'}
 				<div class="space-y-5 sm:space-y-8">
-					<!-- Suggested dependencies group -->
 					<div class="space-y-3">
 						<div>
 							<h3 class="text-sm font-medium">Suggested dependencies</h3>
@@ -795,7 +792,6 @@
 						/>
 					</div>
 
-					<!-- Default hooks group -->
 					<CollectionSection
 						count={defaultHooks.length}
 						title="Default event hooks"
@@ -808,7 +804,6 @@
 						<EventHookRowsEditor bind:hooks={defaultHooks} />
 					</CollectionSection>
 
-					<!-- Init command group -->
 					<div class="space-y-3">
 						<div>
 							<h3 class="text-sm font-medium">Default init command</h3>
@@ -824,7 +819,6 @@
 						/>
 					</div>
 
-					<!-- Default metadata group -->
 					<CollectionSection
 						count={metadata.length}
 						title="Default metadata"
@@ -843,7 +837,6 @@
 						/>
 					</CollectionSection>
 
-					<!-- Documentation group -->
 					<div class="space-y-3">
 						<div>
 							<h3 class="text-sm font-medium">Documentation</h3>

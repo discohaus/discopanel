@@ -31,7 +31,7 @@
 		return templates.filter((t) => t.category === selectedCategory);
 	});
 
-	// Clears filter when its category disappears
+	// Clear category filter if selected category disappears
 	$effect(() => {
 		if (selectedCategory && !categories.includes(selectedCategory)) {
 			selectedCategory = null;

@@ -1,13 +1,13 @@
 package utils
 
-// Keeps only the newest bytes written up to a cap
+// Writer retaining only the last max written bytes
 type TailWriter struct {
 	max     int
 	buf     []byte
 	dropped int64
 }
 
-// Tail writer retaining at most max bytes
+// Creates a TailWriter keeping at most max bytes
 func NewTailWriter(max int) *TailWriter {
 	if max < 1 {
 		max = 1
@@ -15,7 +15,7 @@ func NewTailWriter(max int) *TailWriter {
 	return &TailWriter{max: max}
 }
 
-// Accepts every byte, discarding the oldest past the cap
+// Writes bytes and discards oldest data past max
 func (t *TailWriter) Write(p []byte) (int, error) {
 	n := len(p)
 	if len(p) >= t.max {
@@ -32,7 +32,7 @@ func (t *TailWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Grows capacity toward the cap without ever passing it
+// Grows buffer capacity up to max bytes
 func (t *TailWriter) grow(extra int) {
 	need := len(t.buf) + extra
 	if need <= cap(t.buf) {
@@ -50,22 +50,22 @@ func (t *TailWriter) grow(extra int) {
 	t.buf = grown
 }
 
-// Bytes discarded so far
+// Returns total bytes discarded past the buffer limit
 func (t *TailWriter) Dropped() int64 {
 	return t.dropped
 }
 
-// Retained bytes, newest last
+// Returns retained bytes in write order
 func (t *TailWriter) Bytes() []byte {
 	return t.buf
 }
 
-// Retained bytes as a string
+// Returns retained bytes as a string
 func (t *TailWriter) String() string {
 	return string(t.buf)
 }
 
-// Keeps the last max bytes of s, reports the cut
+// Returns last max bytes of s and dropped count
 func TailString(s string, max int) (string, int64) {
 	if max < 0 {
 		max = 0

@@ -22,25 +22,25 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Probe containers wait this long for a cold image pull
+// Timeout for diagnostic probe container runs
 const probeTimeout = 50 * time.Second
 
-// Background pulls outlive the run that started them
+// Timeout for background runtime image pulls
 const probePullBudget = 15 * time.Minute
 
-// Marker files probes leave behind for a few seconds
+// Filename prefix for temporary mount probe markers
 const probeMarkerPrefix = ".discopanel-probe-"
 
-// Output lines probes emit, everything else is noise
+// Prefix identifying structured probe container output lines
 const probeLinePrefix = "DIAG "
 
-// Default container user when no setting says otherwise
+// Default UID and GID inside Minecraft server containers
 const defaultContainerUID = 1000
 
-// Reported when no runtime image is ready for a probe
+// Returned when no runtime image is available for probes
 var errProbeImage = errors.New("probe image unavailable")
 
-// Names every install must resolve from inside a container: the registry, the hub, and the upstream route in use
+// Returns hostnames tested by container DNS probe
 func containerDNSHosts() []string {
 	hosts := []string{"ghcr.io", bareHost(hub.SupportHost())}
 	for _, h := range hub.UpstreamHosts() {
@@ -50,7 +50,7 @@ func containerDNSHosts() []string {
 	return slices.Compact(hosts)
 }
 
-// Random suffix for marker files
+// Generates random hex token for probe marker files
 func probeToken() string {
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
@@ -59,7 +59,7 @@ func probeToken() string {
 	return hex.EncodeToString(b)
 }
 
-// Runtime image for probes, a pulled one wins
+// Selects or pulls a runtime image for container probes
 func (r *Runner) probeImage(ctx context.Context, st *runState) (string, error) {
 	st.imageOnce.Do(func() {
 		cli := r.docker.GetDockerClient()
@@ -80,7 +80,7 @@ func (r *Runner) probeImage(ctx context.Context, st *runState) (string, error) {
 				return
 			}
 		}
-		// Pull continues after the run gives up
+		// Continue pulling image in background after check timeout
 		ref := r.docker.RuntimeImage(docker.SupportedJavaVersions[len(docker.SupportedJavaVersions)-1])
 		done := make(chan error, 1)
 		go func() {
@@ -102,7 +102,7 @@ func (r *Runner) probeImage(ctx context.Context, st *runState) (string, error) {
 	return st.image, st.imageErr
 }
 
-// Runs one probe container and returns its tagged output lines
+// Runs one-shot probe container and collects DIAG output lines
 func (r *Runner) runProbe(ctx context.Context, c *check, name string, opts docker.OneShotOptions) ([]string, error) {
 	image, err := r.probeImage(ctx, c.state)
 	if err != nil {
@@ -126,7 +126,7 @@ func (r *Runner) runProbe(ctx context.Context, c *check, name string, opts docke
 	return lines, err
 }
 
-// Skips on missing image, fails on daemon refusals
+// Skips missing probe image and fails other container errors
 func (r *Runner) probeFailed(c *check, err error) {
 	if errors.Is(err, errProbeImage) {
 		c.skip("%v", err)
@@ -136,7 +136,7 @@ func (r *Runner) probeFailed(c *check, err error) {
 	c.fix("A server container would fail the same way. The daemon error above says why, docker run --rm on the host with the same image reproduces it.", docsTroubleshooting)
 }
 
-// First word of each line keyed to the rest
+// Parses space-delimited key-value lines from probe output
 func probeFields(lines []string) map[string]string {
 	out := map[string]string{}
 	for _, line := range lines {
@@ -148,7 +148,7 @@ func probeFields(lines []string) map[string]string {
 	return out
 }
 
-// Host side of the data dir from panel mounts
+// Infers host data path from panel container bind mounts
 func (r *Runner) hostPathHint(ctx context.Context, c *check) (string, error) {
 	self, err := c.selfContainer(ctx)
 	if err != nil {
@@ -168,7 +168,7 @@ func (r *Runner) hostPathHint(ctx context.Context, c *check) (string, error) {
 	return path.Clean(m.Source + rel), nil
 }
 
-// Remedy for a data mount the daemon cannot see correctly
+// Sets fix guidance for mismatched host data directory mounts
 func (r *Runner) hostPathRemedy(c *check, dataDir, hostPath, expected string, containerized bool) {
 	hostEnv := os.Getenv("DISCOPANEL_HOST_DATA_PATH")
 	switch {
@@ -187,7 +187,7 @@ func (r *Runner) hostPathRemedy(c *check, dataDir, hostPath, expected string, co
 	}
 }
 
-// Proves server containers see the data directory the panel writes
+// Verifies server containers share the panel data directory
 func (r *Runner) checkDataMount(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -259,7 +259,7 @@ if [ -f /data/%[1]s ]; then echo "DIAG marker $(cat /data/%[1]s)"; else echo "DI
 	}
 }
 
-// Uid and gid a server container drops to, default 1000
+// Resolves effective container UID and GID for a server
 func (r *Runner) containerIDs(ctx context.Context, serverID string, global *v1.ServerProperties) (int, int) {
 	uid, gid := defaultContainerUID, defaultContainerUID
 	pick := func(p *v1.ServerProperties) {
@@ -280,20 +280,20 @@ func (r *Runner) containerIDs(ctx context.Context, serverID string, global *v1.S
 	return uid, gid
 }
 
-// One server folder as a probe container reaches it
+// Maps a server to its path inside probe container
 type folderTarget struct {
 	server *v1.Server
 	inner  string
 }
 
-// Servers sharing a mount root and a container user
+// Groups servers sharing mount root and container UID/GID
 type folderGroup struct {
 	uid, gid int
 	root     string
 	targets  []folderTarget
 }
 
-// Root pass mirroring the runtime, writes then chowns
+// Shell script testing root write and chown permissions
 const folderRootScript = `M=".discopanel-probe-$1"; U="$2"; G="$3"; shift 3
 for d in "$@"; do
   if [ ! -d "$d" ]; then echo "DIAG $d|missing"; continue; fi
@@ -303,20 +303,20 @@ for d in "$@"; do
   echo "DIAG $d|chown=$C|owner=$(stat -c %u:%g "$d" 2>/dev/null)|mode=$(stat -c %a "$d" 2>/dev/null)"
 done`
 
-// User pass run as the server uid, writes only
+// Shell script testing write permissions as server UID
 const folderUserScript = `M=".discopanel-probe-$1"; shift 1
 for d in "$@"; do
   if [ ! -d "$d" ]; then echo "DIAG $d|missing"; continue; fi
   if touch "$d/$M" 2>/dev/null; then rm -f "$d/$M"; echo "DIAG $d|write=1"; else echo "DIAG $d|write=0"; fi
 done`
 
-// What both passes learned about one folder
+// Combined probe results for one server folder
 type folderOutcome struct {
 	state  string
 	fields map[string]string
 }
 
-// Proves server containers can own and write their folders
+// Verifies server containers can write or chown data folders
 func (r *Runner) checkServerWrite(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -362,7 +362,7 @@ func (r *Runner) checkServerWrite(ctx context.Context, c *check) {
 	}
 	sort.Strings(keys)
 
-	var rootDenied, userDenied, unseen, ok []string
+	var rootDenied, userDenied, unseen []string
 	var fixHost []string
 	probed := 0
 	for i, key := range keys {
@@ -402,7 +402,7 @@ func (r *Runner) checkServerWrite(ctx context.Context, c *check) {
 				}
 			}
 		}
-		// Second container runs as the server user, no privilege drop inside
+		// Run second probe container directly as server UID/GID
 		if g.uid != 0 && len(userArgs) > 5 {
 			userLines, err := r.runProbe(ctx, c, fmt.Sprintf("folders-%d-user", i), docker.OneShotOptions{
 				Cmd:        userArgs,
@@ -438,10 +438,8 @@ func (r *Runner) checkServerWrite(ctx context.Context, c *check) {
 				rootDenied = append(rootDenied, name)
 				c.note("%s: container root cannot write %s (owner %s mode %s)", name, hostPath, fields["owner"], fields["mode"])
 			case fields["write"] == "1":
-				ok = append(ok, name)
 				c.note("%s: writable as %d:%d (owner %s mode %s)", name, g.uid, g.gid, fields["owner"], fields["mode"])
 			case fields["chown"] == "1":
-				ok = append(ok, name)
 				c.note("%s: owner %s now, runtime takes ownership as %d:%d at start", name, fields["owner"], g.uid, g.gid)
 			default:
 				userDenied = append(userDenied, name)
@@ -472,7 +470,7 @@ func (r *Runner) checkServerWrite(ctx context.Context, c *check) {
 	}
 }
 
-// Splits a folder probe line into path, state, and fields
+// Parses pipe-delimited status line from folder probe output
 func parseFolderLine(line string) (string, string, map[string]string) {
 	parts := strings.Split(line, "|")
 	fields := map[string]string{}
@@ -490,13 +488,13 @@ func parseFolderLine(line string) (string, string, map[string]string) {
 	return parts[0], state, fields
 }
 
-// Script resolving names the way a server container does
+// Shell script testing DNS resolution inside a container
 const dnsProbeScript = `for h in "$@"; do
   if a=$(timeout 5 getent hosts "$h" 2>/dev/null); then echo "DIAG ok $h ${a%% *}"; else echo "DIAG fail $h"; fi
 done
 echo "DIAG resolv $(sed -n 's/^nameserver[[:space:]]*//p' /etc/resolv.conf | tr '\n' ' ')"`
 
-// Resolves upstream names from inside a container
+// Verifies DNS resolution from inside managed Docker network
 func (r *Runner) checkContainerDNS(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -550,12 +548,12 @@ func (r *Runner) checkContainerDNS(ctx context.Context, c *check) {
 	}
 }
 
-// Script fetching one page over bash's tcp device
+// Shell script testing HTTP connectivity via bash /dev/tcp
 const agentProbeScript = `H="$1"; P="$2"
 out=$(timeout 8 bash -c 'exec 3<>/dev/tcp/'"$H"'/'"$P"' || exit 7; printf "GET / HTTP/1.0\r\nHost: '"$H"'\r\nUser-Agent: discopanel-probe\r\n\r\n" >&3; IFS= read -r -t 5 line <&3 || exit 8; printf "%s" "$line"' 2>&1); rc=$?
 echo "DIAG rc $rc"; echo "DIAG out $out"; echo "DIAG ip $(getent hosts "$H" 2>/dev/null | head -1)"`
 
-// Verifies the address runtime agents dial, from a container
+// Verifies server containers can reach panel agent URL
 func (r *Runner) checkAgentURL(ctx context.Context, c *check) {
 	if isLoopbackHost(r.cfg.Server.Host) {
 		c.fail("server.host is %s, containers cannot reach the panel", r.cfg.Server.Host)

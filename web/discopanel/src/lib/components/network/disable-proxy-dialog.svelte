@@ -32,9 +32,9 @@
 		onConverted
 	}: {
 		open?: boolean;
-		// Saved panel hostnames the disable keeps intact
+		// Panel hostnames preserved when disabling proxy
 		hostnames: string[];
-		// Saved toggles the disable keeps intact
+		// Proxy toggle settings preserved when disabling proxy
 		catchAll: boolean;
 		lobby: boolean;
 		lobbyOnline: boolean;
@@ -54,7 +54,7 @@
 	let serverNames = $derived(new Map($serversStore.map((s) => [s.id, s.name])));
 	let moduleNames = $derived(new Map(modules.map((m) => [m.id, m.name])));
 
-	// Fresh preflight every time the dialog opens
+	// Run preflight check each time dialog opens
 	$effect(() => {
 		if (!open) return;
 		loading = true;

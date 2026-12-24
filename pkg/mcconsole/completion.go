@@ -1,26 +1,32 @@
 package mcconsole
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
+// Returned when a command contains control characters
+var ErrInvalidCommand = errors.New("command contains invalid control characters")
+
 // Runs one console command and returns its output
 type CommandProvider interface {
-	Execute(command string) (string, error)
+	Execute(ctx context.Context, command string) (string, error)
 }
 
-// Lists the players currently online
+// Returns currently online player names
 type PlayerListProvider interface {
 	GetPlayers() ([]string, error)
 }
 
 // Adapts a plain function into a CommandProvider
-type CommandFunc func(command string) (string, error)
+type CommandFunc func(ctx context.Context, command string) (string, error)
 
-func (f CommandFunc) Execute(command string) (string, error) {
-	return f(command)
+func (f CommandFunc) Execute(ctx context.Context, command string) (string, error) {
+	return f(ctx, command)
 }
 
 // Adapts a plain function into a PlayerListProvider
@@ -30,13 +36,13 @@ func (f PlayerListFunc) GetPlayers() ([]string, error) {
 	return f()
 }
 
-// One known value an argument accepts
+// Known argument value for command completion
 type MappedValue struct {
 	Text     string
 	IsPlayer bool
 }
 
-// One completion suggestion for the typed command
+// Single command completion suggestion
 type Token struct {
 	Text       string
 	IsOptional bool
@@ -45,7 +51,7 @@ type Token struct {
 	IsPlayer   bool
 }
 
-// Converts completion tokens into their wire form
+// Converts completion tokens to protobuf
 func ProtoTokens(tokens []*Token) []*v1.CommandToken {
 	out := make([]*v1.CommandToken, 0, len(tokens))
 	for _, t := range tokens {
@@ -62,10 +68,10 @@ func ProtoTokens(tokens []*Token) []*v1.CommandToken {
 
 // Predicts console commands from server help output
 type CompletionEngine interface {
-	GetPredictions(command string) ([]*Token, error)
+	GetPredictions(ctx context.Context, command string) ([]*Token, error)
 }
 
-// Help output dialect a server prints
+// Help output format used by a server
 type HelpSyntax int
 
 const (
@@ -76,10 +82,10 @@ const (
 	HelpSyntaxBukkit
 )
 
-// Oldest Minecraft version whose vanilla help parses
+// Minimum Minecraft version with Brigadier help output
 const VanillaHelpMinVersion = "1.13"
 
-// Picks the help syntax a mod loader prints
+// Returns help syntax for a mod loader
 func HelpSyntaxFor(loader v1.ModLoader) HelpSyntax {
 	switch loader {
 	case v1.ModLoader_MOD_LOADER_VANILLA,
@@ -97,7 +103,7 @@ func HelpSyntaxFor(loader v1.ModLoader) HelpSyntax {
 	}
 }
 
-// Builds the completion engine for a mod loader
+// Creates a completion engine for a mod loader
 func NewCompletionEngine(loader v1.ModLoader, commands CommandProvider, players PlayerListProvider) (CompletionEngine, error) {
 	switch HelpSyntaxFor(loader) {
 	case HelpSyntaxVanilla:
@@ -109,12 +115,26 @@ func NewCompletionEngine(loader v1.ModLoader, commands CommandProvider, players 
 	}
 }
 
-// Wraps a command provider into a help page lookup
-func helpLookup(commandProvider CommandProvider) func(command string) (string, error) {
-	return func(command string) (string, error) {
-		if command == "" {
-			return commandProvider.Execute("help")
+// Rejects commands containing newline or null bytes
+func validateHelpInput(command string) error {
+	if strings.ContainsAny(command, "\r\n\x00") {
+		return ErrInvalidCommand
+	}
+	return nil
+}
+
+// Builds a help query function from a provider
+func helpLookup(commandProvider CommandProvider) func(ctx context.Context, command string) (string, error) {
+	return func(ctx context.Context, command string) (string, error) {
+		if err := validateHelpInput(command); err != nil {
+			return "", err
 		}
-		return commandProvider.Execute("help " + command)
+		if commandProvider == nil {
+			return "", errors.New("command provider is required")
+		}
+		if command == "" {
+			return commandProvider.Execute(ctx, "help")
+		}
+		return commandProvider.Execute(ctx, "help "+command)
 	}
 }

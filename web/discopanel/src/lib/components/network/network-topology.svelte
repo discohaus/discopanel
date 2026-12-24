@@ -65,7 +65,7 @@
 		action: ActionNode
 	};
 
-	// Saved drag positions survive reloads per browser
+	// LocalStorage key for saved node positions
 	const POS_KEY = 'discopanel:topology-positions';
 
 	let loading = $state(true);
@@ -86,7 +86,7 @@
 	let nodes = $state.raw<Node[]>([]);
 	let edges = $state.raw<Edge[]>([]);
 
-	// Graph rebuilds whenever any input changes
+	// Rebuild flow graph when topology data changes
 	$effect(() => {
 		if (!topology) return;
 		const graph = buildGraph(
@@ -105,30 +105,30 @@
 		edges = graph.edges;
 	});
 
-	// Zones refit live so dragging never desyncs them
+	// Resize zone containers dynamically while dragging nodes
 	function onDrag({ targetNode, nodes: dragging }: { targetNode: Node | null; nodes: Node[] }) {
 		if (!targetNode || targetNode.type === 'zone') return;
 		nodes = updateZoneNodes(nodes, dragging);
 	}
 
-	// Remembers where the user parked a node
+	// Save node position after drag ends
 	function onDragStop({ targetNode }: { targetNode: Node | null }) {
 		if (!targetNode || targetNode.type === 'zone') return;
 		moved = { ...moved, [targetNode.id]: { ...targetNode.position } };
 		try {
 			localStorage.setItem(POS_KEY, JSON.stringify(moved));
 		} catch {
-			// Storage failures never break the map
+			// Ignore localStorage errors
 		}
 	}
 
-	// Drops saved spots and returns to automatic layout
+	// Clear saved positions and reset to automatic layout
 	function reflow() {
 		moved = {};
 		try {
 			localStorage.removeItem(POS_KEY);
 		} catch {
-			// Storage failures never break the map
+			// Ignore localStorage errors
 		}
 	}
 
@@ -200,7 +200,7 @@
 			proxyStatus = status;
 			loadError = false;
 		} catch {
-			// Silent polls swallow transient failures
+			// Ignore transient poll errors
 		}
 	}
 
@@ -210,19 +210,18 @@
 		loadAll();
 	}
 
-	// Selection rides on node data, no id parsing
+	// Read selection directly from node data
 	function selectNode(node: Node) {
 		const sel = (node.data as { selection?: Selection }).selection;
 		if (sel) selection = sel;
 	}
 
-	// Inspector context resolved from the current selection
 	let selectedListener = $derived.by(() => {
 		if (selection.kind !== 'listener') return null;
 		const id = selection.id;
 		return listeners.find((l) => l.listener?.id === id) ?? null;
 	});
-	// Named hostnames the panel serves on its port
+	// Configured hostnames served by the panel
 	let panelHostnames = $derived.by(() => {
 		if (!topology) return [];
 		return topology.reservations
@@ -235,7 +234,7 @@
 			.map((r) => r.hostname);
 	});
 
-	// Hosts reaching the panel ui, configured else detected
+	// Panel hostnames falling back to detected IPs
 	let panelHosts = $derived.by(() => {
 		if (panelHostnames.length > 0) return panelHostnames;
 		if (!proxyStatus) return [];
@@ -340,7 +339,7 @@
 			detail: res.detail
 		};
 	});
-	// Joinable addresses for the focused direct port
+	// Connection addresses for the selected direct port
 	let entryAddresses = $derived.by(() => {
 		if (selection.kind !== 'entry' || !proxyStatus) return [];
 		return directAddresses(selection.port, proxyStatus.lanIp, proxyStatus.publicIp, [
@@ -369,7 +368,7 @@
 			.filter((r) => {
 				if (r.ownerKind !== ownerKind || r.ownerId !== id) return false;
 				if (r.kind !== NetworkReservationKind.EXCLUSIVE) return false;
-				// Game port and rcon shadow stay off the list
+				// Exclude game port and RCON port from extra list
 				if (gamePort > 0 && (r.port === gamePort || r.port === gamePort + 10)) return false;
 				return true;
 			})

@@ -1,4 +1,3 @@
-// Package proxy routes and relays traffic to backends
 package proxy
 
 import (
@@ -19,84 +18,84 @@ type Route struct {
 	BackendHost string
 	BackendPort int
 
-	// Lane the route serves on its socket
+	// Protocol lane handled on the listener socket
 	Protocol v1.ModuleProtocol
 
-	// Attribution for the topology surface
+	// Resource kind owning this route for topology display
 	OwnerKind string
 	OwnerID   string
 	PortName  string
 
-	// Selects relay, synthetic status, or wake handling
+	// Controls live relay, synthetic status, or wake behavior
 	State v1.ProxyRouteState
-	// Lets a login cold-start an offline server
+	// Allows player login to start an offline server
 	Wakeable bool
 	// Sends a PROXY v2 header before the handshake
 	ProxyProtocol bool
 	// Keeps the client-sent hostname in the handshake
 	PreserveHost bool
-	// Synthesized status line for non-online states
+	// Synthetic MOTD shown when server is offline
 	Motd string
-	// Fills the synthesized status player cap
+	// Max player count shown in synthetic status responses
 	MaxPlayers int
-	// Icon for synthesized status replies
+	// Favicon included in synthetic status responses
 	Favicon string
-	// Version the backend speaks, empty when unknown
+	// Minecraft version string or empty if unknown
 	McVersion string
-	// Protocol number for the version, zero when unknown
+	// Minecraft protocol number or zero if unknown
 	McProtocol int32
 }
 
-// Dial address for the route's backend
+// Returns backend host and port address
 func (r *Route) BackendAddr() string {
 	return net.JoinHostPort(r.BackendHost, strconv.Itoa(r.BackendPort))
 }
 
-// Carries status ping data for a paused server
+// Cached status response for a sleeping server
 type SleepingServer struct {
 	Motd       string
 	MaxPlayers int
 }
 
-// Lets the proxy wake paused and stopped servers
+// Interface for waking sleeping or stopped servers
 type ServerGate interface {
 	// Returns sleeping status data when the server is paused
 	SleepingInfo(serverID string) (*SleepingServer, bool)
 	// Resumes a paused server so a login can proceed
 	WakeServer(ctx context.Context, serverID string) error
-	// Begins an async cold start for wake logins
+	// Starts a stopped server asynchronously on login
 	StartServer(serverID string) error
 }
 
-// Holds proxy configuration
+// Configuration for a proxy listener socket
 type Config struct {
 	ListenAddr           string // Host and port to listen on
 	Logger               *logger.Logger
 	Gate                 ServerGate
-	Certs                *certIndex    // File loaded termination material
-	TrustedEdge          bool          // Keeps forwarded headers from an upstream edge
+	Certs                *certIndex    // Loaded TLS certificates for SNI termination
+	TrustedEdge          bool          // Trust X-Forwarded headers from upstream proxies
 	IngressProxyProtocol bool          // Parses PROXY protocol v1/v2 on incoming connections
 	TrustedProxies       []string      // CIDR whitelist for PROXY protocol upstream addresses
-	Intents              *IntentTable  // Shared reroute claims across sockets
-	Hub                  *HubRuntime   // Panel hosted lobby shared across sockets
-	Observer             *EdgeObserver // Traffic shape counters diagnostics read
+	Intents              *IntentTable  // Shared player transfer intents across sockets
+	Hub                  *HubRuntime   // Shared lobby runtime across listener sockets
+	Observer             *EdgeObserver // Shared traffic observer for proxy diagnostics
 }
 
 const (
-	// Bounds how long a client may take to handshake
+	// Timeout for reading initial client handshake
 	handshakeTimeout = 10 * time.Second
 
-	// Short wait for bytes that disambiguate 0xfe openers
+	// Wait window to distinguish legacy pings from handshakes
 	legacyPeekGrace = 250 * time.Millisecond
 
-	// Bounds a single backend connection attempt
+	// Timeout for dialing a backend server
 	backendDialTimeout = 5 * time.Second
 
-	// Drain window after the first relay direction finishes
+	// Grace period for draining half-closed relay connections
 	halfCloseGrace = 60 * time.Second
 )
 
-// Copies both directions with half-close and drain grace
+// Relays TCP traffic bidirectionally with half-close draining
 func relay(client, backend net.Conn) (toBackend, toClient int64) {
 	done := make(chan struct{}, 2)
 	pipe := func(dst, src net.Conn, count *int64) {

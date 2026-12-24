@@ -8,7 +8,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Fills heap defaults then validates the memory trio
+// Populates default heap limits and validates server memory
 func NormalizeServerMemory(server *v1.Server) error {
 	if server.Memory < 1024 {
 		return fmt.Errorf("server memory must be at least 1024 MB")
@@ -61,7 +61,7 @@ func DefaultHeapForMemory(memoryMB int) (initMB, maxMB int) {
 	return memoryMB / 2, memoryMB * 3 / 4
 }
 
-// Mirrors server heap sizing into read-only properties
+// Copies server heap sizing into ServerProperties fields
 func SyncPropertiesMemory(c *v1.ServerProperties, server *v1.Server) {
 	initMB, maxMB := int(server.MemoryMin), int(server.MemoryMax)
 	defInit, defMax := DefaultHeapForMemory(int(server.Memory))

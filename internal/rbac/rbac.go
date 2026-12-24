@@ -13,9 +13,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Casbin rows hold canonical enum names, star means any
-
-// Casbin column for a resource
+// Converts resource enum to Casbin policy string
 func resourceName(r optionsv1.ResourceType) string {
 	if r == optionsv1.ResourceType_RESOURCE_TYPE_UNSPECIFIED {
 		return "*"
@@ -23,7 +21,7 @@ func resourceName(r optionsv1.ResourceType) string {
 	return protometa.Name(r)
 }
 
-// Casbin column for an action
+// Converts action enum to Casbin policy string
 func actionName(a optionsv1.ActionType) string {
 	if a == optionsv1.ActionType_ACTION_TYPE_UNSPECIFIED {
 		return "*"
@@ -31,7 +29,7 @@ func actionName(a optionsv1.ActionType) string {
 	return protometa.Name(a)
 }
 
-// Permission row from one casbin policy, unspecified means any
+// Parses a Casbin policy row into a Permission
 func permission(p []string) *v1.Permission {
 	perm := &v1.Permission{ObjectId: p[3]}
 	if p[1] != "*" {
@@ -43,13 +41,12 @@ func permission(p []string) *v1.Permission {
 	return perm
 }
 
-// Wraps Casbin enforcer with convenience methods for RBAC
+// Wraps Casbin enforcer for role-based access control
 type Enforcer struct {
 	enforcer *casbin.Enforcer
 }
 
-// Creates Casbin RBAC enforcer backed by GORM database
-// Migration engine owns the casbin_rule table shape
+// Creates GORM-backed Casbin enforcer without running Casbin auto-migrate
 func NewEnforcer(db *gorm.DB) (*Enforcer, error) {
 	session := db.Session(&gorm.Session{})
 	gormadapter.TurnOffAutoMigrate(session)
@@ -58,7 +55,7 @@ func NewEnforcer(db *gorm.DB) (*Enforcer, error) {
 		return nil, fmt.Errorf("failed to create casbin adapter: %w", err)
 	}
 
-	// RBAC model with resource/action/object_id
+	// RBAC model matching role, resource, action, and object
 	m, err := model.NewModelFromString(`
 [request_definition]
 r = sub, res, act, obj
@@ -91,13 +88,13 @@ m = g(r.sub, p.sub) && (p.res == "*" || r.res == p.res) && (p.act == "*" || r.ac
 	return &Enforcer{enforcer: e}, nil
 }
 
-// One seeded grant of an action on a resource
+// Default permission pair seeded for a role
 type grant struct {
 	resource optionsv1.ResourceType
 	action   optionsv1.ActionType
 }
 
-// Every readable resource, the base browse grant set
+// Builds read-only grants for the given resources
 func readGrants(resources ...optionsv1.ResourceType) []grant {
 	grants := make([]grant, len(resources))
 	for i, r := range resources {
@@ -106,7 +103,7 @@ func readGrants(resources ...optionsv1.ResourceType) []grant {
 	return grants
 }
 
-// Ensures default roles have their base permissions
+// Seeds default permissions for built-in roles
 func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 	browse := []optionsv1.ResourceType{
 		optionsv1.ResourceType_RESOURCE_TYPE_SERVERS,
@@ -126,7 +123,7 @@ func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 	}
 
 	policies := map[string][]grant{
-		"admin": {{}}, // Unspecified pair seeds the star wildcard row
+		"admin": {{}}, // Empty grant seeds wildcard access
 		"user": append(append(readGrants(browse...), serverOps...),
 			grant{optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND},
 		),
@@ -135,7 +132,7 @@ func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 			optionsv1.ResourceType_RESOURCE_TYPE_SERVER_PROPERTIES,
 			optionsv1.ResourceType_RESOURCE_TYPE_MODPACKS,
 		),
-		// Doctor repairs and installs mods through the panel
+		// Permissions for built-in Doctor module
 		"doctor": append(append(readGrants(
 			optionsv1.ResourceType_RESOURCE_TYPE_SERVERS,
 			optionsv1.ResourceType_RESOURCE_TYPE_SERVER_PROPERTIES,
@@ -147,7 +144,7 @@ func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 			grant{optionsv1.ResourceType_RESOURCE_TYPE_MODS, optionsv1.ActionType_ACTION_TYPE_UPDATE},
 			grant{optionsv1.ResourceType_RESOURCE_TYPE_MODS, optionsv1.ActionType_ACTION_TYPE_DELETE},
 		),
-		// Bot relays chat, runs commands, reads crash reports, answers prompts
+		// Permissions for built-in chat bot module
 		"bot": append(append(readGrants(
 			optionsv1.ResourceType_RESOURCE_TYPE_SERVERS,
 			optionsv1.ResourceType_RESOURCE_TYPE_MODULES,
@@ -175,7 +172,7 @@ func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 		}
 	}
 
-	// Module roles gain missing grants on every boot
+	// Ensure built-in module roles receive newly added grants
 	for _, role := range []string{"module", "doctor", "bot"} {
 		for _, g := range policies[role] {
 			if _, err := e.enforcer.AddPolicy(role, resourceName(g.resource), actionName(g.action), "*"); err != nil {
@@ -187,7 +184,7 @@ func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 	return e.enforcer.SavePolicy()
 }
 
-// True if any role allows action on resource/object
+// Checks if any role permits action on target object
 func (e *Enforcer) Enforce(roles []string, resource optionsv1.ResourceType, action optionsv1.ActionType, objectID string) (bool, error) {
 	for _, role := range roles {
 		allowed, err := e.enforcer.Enforce(role, resourceName(resource), actionName(action), objectID)
@@ -201,7 +198,7 @@ func (e *Enforcer) Enforce(roles []string, resource optionsv1.ResourceType, acti
 	return false, nil
 }
 
-// True if any role grants the action on some object
+// Checks if any role permits action on any object
 func (e *Enforcer) EnforceAny(roles []string, resource optionsv1.ResourceType, action optionsv1.ActionType) (bool, error) {
 	res, act := resourceName(resource), actionName(action)
 	for _, role := range roles {
@@ -221,7 +218,7 @@ func (e *Enforcer) EnforceAny(roles []string, resource optionsv1.ResourceType, a
 	return false, nil
 }
 
-// Returns all permissions currently assigned to role
+// Returns all permissions assigned to a role
 func (e *Enforcer) GetPermissionsForRole(role string) []*v1.Permission {
 	policies, err := e.enforcer.GetFilteredPolicy(0, role)
 	if err != nil {
@@ -236,19 +233,16 @@ func (e *Enforcer) GetPermissionsForRole(role string) []*v1.Permission {
 	return perms
 }
 
-// Replaces all permissions for a role, admin role blocked
+// Replaces permissions for a non-admin role
 func (e *Enforcer) SetPermissionsForRole(role string, perms []*v1.Permission) error {
-	// Don't modify admin role
 	if strings.ToLower(role) == "admin" {
 		return fmt.Errorf("cannot modify admin role permissions")
 	}
 
-	// Remove existing permissions
 	if _, err := e.enforcer.RemoveFilteredPolicy(0, role); err != nil {
 		return err
 	}
 
-	// Add new permissions
 	for _, p := range perms {
 		objectID := p.ObjectId
 		if objectID == "" {
@@ -263,7 +257,7 @@ func (e *Enforcer) SetPermissionsForRole(role string, perms []*v1.Permission) er
 	return e.enforcer.SavePolicy()
 }
 
-// Moves a role's policies onto a new name
+// Moves Casbin policies to a renamed role
 func (e *Enforcer) RenameRole(oldName, newName string) error {
 	if strings.EqualFold(oldName, "admin") || strings.EqualFold(newName, "admin") {
 		return fmt.Errorf("cannot modify admin role permissions")
@@ -286,7 +280,7 @@ func (e *Enforcer) RenameRole(oldName, newName string) error {
 	return e.enforcer.SavePolicy()
 }
 
-// Maps each role to its permission slices
+// Returns all permissions grouped by role name
 func (e *Enforcer) GetPermissionMatrix() map[string][]*v1.Permission {
 	policies, err := e.enforcer.GetPolicy()
 	if err != nil {

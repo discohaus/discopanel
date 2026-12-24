@@ -36,7 +36,7 @@ Building your own module? Serve `GET /prompt` returning the pending prompt as JS
 
 ![The Modules page](../../../../assets/screenshots/modules-page.png)
 
-The built-in modules are templates, and admins can add their own: **Modules page > Templates > Create template**. A template is a Docker image plus everything an instance needs - the settings form its users fill in, default ports, environment, and volumes. Paths and values can use aliases like `{{server.data_path}}` and `{{module.data_path}}`, so one template works for every server. Anything that runs in a container and helps a Minecraft server is fair game.
+The built-in modules are templates, and admins can add their own: **Modules page > Templates > Create template**. A template is a Docker image plus everything an instance needs - the settings form its users fill in, default ports, environment, and volumes. Paths and values can use aliases like `{{server.data_path}}` and `{{module.data_path}}`, so one template works for every server. Anything that runs in a container and helps a Minecraft server is fair game. Mounting named volumes or host paths outside those aliases takes administrator rights, see [Users & Roles](/guides/users/#what-only-administrators-can-change).
 
 ## Good to know
 

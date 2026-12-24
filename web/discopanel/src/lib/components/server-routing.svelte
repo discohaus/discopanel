@@ -63,18 +63,17 @@
 
 	let showSettingsLink = $derived($canAccessSettings);
 
-	// Resolves route server ids to friendly names
 	let serverNames = $derived(new Map($serversStore.map((s) => [s.id, s.name])));
 	let modulesById = $derived(new Map(allModules.map((m) => [m.id, m])));
 
-	// Own held direct port stays out of the conflict map
+	// Exclude this server's current direct port from conflicts
 	let usedPorts = $derived(
 		Object.fromEntries(
 			rawUsedPorts.filter((p) => original.useProxy || p !== original.port).map((p) => [p, true])
 		)
 	);
 
-	// Reload whenever the tab shows a different server
+	// Reload routing data when server changes
 	let loadedServerId = $state('');
 	$effect(() => {
 		if (active && server.id !== loadedServerId) {
@@ -122,7 +121,7 @@
 			}
 
 			rawUsedPorts = portData?.usedPorts?.map((p) => p.port) ?? [];
-			// Proxied rows carry no usable host port yet
+			// Pick suggested port when server uses proxy
 			port = useProxy ? portData?.port || 25565 : server.port;
 			portError = '';
 			original = {
@@ -148,11 +147,11 @@
 			allRoutes = routeData.routes;
 			allModules = moduleData?.modules ?? [];
 		} catch {
-			// Route list is optional context
+			// Ignore non-critical route list load errors
 		}
 	}
 
-	// Route states keep themselves fresh while the tab shows
+	// Poll route states while tab is active
 	$effect(() => {
 		if (!active) return;
 		const timer = setInterval(async () => {
@@ -160,7 +159,7 @@
 				const routeData = await rpcClient.proxy.getProxyRoutes({}, silentCallOptions);
 				allRoutes = routeData.routes;
 			} catch {
-				// Poll failures keep the last snapshot
+				// Ignore transient poll errors
 			}
 		}, 5000);
 		return () => clearInterval(timer);
@@ -173,11 +172,11 @@
 			rawUsedPorts = portData.usedPorts?.map((p) => p.port) ?? [];
 			portError = '';
 		} catch {
-			// Keeps the typed port on failure
+			// Keep current port input if suggestion fails
 		}
 	}
 
-	// Stable key for change detection over name sets
+	// Normalize hostname list for dirty comparison
 	function hostnameKey(names: string[]): string {
 		return [...names].sort().join(',');
 	}
@@ -186,7 +185,7 @@
 		listeners.find((l) => l.id === listenerId)?.port ?? routingInfo?.listenPort ?? 0
 	);
 
-	// Names under a panel hostname ride its wildcard record
+	// Skip hostnames already covered by panel wildcard DNS
 	let dnsHostnames = $derived(
 		useProxy
 			? hostnames.filter(
@@ -197,7 +196,7 @@
 			: []
 	);
 
-	// Conflicts need the same port, lane, and hostname
+	// Check conflicts matching port, protocol, and hostname
 	let hostnameError = $derived.by(() => {
 		if (!useProxy) return '';
 		for (const name of hostnames) {
@@ -213,7 +212,7 @@
 		return '';
 	});
 
-	// The listener holds one catch all across every owner
+	// Allow only one catch-all route per listener
 	let catchAllError = $derived.by(() => {
 		if (!useProxy || !catchAll) return '';
 		const holder = allRoutes.find(
@@ -236,7 +235,7 @@
 					catchAll !== original.catchAll)) ||
 			(!useProxy && port !== original.port)
 	);
-	// Everything except a pure hostname edit rebuilds the container
+	// Any change besides hostnames requires container recreation
 	let willRecreate = $derived(
 		!!server.containerId &&
 			(modeChanged ||
@@ -282,13 +281,13 @@
 
 	let routeLive = $derived(!!routingInfo?.currentRoute && server.status === ServerStatus.RUNNING);
 
-	// Direct ports read plain, proxied ones read as lanes
+	// Strip relay suffix for direct port labels
 	function portProtoLabel(p: { protocol: ModuleProtocol; proxyEnabled: boolean }): string {
 		const label = laneLabel(p.protocol);
 		return p.proxyEnabled ? label : label.replace(' relay', '');
 	}
 
-	// Resolved identity for one route row
+	// Resolve owner display label for a route
 	function routeOwner(route: ProxyRoute): { label: string; serverId: string; self: boolean } {
 		if (route.ownerKind === NetworkOwnerKind.SERVER) {
 			if (route.ownerId === server.id) return { label: 'This server', serverId: '', self: true };
@@ -311,7 +310,7 @@
 		return { label: '', serverId: '', self: false };
 	}
 
-	// One row per service, hostnames grouped on it
+	// Route table row grouping hostnames by service
 	interface RouteGroup {
 		key: string;
 		port: number;
@@ -320,7 +319,7 @@
 		first: ProxyRoute;
 	}
 
-	// Own services pinned first in the shared route table
+	// Sort current server's services to the top
 	let routeGroups = $derived.by((): RouteGroup[] => {
 		const map = new SvelteMap<string, RouteGroup>();
 		for (const route of allRoutes) {

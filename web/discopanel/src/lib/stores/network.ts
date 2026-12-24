@@ -6,7 +6,7 @@ interface NetworkState {
 	checking: boolean;
 }
 
-// Combine all dead server failures over a debounce period into one probe failure
+// Debounce multiple transport failures into a single health probe
 const FAILURE_DEBOUNCE_MS = 1500;
 const FAILURE_COOLDOWN_MS = 10000;
 const PROBE_TIMEOUT_MS = 4000;
@@ -67,7 +67,7 @@ function createNetworkStore() {
 		}, FAILURE_DEBOUNCE_MS);
 	}
 
-	// A served request is proof the panel is reachable again
+	// Mark online once any panel request succeeds
 	function reportSuccess(): void {
 		if (!browser) return;
 		cancelPendingProbe();

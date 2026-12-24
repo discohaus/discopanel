@@ -9,7 +9,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/protometa"
 )
 
-// Plain text rendering for bundles and terminals
+// Formats diagnostic report as plain text
 func RenderText(report *v1.DiagnosticReport) string {
 	if report == nil {
 		return "no diagnostics report\n"

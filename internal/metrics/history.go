@@ -40,7 +40,7 @@ func (c *Collector) collectHistoryLoop() {
 	}
 }
 
-// Snapshots current metrics of alive servers into the samples table
+// Saves current metrics for running servers to database
 func (c *Collector) sampleHistory() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -50,7 +50,7 @@ func (c *Collector) sampleHistory() {
 	now := time.Now().UTC()
 	var batch []*v1.MetricsSample
 	for id, m := range c.GetAllMetrics() {
-		// Lifecycle baseline only exists while the container is alive
+		// Only record samples for running servers
 		if !c.ServerAlive(id) {
 			continue
 		}
@@ -71,7 +71,7 @@ func (c *Collector) sampleHistory() {
 	}
 }
 
-// Window deltas from monotonic proxy totals, resets clamp to zero
+// Computes per-interval proxy traffic deltas clamping resets to zero
 func (c *Collector) takeProxyDeltas() map[string]*v1.ProxyRoute {
 	if c.proxyTraffic == nil {
 		return nil

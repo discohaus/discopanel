@@ -26,7 +26,7 @@ import {
 	type ZoneItem
 } from './topology-layout';
 
-// What the inspector panel is focused on
+// Active selection shown in the inspector panel
 export type Selection =
 	| { kind: 'overview' }
 	| { kind: 'internet' }
@@ -46,7 +46,7 @@ export interface ExposedPort {
 	transport: string;
 }
 
-// Focus ring flag since xyflow selected nodes drag together
+// Custom highlight flag to avoid xyflow multi-drag selection
 export interface ActiveFlag {
 	active?: boolean;
 }
@@ -78,7 +78,7 @@ export interface EntryNodeData extends Record<string, unknown>, ActiveFlag {
 	selection: Selection;
 }
 
-// One protocol chip rendered inside a listener card
+// Protocol chip shown inside a listener card
 export interface LaneChip {
 	protocol: ModuleProtocol;
 	label: string;
@@ -93,20 +93,20 @@ export interface ListenerNodeData extends Record<string, unknown>, ActiveFlag {
 	isDefault: boolean;
 	enabled: boolean;
 	autoCreated: boolean;
-	// Panel listener, permanent and undeletable
+	// Built-in panel listener that cannot be deleted
 	panel: boolean;
 	state: 'active' | 'idle' | 'disabled';
 	lanes: LaneChip[];
-	// Chip protocol currently focused in the inspector
+	// Protocol chip currently selected in the inspector
 	activeLane: ModuleProtocol | null;
 	onSelect: (sel: Selection) => void;
 	selection: Selection;
 }
 
 export interface ServiceNodeData extends Record<string, unknown>, ActiveFlag {
-	// Shortest name fronts the card, rest counted
+	// Primary hostname shown on the card
 	summary: string;
-	// Full set for the hover tooltip
+	// Full hostname list for hover tooltip
 	names: string;
 	nameCount: number;
 	staleCount: number;
@@ -155,7 +155,7 @@ const HEIGHTS = {
 	action: 40
 };
 
-// Zone bands keyed to the columns they wrap
+// Column indices covered by each zone background
 const ZONE_COLUMNS: Record<string, number[]> = {
 	'zone:internet': [0],
 	'zone:router': [1],
@@ -163,7 +163,7 @@ const ZONE_COLUMNS: Record<string, number[]> = {
 	'zone:containers': [4]
 };
 
-// Lane display order within one listener port
+// Protocol display order inside a listener card
 const LANE_ORDER: ModuleProtocol[] = [
 	ModuleProtocol.MINECRAFT,
 	ModuleProtocol.HTTP,
@@ -178,12 +178,11 @@ const LANE_LABEL: Record<number, string> = {
 	[ModuleProtocol.UDP]: 'udp relay'
 };
 
-// Short lowercase label for a dispatch lane
 export function laneLabel(protocol: ModuleProtocol): string {
 	return LANE_LABEL[protocol] ?? 'tcp relay';
 }
 
-// True when the protocol forwards without hostnames
+// Check whether protocol forwards raw traffic without hostnames
 export function isRelayProtocol(protocol: ModuleProtocol): boolean {
 	return protocol !== ModuleProtocol.MINECRAFT && protocol !== ModuleProtocol.HTTP;
 }
@@ -192,7 +191,7 @@ function transportLabel(t: NetworkTransport): string {
 	return t === NetworkTransport.UDP ? 'udp' : 'tcp';
 }
 
-// Edge tone derived from a live route's state
+// Map live route status to an edge CSS class
 function edgeClass(route: ProxyRoute | undefined, running: boolean): string {
 	if (!route || !running) return 'topo-edge-idle';
 	switch (route.state) {
@@ -209,7 +208,7 @@ function liveKey(port: number, protocol: ModuleProtocol, hostname: string): stri
 	return `${port}:${protocol}:${hostname.toLowerCase()}`;
 }
 
-// One service and every name it answers on one port
+// Grouped hostnames and routes for one service port
 export interface LaneService {
 	key: string;
 	port: number;
@@ -219,16 +218,16 @@ export interface LaneService {
 	relay: boolean;
 	hostnames: string[];
 	catchAll: boolean;
-	// Live names lacking a reservation
+	// Active route hostnames without a saved reservation
 	staleHostnames: string[];
 	live: boolean;
-	// Counters are service level, never sum across names
+	// Service-level connection count shared across hostnames
 	connections: number;
 	wakeable: boolean;
 	routes: ProxyRoute[];
 }
 
-// Groups reservations and live routes per service and port
+// Group reservations and live routes by service and port
 export function groupServices(
 	reservations: NetworkReservation[],
 	routes: ProxyRoute[],
@@ -303,7 +302,7 @@ export function groupServices(
 	return [...map.values()];
 }
 
-// Service tone prefers the healthiest live route
+// Pick edge CSS class from healthiest route
 function serviceClass(svc: LaneService, running: boolean): string {
 	if (!running) return 'topo-edge-idle';
 	let cls = 'topo-edge-idle';
@@ -315,7 +314,7 @@ function serviceClass(svc: LaneService, running: boolean): string {
 	return cls;
 }
 
-// Builds the flow graph from topology plus catalog data
+// Build xyflow graph nodes and edges from topology data
 export function buildGraph(
 	topology: GetNetworkTopologyResponse,
 	listeners: ProxyListenerWithCount[],
@@ -358,7 +357,7 @@ export function buildGraph(
 			id,
 			type,
 			position: { x: 0, y: 0 },
-			// Column and height ride along for live zone refits
+			// Store column and height for dynamic zone resizing
 			data: { ...data, active, col: column, h: height },
 			draggable: type !== 'action',
 			connectable: false,
@@ -374,19 +373,19 @@ export function buildGraph(
 		layoutEdges.push({ source, target });
 	};
 
-	// Live routes indexed by port, protocol, and hostname
+	// Index live routes by port, protocol, and hostname
 	const liveRoutes = new Map<string, ProxyRoute>();
 	for (const route of topology.routes) {
 		liveRoutes.set(liveKey(route.listenPort, route.protocol, route.hostname), route);
 	}
 
-	// Merged hostname groups per service drive the route column
+	// Group hostnames per service for the route column
 	const services = groupServices(topology.reservations, topology.routes);
 
 	const anyActive = topology.proxyEnabled && running;
 	const trunkCls = anyActive ? 'topo-edge-ok' : 'topo-edge-idle';
 
-	// Outside world flows in through the router
+	// Internet and router entry nodes
 	addNode('internet', 'internet', 0, HEIGHTS.internet, 0, {
 		publicIp: topology.publicIp,
 		selection: { kind: 'internet' }
@@ -419,7 +418,7 @@ export function buildGraph(
 		{ group: 'panel' }
 	);
 
-	// Reservations split by kind before building lanes
+	// Partition reservations by routing kind
 	const socketRes: NetworkReservation[] = [];
 	const routedRes: NetworkReservation[] = [];
 	const relayRes: NetworkReservation[] = [];
@@ -441,7 +440,7 @@ export function buildGraph(
 		}
 	}
 
-	// Listener nodes join socket reservations with their rows
+	// Map listener configs by ID for lookup
 	const rowsById = new Map(
 		listeners.filter((l) => l.listener).map((l) => [l.listener!.id, l.listener!])
 	);
@@ -485,7 +484,7 @@ export function buildGraph(
 		});
 	}
 
-	// Lanes keyed per port and protocol
+	// Protocol lane grouped by port and protocol
 	interface Lane {
 		port: number;
 		protocol: ModuleProtocol;
@@ -508,7 +507,7 @@ export function buildGraph(
 		laneFor(route.listenPort, route.protocol).liveStates.push(route);
 	}
 
-	// Ports carrying lanes always show a listener node
+	// Ensure every active port has a listener node
 	const lanePorts = new Set([...lanes.values()].map((l) => l.port));
 	for (const port of lanePorts) {
 		if (listenerEntries.some((l) => l.port === port)) continue;
@@ -528,7 +527,7 @@ export function buildGraph(
 		(a, b) => a.port - b.port || LANE_ORDER.indexOf(a.protocol) - LANE_ORDER.indexOf(b.protocol)
 	);
 
-	// Lane class prefers the healthiest live route
+	// Pick lane CSS class from healthiest route
 	const laneClass = (lane: Lane): string => {
 		if (!running) return 'topo-edge-idle';
 		let cls = 'topo-edge-idle';
@@ -581,7 +580,7 @@ export function buildGraph(
 		addEdge('router', entry.id, cls, false);
 	}
 
-	// Add listener affordance closes the listener column
+	// Append add-listener action node to listener column
 	if (topology.proxyEnabled) {
 		addNode('add-listener', 'action', 2, HEIGHTS.action, 0, {
 			label: 'Add listener',
@@ -589,11 +588,11 @@ export function buildGraph(
 		} satisfies ActionNodeData);
 	}
 
-	// Backend targets collected while wiring lanes
+	// Track backend nodes referenced by wired lanes
 	const backendBand = new Map<string, number>();
 	const backendTargets = new Map<string, { kind: 'server' | 'module'; id: string }>();
 	const targetBackend = (ownerKind: NetworkOwnerKind, ownerId: string, band: number): string => {
-		// Panel routes land on the fixed panel backend node
+		// Route panel traffic to fixed panel node
 		if (ownerKind === NetworkOwnerKind.PANEL) {
 			return 'panel';
 		}
@@ -604,7 +603,7 @@ export function buildGraph(
 		return nodeId;
 	};
 
-	// Relay lanes forward straight from listener to backend
+	// Connect relay lanes directly from listener to backend
 	for (const lane of laneList) {
 		if (!isRelayProtocol(lane.protocol)) continue;
 		const listenerNode = listenerNodeByPort.get(lane.port);
@@ -631,7 +630,7 @@ export function buildGraph(
 		}
 	}
 
-	// One node per service, names collapse to a summary
+	// Create one service node summarizing all its hostnames
 	const routedServices = services
 		.filter((svc) => !svc.relay)
 		.sort(
@@ -646,7 +645,7 @@ export function buildGraph(
 		const backend = targetBackend(svc.ownerKind, svc.ownerId, 0);
 		const allNames = [...svc.hostnames, ...svc.staleHostnames];
 
-		// Catch all services forward straight to their backend
+		// Connect catch-all services directly from listener to backend
 		if (allNames.length === 0) {
 			addEdge(listenerNode, backend, routeCls, animated);
 			continue;
@@ -676,7 +675,7 @@ export function buildGraph(
 		addEdge(id, backend, routeCls, animated);
 	}
 
-	// Direct binds sit in their own band below
+	// Place direct port bindings in lower layout band
 	const extraPorts = new Map<string, ExposedPort[]>();
 	const pushExtra = (owner: string, entry: ExposedPort) => {
 		const list = extraPorts.get(owner) ?? [];
@@ -687,7 +686,7 @@ export function buildGraph(
 	for (const res of exclusiveRes) {
 		if (res.ownerKind === NetworkOwnerKind.SERVER) {
 			const server = serversById.get(res.ownerId);
-			// Rcon shadow binds stay off the map
+			// Hide automatic RCON port bindings from topology
 			if (server && res.port === server.port + 10 && res.transport === NetworkTransport.TCP) {
 				continue;
 			}
@@ -716,7 +715,7 @@ export function buildGraph(
 			res.ownerKind === NetworkOwnerKind.SERVER
 				? serversById.get(res.ownerId)
 				: modulesById.get(res.ownerId);
-		// Path tone follows the owner container state
+		// Derive edge style from owner container status
 		let live = false;
 		let cls = 'topo-edge-idle';
 		if (res.ownerKind === NetworkOwnerKind.SERVER) {
@@ -742,7 +741,7 @@ export function buildGraph(
 		addEdge(id, backend, cls, false);
 	}
 
-	// Server owned modules pull their parent onto the map
+	// Include parent server node for any displayed module
 	for (const [nodeId, target] of [...backendTargets]) {
 		if (target.kind !== 'module') continue;
 		const module = modulesById.get(target.id);
@@ -754,7 +753,7 @@ export function buildGraph(
 		}
 	}
 
-	// Backends land last, modules nest under their server
+	// Add backend nodes with modules grouped under servers
 	for (const [nodeId, target] of backendTargets) {
 		const band = backendBand.get(nodeId) ?? 0;
 		if (target.kind === 'server') {
@@ -803,10 +802,10 @@ export function buildGraph(
 		}
 	}
 
-	// Selection lights its traffic paths, everything else dims
+	// Highlight edges connected to selection and dim others
 	if (selection.kind !== 'overview') {
 		let seeds = activeIds;
-		// Lane chips light their whole listener subtree
+		// Highlight full listener subtree when a lane is selected
 		if (selection.kind === 'lane') {
 			const listenerNode = listenerNodeByPort.get(selection.port);
 			seeds = listenerNode ? [listenerNode] : [];
@@ -838,7 +837,6 @@ export function buildGraph(
 			walk(seeds, false);
 			for (const edge of edges) {
 				if (onPath.has(edge.id)) {
-					// Animation direction mirrors traffic flow
 					edge.animated = true;
 				} else {
 					edge.animated = false;
@@ -848,7 +846,7 @@ export function buildGraph(
 		}
 	}
 
-	// Dragged nodes keep their saved spots after rebuilds
+	// Restore user-dragged node positions after layout
 	const positions = layoutColumns(items, layoutEdges);
 	for (const [id, pos] of Object.entries(moved)) {
 		if (nodeIds.has(id)) positions.set(id, { x: pos.x, y: pos.y });
@@ -858,7 +856,7 @@ export function buildGraph(
 		if (pos) node.position = pos;
 	}
 
-	// Zone bands wrap each stage of the traffic path
+	// Create background zone boxes around each column group
 	const bounds = contentBounds(items, positions);
 	const zoneSpecs = [
 		{ id: 'zone:internet', label: 'Internet', sub: 'public network' },
@@ -891,7 +889,7 @@ export function buildGraph(
 	return { nodes: [...zoneNodes, ...nodes], edges };
 }
 
-// Refits zone bands to wherever nodes sit right now
+// Recalculate zone bounds from current node positions
 export function updateZoneNodes(all: Node[], dragging: Node[]): Node[] {
 	const positions = new Map<string, { x: number; y: number }>();
 	const zoneItems: ZoneItem[] = [];
@@ -904,7 +902,7 @@ export function updateZoneNodes(all: Node[], dragging: Node[]): Node[] {
 			height: Number(node.data.h ?? 0)
 		});
 	}
-	// Drag events carry fresher positions than the bound list
+	// Prefer live drag event positions over cached node state
 	for (const node of dragging) {
 		if (positions.has(node.id)) positions.set(node.id, node.position);
 	}

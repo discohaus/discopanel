@@ -8,7 +8,7 @@ import (
 
 var conditionOperators = []string{"==", "!=", "<=", ">=", "<", ">"}
 
-// Splits on the operator before substitution, values stay opaque
+// Evaluates comparison condition after substituting each side
 func EvaluateCondition(condition string, ctx *Context) (bool, error) {
 	var lhs, operator, rhs string
 	for _, op := range conditionOperators {
@@ -25,7 +25,7 @@ func EvaluateCondition(condition string, ctx *Context) (bool, error) {
 	return compareValues(actual, operator, expected)
 }
 
-// Numeric when both sides parse, string equality otherwise
+// Compares numerically when both parse, else case-insensitive equality
 func compareValues(actual, operator, expected string) (bool, error) {
 	actualNum, actualErr := strconv.ParseFloat(actual, 64)
 	expectedNum, expectedErr := strconv.ParseFloat(expected, 64)

@@ -10,11 +10,11 @@ import (
 	"gorm.io/gorm"
 )
 
-// Prints the sqlite DDL atlas diffs migrations against
+// Prints SQLite schema DDL generated from GORM models
 func main() {
 	out := flag.String("out", "", "schema file to write, stdout when empty")
 	flag.Parse()
-	// Foreign keys stay off, store sweeps child rows itself
+	// Disable foreign keys because store deletes child rows
 	loader := gormschema.New("sqlite", gormschema.WithConfig(&gorm.Config{
 		DisableForeignKeyConstraintWhenMigrating: true,
 	}))

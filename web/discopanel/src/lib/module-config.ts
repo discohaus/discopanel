@@ -6,20 +6,20 @@ export interface ConfigFieldIssue {
 	severity: ModuleConfigSeverity;
 }
 
-// Mirrors backend envTruthy semantics
+// Matches backend envTruthy parsing
 function envTruthy(value: string | undefined): boolean {
 	const v = (value ?? '').trim().toLowerCase();
 	return v !== '' && v !== 'false' && v !== '0';
 }
 
-// Falls back to warn when severity is unspecified
+// Defaults unspecified severity to WARN
 export function fieldSeverity(field: ModuleConfigField): ModuleConfigSeverity {
 	return field.severity === ModuleConfigSeverity.UNSPECIFIED
 		? ModuleConfigSeverity.WARN
 		: field.severity;
 }
 
-// Mirrors backend checks, alias values defer to the server
+// Validates config fields locally while skipping template aliases
 export function evaluateConfigField(
 	field: ModuleConfigField,
 	values: Record<string, string>
@@ -63,13 +63,13 @@ export function evaluateConfigField(
 				};
 			}
 		} catch {
-			// Server rejects uncompilable patterns at template save
+			// Invalid regex patterns are rejected on save
 		}
 	}
 	return null;
 }
 
-// Buckets fields by group preserving declaration order
+// Groups config fields while preserving declaration order
 export function groupedConfigFields(fields: ModuleConfigField[]): [string, ModuleConfigField[]][] {
 	const groups: [string, ModuleConfigField[]][] = [];
 	for (const field of fields) {

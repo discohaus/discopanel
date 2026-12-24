@@ -17,8 +17,7 @@ import (
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-// Names every install needs to resolve: the registry, the hub, and the upstream route in use
-// GitHub joins the list only while it is the release source
+// Returns hostnames required for DNS connectivity checks
 func (r *Runner) dnsProbeHosts() []string {
 	hosts := []string{"ghcr.io", bareHost(hub.SupportHost())}
 	for _, h := range hub.UpstreamHosts() {
@@ -31,13 +30,13 @@ func (r *Runner) dnsProbeHosts() []string {
 	return slices.Compact(hosts)
 }
 
-// Per name and per probe deadlines
+// DNS lookup timeout and clock skew threshold
 const (
 	lookupTimeout = 5 * time.Second
 	clockSkewWarn = 2 * time.Minute
 )
 
-// Resolves one name under its own deadline
+// Resolves hostname IP addresses with per-lookup timeout
 func lookup(ctx context.Context, name string) ([]net.IP, error) {
 	lctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
@@ -52,7 +51,7 @@ func lookup(ctx context.Context, name string) ([]net.IP, error) {
 	return ips, nil
 }
 
-// Resolves the upstream names the panel depends on
+// Checks DNS resolution for required upstream hostnames
 func (r *Runner) checkDNS(ctx context.Context, c *check) {
 	nameservers, search := readResolvConf()
 	c.fact("nameservers", strings.Join(nameservers, ", "))
@@ -107,7 +106,7 @@ func (r *Runner) checkDNS(ctx context.Context, c *check) {
 	}
 }
 
-// Confirms outbound https works and the clock is sane
+// Verifies outbound HTTPS access and checks clock skew
 func (r *Runner) checkInternet(ctx context.Context, c *check) {
 	targets := []struct{ name, url string }{
 		{"github", "https://api.github.com/"},
@@ -153,7 +152,7 @@ func (r *Runner) checkInternet(ctx context.Context, c *check) {
 	}
 }
 
-// Classifies the public address and probes the router
+// Checks public IP, CGNAT, and router UPnP status
 func (r *Runner) checkNAT(ctx context.Context, c *check) {
 	if r.proxy == nil {
 		c.skip("Proxy manager unavailable")
@@ -211,7 +210,7 @@ func (r *Runner) checkNAT(ctx context.Context, c *check) {
 	}
 }
 
-// Verifies the panel and every enabled listener are bound
+// Verifies panel and enabled proxy listener ports are bound
 func (r *Runner) checkListeningPorts(ctx context.Context, c *check) {
 	if r.proxy == nil {
 		c.skip("Proxy manager unavailable")
@@ -289,7 +288,7 @@ func (r *Runner) checkListeningPorts(ctx context.Context, c *check) {
 	c.fix(strings.Join(fixes, " "), docsProxy)
 }
 
-// One inbound port reachability probe
+// Target port for external reachability check
 type forwardTarget struct {
 	port     int
 	label    string
@@ -297,7 +296,7 @@ type forwardTarget struct {
 	hostname string
 }
 
-// Routed minecraft hostname on a port, probe name otherwise
+// Returns first Minecraft hostname on port or probe fallback
 func (r *Runner) listenerHostname(port int) string {
 	for _, e := range r.proxy.RouteEntries() {
 		if e.Port == port && e.Route != nil && e.Route.Protocol == v1.ModuleProtocol_MODULE_PROTOCOL_MINECRAFT && e.Route.Hostname != "" {
@@ -307,7 +306,7 @@ func (r *Runner) listenerHostname(port int) string {
 	return proxy.ProbeHostname
 }
 
-// Ports players and browsers must reach from outside
+// Collects public panel, listener, and server ports to test
 func (r *Runner) forwardTargets(ctx context.Context) []forwardTarget {
 	var targets []forwardTarget
 	seen := map[int]bool{}
@@ -342,18 +341,18 @@ func (r *Runner) forwardTargets(ctx context.Context) []forwardTarget {
 	return targets
 }
 
-// What the hub saw when it connected back to one port
+// Result of one external port reachability probe
 type forwardOutcome struct {
 	reachable bool
 	latency   time.Duration
 	observed  string
-	// Why the hub could not connect
+	// Failure reason reported by reachability relay
 	reason string
-	// The relay call itself failed, the port stays untested
+	// Set when relay request itself failed
 	relayErr error
 }
 
-// Asks the hub's reachability relay to connect back to one port on this panel's public address
+// Probes external reachability of one port via hub relay
 func (r *Runner) probeForwardExternal(ctx context.Context, t forwardTarget) forwardOutcome {
 	protocol := "tcp"
 	if t.mc {
@@ -371,7 +370,7 @@ func (r *Runner) probeForwardExternal(ctx context.Context, t forwardTarget) forw
 	}
 }
 
-// One line for a failed relay call
+// Formats hub relay error message
 func describeRelayErr(err error) string {
 	if he := hub.AsError(err); he != nil {
 		return he.Error()
@@ -379,7 +378,7 @@ func describeRelayErr(err error) string {
 	return describeNetErr(err)
 }
 
-// Tries every public facing port from outside the network through the hub's relay
+// Checks external port forwarding through the hub relay
 func (r *Runner) checkForwarding(ctx context.Context, c *check) {
 	if r.proxy == nil {
 		c.skip("Proxy manager unavailable")
@@ -411,7 +410,7 @@ func (r *Runner) checkForwarding(ctx context.Context, c *check) {
 	}
 	wg.Wait()
 
-	// Panel port often stays private on purpose
+	// Panel port is often intentionally LAN-only
 	var ok, failed []string
 	var failedPorts, untested []string
 	panelHidden := false
@@ -476,7 +475,7 @@ func (r *Runner) checkForwarding(ctx context.Context, c *check) {
 	}
 }
 
-// True for agent reachability names that never need public DNS
+// Reports whether hostname is local infrastructure needing no DNS
 func infraName(name string) bool {
 	if net.ParseIP(name) != nil || !strings.Contains(name, ".") {
 		return true
@@ -484,7 +483,7 @@ func infraName(name string) bool {
 	return name == "host.docker.internal"
 }
 
-// Hostnames the proxy answers on, keyed by lane use
+// Collects configured public hostnames and marks Minecraft ones
 func (r *Runner) configuredHostnames(ctx context.Context) (map[string]bool, []string) {
 	mcNames := map[string]bool{}
 	seen := map[string]bool{}
@@ -522,7 +521,7 @@ func (r *Runner) configuredHostnames(ctx context.Context) (map[string]bool, []st
 	return mcNames, names
 }
 
-// Verifies configured hostnames resolve to this install
+// Verifies configured hostnames resolve to this server IP
 func (r *Runner) checkHostnames(ctx context.Context, c *check) {
 	if r.proxy == nil {
 		c.skip("Proxy manager unavailable")

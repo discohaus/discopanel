@@ -6,16 +6,16 @@ import (
 	"time"
 )
 
-// How long a reroute claim outlives its kick
+// Default TTL for pending player transfer intents
 const defaultIntentTTL = 2 * time.Minute
 
-// One pending reroute for a kicked player
+// Pending server transfer for a reconnecting player
 type transferIntent struct {
 	serverID string
 	expires  time.Time
 }
 
-// Pending reroutes keyed by lowercase player name
+// Stores pending player transfers keyed by lowercase name
 type IntentTable struct {
 	mu sync.Mutex
 	m  map[string]transferIntent
@@ -25,7 +25,7 @@ func NewIntentTable() *IntentTable {
 	return &IntentTable{m: make(map[string]transferIntent)}
 }
 
-// Remembers where a player goes on reconnect
+// Stores target server ID for a player's next join
 func (t *IntentTable) Put(player, serverID string, ttl time.Duration) {
 	if player == "" || serverID == "" {
 		return
@@ -42,7 +42,7 @@ func (t *IntentTable) Put(player, serverID string, ttl time.Duration) {
 	t.mu.Unlock()
 }
 
-// Burns and returns a pending reroute once
+// Consumes and returns a player's pending target server
 func (t *IntentTable) Claim(player string) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -56,7 +56,7 @@ func (t *IntentTable) Claim(player string) (string, bool) {
 	return intent.serverID, true
 }
 
-// Drops expired entries, callers hold the lock
+// Removes expired intents while caller holds mutex
 func (t *IntentTable) sweepLocked() {
 	now := time.Now()
 	for key, intent := range t.m {

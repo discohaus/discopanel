@@ -84,7 +84,7 @@
 
 	let stats = $derived.by(() => {
 		const running = servers.filter((s) => s.status === ServerStatus.RUNNING);
-		// Offline servers keep stale tps, trust only live ones
+		// Only include running servers when averaging TPS
 		const withTps = running.filter((s) => s.tps && s.tps > 0);
 		return {
 			total: servers.length,
@@ -99,12 +99,12 @@
 		};
 	});
 
-	// Any sampled server carries the shared volume numbers
+	// All servers share the same host disk metrics
 	let hostDisk = $derived(servers.find((s) => Number(s.diskTotal) > 0));
 	let diskPercent = $derived(
 		hostDisk ? (Number(hostDisk.diskUsed) / Math.max(Number(hostDisk.diskTotal), 1)) * 100 : 0
 	);
-	// Host total anchors the bar, allocations as fallback
+	// Fall back to allocated RAM without host total
 	let memDenomMb = $derived(hostTotalMb > 0 ? hostTotalMb : stats.totalMemoryMb);
 	let memoryPercent = $derived(memDenomMb > 0 ? (stats.usedMemoryMb / memDenomMb) * 100 : 0);
 	let allocatedPercent = $derived(memDenomMb > 0 ? (stats.totalMemoryMb / memDenomMb) * 100 : 0);
@@ -125,7 +125,7 @@
 		)
 	);
 
-	// Live grid shows anything up or on its way up
+	// Include running, starting, provisioning, and paused servers
 	let liveServers = $derived(
 		sortServersByActivity([...servers]).filter(
 			(s) =>
@@ -136,7 +136,7 @@
 		)
 	);
 
-	// Offline servers with history, most recently seen first
+	// Stopped servers ordered by most recent start time
 	let recentlyOffline = $derived(
 		servers
 			.filter((s) => s.status === ServerStatus.STOPPED)

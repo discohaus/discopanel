@@ -38,21 +38,17 @@ type Scheduler struct {
 	log           *logger.Logger
 	checkInterval time.Duration
 
-	// State management
 	running  bool
 	mu       sync.RWMutex
 	stopChan chan struct{}
 	wg       sync.WaitGroup
 
-	// Execution tracking
-	runningExecutions map[string]context.CancelFunc // Maps execution id to its cancel func
-	inFlightTasks     map[string]bool               // Task ids currently executing
+	runningExecutions map[string]context.CancelFunc // Cancel functions keyed by execution ID
+	inFlightTasks     map[string]bool               // Currently running task IDs
 	executionMu       sync.RWMutex
 
-	// Cron parser
 	cronParser cron.Parser
 
-	// Stats
 	lastCheck time.Time
 	nextCheck time.Time
 }
@@ -123,14 +119,13 @@ func (s *Scheduler) Stop() error {
 	close(s.stopChan)
 	s.mu.Unlock()
 
-	// Cancel running executions first so the wait cannot hang
+	// Cancel active executions before waiting for goroutines
 	s.executionMu.Lock()
 	for _, cancel := range s.runningExecutions {
 		cancel()
 	}
 	s.executionMu.Unlock()
 
-	// Wait for the loop and task goroutines to finish
 	s.wg.Wait()
 
 	s.executionMu.Lock()
@@ -157,7 +152,6 @@ func (s *Scheduler) GetStatus() *v1.GetSchedulerStatusResponse {
 	runningCount := len(s.runningExecutions)
 	s.executionMu.RUnlock()
 
-	// Count active tasks
 	ctx := context.Background()
 	tasks, _ := s.store.ListScheduledTasks(ctx)
 	activeCount := 0
@@ -176,14 +170,13 @@ func (s *Scheduler) GetStatus() *v1.GetSchedulerStatusResponse {
 	}
 }
 
-// Main scheduler loop
 func (s *Scheduler) runLoop() {
 	defer s.wg.Done()
 
 	ticker := time.NewTicker(s.checkInterval)
 	defer ticker.Stop()
 
-	// Execution rows would otherwise grow forever
+	// Prune old task execution rows daily
 	pruneTicker := time.NewTicker(24 * time.Hour)
 	defer pruneTicker.Stop()
 	pruneExecutions := func() {
@@ -194,7 +187,6 @@ func (s *Scheduler) runLoop() {
 		}
 	}
 
-	// Run initial check
 	s.checkAndRunDueTasks()
 	pruneExecutions()
 
@@ -219,7 +211,6 @@ func (s *Scheduler) checkAndRunDueTasks() {
 
 	ctx := context.Background()
 
-	// Get all due tasks
 	tasks, err := s.store.ListDueScheduledTasks(ctx, v1.TaskStatus_TASK_STATUS_ENABLED, time.Now())
 	if err != nil {
 		s.log.Error("Failed to list due tasks: %v", err)
@@ -227,7 +218,6 @@ func (s *Scheduler) checkAndRunDueTasks() {
 	}
 
 	for _, task := range tasks {
-		// Execute task asynchronously
 		s.wg.Add(1)
 		go func(t *v1.ScheduledTask) {
 			defer s.wg.Done()
@@ -247,7 +237,7 @@ func (s *Scheduler) TriggerTask(ctx context.Context, taskID string) (*v1.TaskExe
 	return execution, err
 }
 
-// Schedulers subscription to the central event bus
+// Runs tasks subscribed to a server lifecycle event
 func (s *Scheduler) HandleServerEvent(ctx context.Context, event events.Event) {
 	tasks, err := s.store.ListEventTriggeredTasks(ctx, event.ServerId, event.Type)
 	if err != nil {
@@ -263,12 +253,12 @@ func (s *Scheduler) HandleServerEvent(ctx context.Context, event events.Event) {
 	}
 }
 
-// Runs a task from an event, threads type to webhooks
+// Executes an event-triggered task with event metadata
 func (s *Scheduler) executeTaskForEvent(task *v1.ScheduledTask, eventType v1.TriggeredEventType, eventData map[string]string) {
 	s.executeTask(task, v1.TaskTrigger_TASK_TRIGGER_EVENT, eventType, eventData)
 }
 
-// Marks a task in flight unless it already is
+// Claims a task execution slot if not already running
 func (s *Scheduler) tryBeginTask(taskID string) bool {
 	s.executionMu.Lock()
 	defer s.executionMu.Unlock()
@@ -279,14 +269,14 @@ func (s *Scheduler) tryBeginTask(taskID string) bool {
 	return true
 }
 
-// Clears the task's in-flight mark
+// Releases a task execution slot
 func (s *Scheduler) endTask(taskID string) {
 	s.executionMu.Lock()
 	delete(s.inFlightTasks, taskID)
 	s.executionMu.Unlock()
 }
 
-// Runs a single task, trigger names what drove it
+// Executes a task and records its execution history
 func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, eventType v1.TriggeredEventType, eventData map[string]string) (*v1.TaskExecution, error) {
 	ctx := context.Background()
 
@@ -296,16 +286,15 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 	}
 	defer s.endTask(task.Id)
 
-	// Advance schedule before running so re-listing never doubles
+	// Update next run before executing to prevent duplicate runs
 	if trigger == v1.TaskTrigger_TASK_TRIGGER_SCHEDULED {
 		s.updateNextRun(task)
 	}
 
-	// Check if server exists
 	server, err := s.store.GetServer(ctx, task.ServerId)
 	if err != nil {
 		s.log.Error("Task %s: server not found: %v", task.Name, err)
-		// Orphan tasks disable instead of erroring forever
+		// Disable orphaned tasks whose server was deleted
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			if derr := s.store.UpdateScheduledTaskFields(ctx, task.Id, map[string]any{"status": v1.TaskStatus_TASK_STATUS_DISABLED}); derr != nil {
 				s.log.Error("Task %s: failed to disable orphan task: %v", task.Name, derr)
@@ -315,11 +304,10 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 	}
 	s.store.HydrateProxyPorts(ctx, server)
 
-	// Checks if server is online, webhook tasks always fire
-	if task.RequireOnline && task.TaskType != v1.TaskType_TASK_TYPE_WEBHOOK && server.Status != v1.ServerStatus_SERVER_STATUS_RUNNING {
+	// Skip task when required server state is not met
+	if skipForServerState(task, trigger, eventType, eventData, server.Status) {
 		s.log.Debug("Task %s: skipped (server offline)", task.Name)
 
-		// Create skipped execution record
 		execution := &v1.TaskExecution{
 			Id:        uuid.New().String(),
 			TaskId:    task.Id,
@@ -334,7 +322,6 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 		return execution, nil
 	}
 
-	// Create execution record
 	execution := &v1.TaskExecution{
 		Id:        uuid.New().String(),
 		TaskId:    task.Id,
@@ -348,14 +335,12 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 		return nil, err
 	}
 
-	// Create cancellable context with timeout
 	timeout := time.Duration(task.Timeout) * time.Second
 	if timeout == 0 {
-		timeout = 5 * time.Minute // Default timeout
+		timeout = 5 * time.Minute
 	}
 	execCtx, cancel := context.WithTimeout(metrics.WithTrace(metrics.WithSource(ctx, "scheduler")), timeout)
 
-	// Track running execution
 	s.executionMu.Lock()
 	s.runningExecutions[execution.Id] = cancel
 	s.executionMu.Unlock()
@@ -369,7 +354,6 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 
 	s.log.Info("Task %s: executing on server %s (trigger: %s)", task.Name, server.Name, trigger)
 
-	// Executes the task, retrying on failure if configured
 	var output string
 	var execErr error
 
@@ -395,7 +379,6 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 		execution.RetryNum = int32(attempt + 1)
 	}
 
-	// Update execution record
 	endTime := time.Now()
 	execution.EndedAt = timestamppb.New(endTime)
 	execution.Duration = endTime.Sub(execution.StartedAt.AsTime()).Milliseconds()
@@ -423,7 +406,7 @@ func (s *Scheduler) executeTask(task *v1.ScheduledTask, trigger v1.TaskTrigger, 
 	return execution, execErr
 }
 
-// Dispatches a single execution attempt to its executor
+// Dispatches a task execution by task type
 func (s *Scheduler) runTaskType(ctx context.Context, server *v1.Server, task *v1.ScheduledTask, eventType v1.TriggeredEventType, eventData map[string]string) (string, error) {
 	switch task.TaskType {
 	case v1.TaskType_TASK_TYPE_COMMAND:
@@ -481,7 +464,7 @@ func (s *Scheduler) updateNextRun(task *v1.ScheduledTask) {
 			nextRun = &next
 		}
 	case v1.ScheduleType_SCHEDULE_TYPE_ONCE:
-		// Once tasks never repeat, disable on first fire
+		// Disable one-time tasks after running
 		task.Status = v1.TaskStatus_TASK_STATUS_DISABLED
 		status = v1.TaskStatus_TASK_STATUS_DISABLED
 		nextRun = nil
@@ -498,8 +481,6 @@ func (s *Scheduler) updateNextRun(task *v1.ScheduledTask) {
 		s.log.Error("Task %s: failed to persist next run: %v", task.Name, err)
 	}
 }
-
-// Task type executors
 
 func (s *Scheduler) executeCommandTask(ctx context.Context, server *v1.Server, task *v1.ScheduledTask) (string, error) {
 	config := task.GetCommandConfig()
@@ -540,16 +521,16 @@ func (s *Scheduler) executeStopTask(ctx context.Context, server *v1.Server, _ *v
 	return "server stopped successfully", nil
 }
 
-// Newest output bytes an execution record keeps
+// Max output bytes stored per task execution
 const maxTaskOutputBytes = 64 << 10
 
-// Keeps the newest output so one run cannot bloat records
+// Truncates task output keeping the trailing bytes
 func boundTaskOutput(output string) string {
 	tail, dropped := utils.TailString(output, maxTaskOutputBytes)
 	if dropped == 0 {
 		return output
 	}
-	// Resumes at a line boundary when one exists
+	// Align truncated output to next line boundary
 	if i := strings.IndexByte(tail, '\n'); i >= 0 && i+1 < len(tail) {
 		dropped += int64(i + 1)
 		tail = tail[i+1:]
@@ -558,7 +539,6 @@ func boundTaskOutput(output string) string {
 }
 
 func (s *Scheduler) executeScriptTask(ctx context.Context, server *v1.Server, task *v1.ScheduledTask) (string, error) {
-	// Script tasks execute inside the container
 	config := task.GetScriptConfig()
 
 	if config.GetScriptPath() == "" {
@@ -615,7 +595,7 @@ func (s *Scheduler) CalculateNextRun(task *v1.ScheduledTask) (*time.Time, error)
 		return &runAt, nil
 
 	case v1.ScheduleType_SCHEDULE_TYPE_EVENT:
-		// No scheduled time, execution is triggered via OnEvent
+		// Event tasks have no scheduled next run
 		return nil, nil
 
 	default:
@@ -635,13 +615,13 @@ func (s *Scheduler) executeWebhookTask(ctx context.Context, server *v1.Server, t
 		return "", fmt.Errorf("webhook URL is required")
 	}
 
-	// Event runs pass the firing event, schedules fall back
+	// Use firing event or fall back to configured trigger
 	event := eventType
 	if event == v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_UNSPECIFIED && len(task.EventTriggers) > 0 {
 		event = task.EventTriggers[0]
 	}
 
-	// Pull live count from metrics so payloads report players accurately
+	// Populate current online player count from metrics
 	if s.metrics != nil {
 		if m := s.metrics.GetMetrics(server.Id); m != nil {
 			server.PlayersOnline = int32(m.PlayersOnline)
@@ -659,4 +639,29 @@ func (s *Scheduler) executeWebhookTask(ctx context.Context, server *v1.Server, t
 		return output, nil
 	}
 	return output, fmt.Errorf("%s", result.ErrorMessage)
+}
+
+// Reports whether current server state should skip this task
+func skipForServerState(task *v1.ScheduledTask, trigger v1.TaskTrigger, eventType v1.TriggeredEventType, eventData map[string]string, status v1.ServerStatus) bool {
+	if needsOnlineServer(task, trigger, eventType) {
+		return status != v1.ServerStatus_SERVER_STATUS_RUNNING
+	}
+	// Skip stop-triggered backup when server is restarting
+	if task.RequireOnline && task.TaskType == v1.TaskType_TASK_TYPE_BACKUP &&
+		eventType == v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_STOP {
+		return eventData[events.StopReasonKey] == events.StopReasonRestart || status != v1.ServerStatus_SERVER_STATUS_STOPPED
+	}
+	return false
+}
+
+// Reports whether this task requires a running server
+func needsOnlineServer(task *v1.ScheduledTask, trigger v1.TaskTrigger, eventType v1.TriggeredEventType) bool {
+	if !task.RequireOnline || task.TaskType == v1.TaskType_TASK_TYPE_WEBHOOK {
+		return false
+	}
+	// Allow manual and stop-triggered backups on stopped servers
+	if task.TaskType == v1.TaskType_TASK_TYPE_BACKUP {
+		return trigger != v1.TaskTrigger_TASK_TRIGGER_MANUAL && eventType != v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_STOP
+	}
+	return true
 }

@@ -68,7 +68,6 @@
 	let deleteTarget = $state<IndexedModpack | null>(null);
 	let deleteOpen = $state(false);
 
-	// Dynamic filter options fetched from API
 	let gameVersions = $state<string[]>([]);
 	let modLoaders = $state<Array<{ value: string; label: string }>>([
 		{ value: '', label: 'All loaders' }
@@ -110,7 +109,6 @@
 		return Promise.all([searchModpacks(false), checkIndexerStatus()]);
 	}
 
-	// Switches between browse, favorites and uploaded views
 	function setView(next: 'browse' | 'favorites' | 'uploaded') {
 		view = next;
 	}
@@ -169,7 +167,6 @@
 		}
 		loading = true;
 		try {
-			// Fresh searches always restart at page one
 			if (resetPage) {
 				searchParams.page = 1;
 			}
@@ -208,7 +205,7 @@
 	// Debounce sync so indexers do not rate limit us
 	const syncModpacks = debounce(_syncModpacks, 1000, { leading: true, trailing: false });
 
-	// Searches while typing, links wait for enter
+	// Debounce keyword search while links submit on Enter
 	const autoSearch = debounce(() => {
 		if (!isPackURL(searchParams.query)) searchModpacks(true);
 	}, 350);
@@ -309,7 +306,7 @@
 				throw new Error('Upload completed but no session ID returned');
 			}
 
-			// Archive metadata names the pack, filename is the fallback
+			// Server derives pack name from archive metadata or filename
 			const result = await rpcClient.modpack.importUploadedModpack({
 				uploadSessionId: uploadResult.sessionId,
 				name: '',
@@ -373,7 +370,7 @@
 		return modpack.indexer;
 	}
 
-	// Uploaded packs list first in browse results
+	// Show uploaded packs before indexed results in browse view
 	let displayModpacks = $derived(
 		view === 'favorites'
 			? favorites
@@ -451,7 +448,7 @@
 		value={selectedIndexer}
 		onValueChange={(v: string | undefined) => {
 			selectedIndexer = v || 'modrinth';
-			// Undebounced so a fresh indexer always syncs
+			// Sync immediately when switching indexers
 			_syncModpacks();
 		}}
 		disabled={syncing}

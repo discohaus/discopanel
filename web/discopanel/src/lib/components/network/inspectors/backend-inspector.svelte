@@ -24,7 +24,7 @@
 	} = $props();
 
 	let name = $derived(server?.name ?? module?.name ?? '');
-	// Every routed name lists, unrouted falls back to the port
+	// List routed hostnames or fall back to direct port
 	let addresses = $derived.by(() => {
 		if (!server) return [];
 		if (server.proxyHostnames.length) {

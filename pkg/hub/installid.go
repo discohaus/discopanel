@@ -11,18 +11,17 @@ import (
 	"strings"
 )
 
-// File under the data dir that holds the install id
+// Filename storing the persisted install ID under data dir
 const InstallIDFile = "install_id"
 
-// Shape of an install id the hub accepts from this panel
 var installIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// True for 32 lowercase hex characters
+// Reports whether id is 32 lowercase hex characters
 func ValidInstallID(id string) bool {
 	return installIDPattern.MatchString(id)
 }
 
-// Draws a fresh install id from the system random source
+// Generates a random 32-character hex install ID
 func NewInstallID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -31,8 +30,7 @@ func NewInstallID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// Reads the persisted install id, minting one when the file is missing or malformed
-// The file is written owner only
+// Loads or generates a persisted install ID file
 func LoadInstallID(dataDir string) (string, error) {
 	path := filepath.Join(dataDir, InstallIDFile)
 	raw, err := os.ReadFile(path)

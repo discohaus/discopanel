@@ -28,7 +28,7 @@ func writeChunkResponse(w http.ResponseWriter, status int, resp *v1.UploadChunkR
 	_, _ = w.Write(data)
 }
 
-// Handles PUT upload streaming with bearer auth and resume offset
+// Handles streaming PUT uploads with bearer auth and resume
 func NewUploadStreamHandler(uploadManager *transfer.UploadManager, authManager *auth.Manager, enforcer *rbac.Enforcer, log *logger.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut {
@@ -36,28 +36,24 @@ func NewUploadStreamHandler(uploadManager *transfer.UploadManager, authManager *
 			return
 		}
 
-		// Extract session ID from path
 		sessionID := strings.TrimPrefix(r.URL.Path, "/api/v1/upload/")
 		if sessionID == "" || strings.Contains(sessionID, "/") {
 			http.Error(w, "invalid session_id", http.StatusBadRequest)
 			return
 		}
 
-		// Authenticate using the shared auth logic
 		user, err := authManager.AuthenticateFromHeader(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 
-		// Check RBAC uploads create permission
 		allowed, rbacErr := enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_UPLOADS, optionsv1.ActionType_ACTION_TYPE_CREATE, "*")
 		if rbacErr != nil || !allowed {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 
-		// Parse resume offset
 		offset := int64(0)
 		if offsetStr := r.Header.Get("X-Upload-Offset"); offsetStr != "" {
 			offset, err = strconv.ParseInt(offsetStr, 10, 64)
@@ -67,7 +63,7 @@ func NewUploadStreamHandler(uploadManager *transfer.UploadManager, authManager *
 			}
 		}
 
-		// Extend server read/write timeout
+		// Extend read and write deadlines for large uploads
 		rc := http.NewResponseController(w)
 		if err := rc.SetReadDeadline(time.Now().Add(30 * time.Minute)); err != nil {
 			log.Warn("Failed to set read deadline: %v", err)
@@ -76,7 +72,6 @@ func NewUploadStreamHandler(uploadManager *transfer.UploadManager, authManager *
 			log.Warn("Failed to set write deadline: %v", err)
 		}
 
-		// Stream request body into the upload session file
 		bytesWritten, completed, err := uploadManager.WriteStream(sessionID, r.Body, offset)
 		if err != nil {
 			log.Error("Stream upload error for session %s: %v", sessionID, err)

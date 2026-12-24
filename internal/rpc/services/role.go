@@ -87,7 +87,6 @@ func (s *RoleService) CreateRole(ctx context.Context, req *connect.Request[v1.Cr
 		return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("failed to create role"))
 	}
 
-	// Set initial permissions if provided
 	if len(msg.Permissions) > 0 {
 		for _, p := range msg.Permissions {
 			if p.ObjectId == "" {
@@ -134,7 +133,7 @@ func (s *RoleService) UpdateRole(ctx context.Context, req *connect.Request[v1.Up
 	}
 
 	if role.Name != oldName {
-		// Rename must follow through to assignments and policies
+		// Propagate role rename to user assignments and RBAC policies
 		if err := s.store.RenameRole(ctx, role, oldName); err != nil {
 			s.log.Error("Failed to rename role: %v", err)
 			return nil, connect.NewError(connect.CodeInternal, errors.New("failed to rename role"))
@@ -171,7 +170,6 @@ func (s *RoleService) DeleteRole(ctx context.Context, req *connect.Request[v1.De
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("cannot delete system role"))
 	}
 
-	// Remove all permissions for this role
 	_ = s.enforcer.SetPermissionsForRole(role.Name, nil)
 
 	if err := s.store.DeleteRole(ctx, msg.Id); err != nil {
@@ -194,7 +192,7 @@ func (s *RoleService) GetPermissionMatrix(ctx context.Context, req *connect.Requ
 		}
 	}
 
-	// Build resource_actions from rpc perm annotations
+	// Collect resource actions from RPC permission annotations
 	actionSet := make(map[optionsv1.ResourceType]map[optionsv1.ActionType]bool)
 	protometa.RangePerms(func(perm *optionsv1.RpcPerm) {
 		if perm.Resource == optionsv1.ResourceType_RESOURCE_TYPE_UNSPECIFIED {
@@ -226,11 +224,10 @@ func (s *RoleService) GetPermissionMatrix(ctx context.Context, req *connect.Requ
 		RolePermissions: rolePermsMap,
 	}
 
-	// Populates scopeable objects driven by ProcedurePermissions ObjectIDField
+	// Populate scopeable objects for object-scoped RPC permissions
 	if req.Msg.IncludeObjects {
 		type idName struct{ id, name string }
 
-		// Fetchers keyed by scope source resource
 		fetchers := map[optionsv1.ResourceType]func() []idName{
 			optionsv1.ResourceType_RESOURCE_TYPE_SERVERS: func() []idName {
 				items, err := s.store.ListServers(ctx)
@@ -300,7 +297,7 @@ func (s *RoleService) GetPermissionMatrix(ctx context.Context, req *connect.Requ
 			},
 		}
 
-		// Collects needed source resources, fetches each once
+		// Fetch each required scopeable resource type once
 		fetched := make(map[optionsv1.ResourceType][]idName)
 		allResources := protometa.Values[optionsv1.ResourceType]()
 		for _, res := range allResources {
@@ -313,7 +310,7 @@ func (s *RoleService) GetPermissionMatrix(ctx context.Context, req *connect.Requ
 			}
 		}
 
-		// Emits ScopeableObjects in stable resource order
+		// Build scopeable object list in deterministic order
 		var objects []*v1.ScopeableObject
 		for _, resource := range allResources {
 			source := protometa.ScopeSource(resource)

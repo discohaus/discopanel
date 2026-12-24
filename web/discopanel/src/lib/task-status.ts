@@ -4,7 +4,6 @@ import { ExecutionStatus, ExecutionStatusSchema } from '$lib/proto/discopanel/v1
 import { enumLabelOr } from '$lib/proto-meta';
 import { TONE_BADGE, type StatusTone } from '$lib/server-status';
 
-// Local icon and tone per execution status
 const EXECUTION_UI: Partial<Record<ExecutionStatus, { icon: typeof Clock; tone?: StatusTone }>> = {
 	[ExecutionStatus.COMPLETED]: { icon: CheckCircle2, tone: 'ok' },
 	[ExecutionStatus.FAILED]: { icon: XCircle, tone: 'danger' },
@@ -20,7 +19,6 @@ export interface ExecutionMeta {
 	class: string;
 }
 
-// Badge label, icon, and tone classes for one status
 export function executionMeta(status: ExecutionStatus): ExecutionMeta {
 	const ui = EXECUTION_UI[status] ?? { icon: Clock };
 	return {

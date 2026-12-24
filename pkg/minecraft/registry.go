@@ -12,18 +12,18 @@ import (
 	utils "github.com/discohaus/discopanel/pkg/utils"
 )
 
-// One row of loader facts keyed by proto enum
+// Metadata entry for a supported mod loader
 type LoaderInfo struct {
 	Info *v1.ModLoaderInfo
 	*optionsv1.LoaderMeta
 }
 
-// Proto enum this row describes
+// Returns the protobuf ModLoader enum value
 func (r LoaderInfo) Loader() v1.ModLoader {
 	return r.Info.Loader
 }
 
-// Rows sorted by category then enum number
+// Registered loaders sorted by category and enum value
 var registry []LoaderInfo
 
 var (
@@ -66,17 +66,17 @@ func init() {
 	}
 }
 
-// Row defining a manifest format, nil for unknown formats
+// Returns the loader defining a manifest dialect
 func definingLoader(dialect string) *LoaderInfo {
 	return dialectIndex[dialect]
 }
 
-// Returns every registry row in display order
+// Returns all registered loaders in display order
 func Loaders() []LoaderInfo {
 	return slices.Clone(registry)
 }
 
-// Returns a loader's row, unknown yields bare
+// Looks up metadata for a mod loader
 func LoaderFor(loader v1.ModLoader) LoaderInfo {
 	if row, ok := loaderIndex[loader]; ok {
 		return *row
@@ -93,7 +93,7 @@ func LoaderFor(loader v1.ModLoader) LoaderInfo {
 	}
 }
 
-// Pack source a loader installs from, unspecified when none
+// Returns the modpack source associated with a loader
 func PackSourceFor(loader v1.ModLoader) optionsv1.PackSource {
 	if row, ok := loaderIndex[loader]; ok {
 		return row.PackSource
@@ -101,7 +101,7 @@ func PackSourceFor(loader v1.ModLoader) optionsv1.PackSource {
 	return optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED
 }
 
-// Maps a pack source to its auto installing loader
+// Finds the mod loader for a pack source
 func LoaderForPackSource(src optionsv1.PackSource) (v1.ModLoader, bool) {
 	if src != optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED {
 		for i := range registry {
@@ -113,7 +113,7 @@ func LoaderForPackSource(src optionsv1.PackSource) (v1.ModLoader, bool) {
 	return v1.ModLoader_MOD_LOADER_UNSPECIFIED, false
 }
 
-// Splits manifest loader ids like forge-47.2.0
+// Parses a loader ID like forge-47.2.0
 func CutPackLoaderID(loaderID string) (v1.ModLoader, string, bool) {
 	name, version, _ := strings.Cut(loaderID, "-")
 	row, ok := nameIndex[strings.ToLower(name)]
@@ -123,7 +123,7 @@ func CutPackLoaderID(loaderID string) (v1.ModLoader, string, bool) {
 	return row.Loader(), version, true
 }
 
-// Loaders that define a manifest format, modpacks build on these
+// Returns names of loaders that define manifest formats
 func PackLoaderNames() []string {
 	var out []string
 	for i := range registry {
@@ -144,7 +144,7 @@ func GetModsPath(serverDataPath string, loader v1.ModLoader) string {
 	return filepath.Join(serverDataPath, dir)
 }
 
-// Checks if a file is a valid mod for loader
+// Reports whether a filename is a valid mod jar
 func IsValidModFile(filename string, loader v1.ModLoader) bool {
 	if LoaderFor(loader).ModsDirectory == "" {
 		return false
@@ -152,10 +152,10 @@ func IsValidModFile(filename string, loader v1.ModLoader) bool {
 	return strings.EqualFold(filepath.Ext(filename), ".jar")
 }
 
-// Fuzzy weight for modpack loader matches
+// Minimum fuzzy match score for modpack loader detection
 const modpackLoaderMatchThreshold = 0.6
 
-// Inspects candidate strings for modloader identification
+// Infers mod loader from candidate strings using fuzzy matching
 func DetectModpackLoader(candidates ...string) (v1.ModLoader, bool) {
 	best := ""
 	bestScore := 0.0

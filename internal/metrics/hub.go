@@ -17,10 +17,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/runtimespec"
 )
 
-// Feeds human-readable agent lines into a server's console stream
+// Callback that writes agent messages to server console
 type ConsoleSink func(serverID string, message string)
 
-// One live agent stream, hub owns the registry
+// Represents one connected agent telemetry stream
 type Session struct {
 	ServerID string
 	DataPath string
@@ -30,17 +30,17 @@ type Session struct {
 	once     sync.Once
 }
 
-// Returns panel-to-agent messages the RPC handler pumps into the stream
+// Returns outbound message channel for the stream handler
 func (s *Session) Outbound() <-chan *agentv1.PanelMessage {
 	return s.sendCh
 }
 
-// Reports session teardown to the RPC handler's send pump
+// Returns channel closed when the session ends
 func (s *Session) Closed() <-chan struct{} {
 	return s.closed
 }
 
-// Cancels the owning stream so displacement never leaks handlers
+// Closes session and cancels its stream context
 func (s *Session) close() {
 	s.once.Do(func() {
 		if s.cancel != nil {
@@ -72,7 +72,7 @@ func NewHub(collector *Collector, bus *events.Bus, rec *Recorder, log *logger.Lo
 	}
 }
 
-// Wires agent lifecycle lines into the server console stream
+// Sets console sink for agent lifecycle messages
 func (h *Hub) SetConsoleSink(sink ConsoleSink) {
 	h.mu.Lock()
 	h.sink = sink
@@ -88,7 +88,7 @@ func (h *Hub) console(serverID, format string, args ...any) {
 	}
 }
 
-// Registers a new live session, reconnect displaces the stale one
+// Registers a live session and closes any previous one
 func (h *Hub) Attach(serverID, dataPath string, hello *agentv1.Hello, cancel context.CancelFunc) *Session {
 	sess := &Session{
 		ServerID: serverID,
@@ -104,7 +104,7 @@ func (h *Hub) Attach(serverID, dataPath string, hello *agentv1.Hello, cancel con
 	if old != nil {
 		old.close()
 	}
-	// Durable stamp keeps replayed exits stale across panel restarts
+	// Load saved exit timestamp to ignore replayed exits
 	if stamp := readExitAck(dataPath); !stamp.IsZero() {
 		h.collector.SeedExitFloor(serverID, stamp)
 	}
@@ -115,7 +115,7 @@ func (h *Hub) Attach(serverID, dataPath string, hello *agentv1.Hello, cancel con
 	return sess
 }
 
-// Unregisters a session, no-op if a newer session displaced it
+// Unregisters session unless already replaced by a newer one
 func (h *Hub) Detach(serverID string, sess *Session) {
 	h.mu.Lock()
 	current := h.sessions[serverID] == sess
@@ -130,7 +130,7 @@ func (h *Hub) Detach(serverID string, sess *Session) {
 	}
 }
 
-// Reports whether a live agent session exists for the server
+// Reports whether an agent session is connected
 func (h *Hub) Connected(serverID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -158,7 +158,7 @@ func (h *Hub) sendToAgent(ctx context.Context, serverID string, msg *agentv1.Pan
 	}
 }
 
-// DataPath of the live session, empty when detached
+// Returns data path for connected session or empty string
 func (h *Hub) sessionDataPath(serverID string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -168,21 +168,21 @@ func (h *Hub) sessionDataPath(serverID string) string {
 	return ""
 }
 
-// Writes one command line to java stdin via supervisor
+// Sends a console command to server stdin via agent
 func (h *Hub) SendConsole(ctx context.Context, serverID, command string) error {
 	return h.sendToAgent(ctx, serverID, &agentv1.PanelMessage{Payload: &agentv1.PanelMessage_ConsoleCommand{
 		ConsoleCommand: &agentv1.ConsoleCommand{Command: command},
 	}})
 }
 
-// Broadcasts a chat message in game via the supervisor's tellraw
+// Sends an in-game chat message via agent
 func (h *Hub) SendChat(ctx context.Context, serverID, sender, message string) error {
 	return h.sendToAgent(ctx, serverID, &agentv1.PanelMessage{Payload: &agentv1.PanelMessage_ChatMessage{
 		ChatMessage: &agentv1.ChatMessage{Sender: sender, Message: message},
 	}})
 }
 
-// Ack lets the runtime stop replaying a delivered exit report
+// Acknowledges exit report so runtime stops replaying it
 func (h *Hub) ackExit(ctx context.Context, serverID string, exitedAtUnixMs int64) {
 	err := h.sendToAgent(ctx, serverID, &agentv1.PanelMessage{Payload: &agentv1.PanelMessage_ExitAck{
 		ExitAck: &agentv1.ExitAck{ExitedAtUnixMs: exitedAtUnixMs},
@@ -192,11 +192,11 @@ func (h *Hub) ackExit(ctx context.Context, serverID string, exitedAtUnixMs int64
 	}
 }
 
-// Routes one agent telemetry message to the collector and bus
+// Dispatches one agent message to collector and event bus
 func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.AgentMessage) {
 	switch p := msg.GetPayload().(type) {
 	case *agentv1.AgentMessage_Hello:
-		// Second hello on an open session means javaagent started
+		// JVM hello indicates the javaagent has attached
 		if p.Hello.GetSource() == agentv1.HelloSource_HELLO_SOURCE_JVM {
 			h.collector.SetAgentJvmActive(serverID, true)
 			h.console(serverID, "JVM telemetry active (disco-agent %s)", p.Hello.GetVersion())
@@ -212,7 +212,7 @@ func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.A
 		h.console(serverID, "server is shutting down")
 
 	case *agentv1.AgentMessage_Exited:
-		// Boot replay repeats the live report, skip stale copies
+		// Ignore replayed exit reports already processed
 		fresh := h.collector.ApplyAgentExit(serverID, p.Exited)
 		if fresh && p.Exited.GetCrashed() {
 			rctx := WithTrace(WithSource(ctx, "runtime"))
@@ -242,14 +242,14 @@ func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.A
 			}
 		}
 		if fresh {
-			// Stamp first so a lost ack never doubles the story
+			// Save ack timestamp before sending ack to avoid duplicates
 			if ms := p.Exited.GetExitedAtUnixMs(); ms > 0 {
 				if err := writeExitAck(h.sessionDataPath(serverID), time.UnixMilli(ms)); err != nil {
 					h.log.Debug("agent: exit ack stamp for server %s not written: %v", serverID, err)
 				}
 			}
 		}
-		// Acks off the recv loop so telemetry never stalls
+		// Send ack asynchronously so receive loop never blocks
 		go h.ackExit(ctx, serverID, p.Exited.GetExitedAtUnixMs())
 
 	case *agentv1.AgentMessage_ProcSample:
@@ -270,7 +270,7 @@ func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.A
 	}
 }
 
-// Plain words naming the mods a fatal error blamed
+// Formats up to three failing mods for display
 func fatalModSummary(fatal *agentv1.FatalError) string {
 	if fatal == nil {
 		return ""
@@ -302,7 +302,7 @@ func fatalModSummary(fatal *agentv1.FatalError) string {
 	return out
 }
 
-// Short human words for a loader failure key
+// Formats a short failure reason for one mod
 func failedModReason(fm *agentv1.FailedMod) string {
 	if strings.Contains(fm.GetReason(), "missingdependency") {
 		if args := fm.GetReasonArgs(); len(args) > 0 {
@@ -319,7 +319,7 @@ func failedModReason(fm *agentv1.FailedMod) string {
 	return ""
 }
 
-// Updates roster, emits bus event, replaces agent SLP diffing
+// Updates player roster and emits player event
 func (h *Hub) handlePlayerEvent(ctx context.Context, serverID string, ev *agentv1.PlayerEvent) {
 	player := ev.GetPlayer()
 	data := map[string]string{"player": player}
@@ -353,12 +353,12 @@ func (h *Hub) handlePlayerEvent(ctx context.Context, serverID string, ev *agentv
 	}
 }
 
-// Stamp file holds the acked exit time as unix millis
+// Returns path to saved exit ack timestamp file
 func exitAckPath(dataPath string) string {
 	return filepath.Join(dataPath, runtimespec.StateDir, "exit-ack.json")
 }
 
-// Reads the stamp, zero time when absent or unreadable
+// Reads saved exit ack timestamp or returns zero time
 func readExitAck(dataPath string) time.Time {
 	if dataPath == "" {
 		return time.Time{}
@@ -374,7 +374,7 @@ func readExitAck(dataPath string) time.Time {
 	return time.UnixMilli(ms)
 }
 
-// Persists the stamp so replays stay stale across panel restarts
+// Saves exit timestamp so replays stay ignored after restart
 func writeExitAck(dataPath string, exitedAt time.Time) error {
 	if dataPath == "" {
 		return nil

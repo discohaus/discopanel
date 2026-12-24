@@ -15,7 +15,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 )
 
-// Container flavors the panel may run inside
+// Container runtime environment identifiers
 const (
 	containerDocker = "docker"
 	containerPodman = "podman"
@@ -24,7 +24,7 @@ const (
 	containerWSL    = "wsl"
 )
 
-// Names of the container flavor, empty on bare metal
+// Detects container runtime environment or empty on bare metal
 func detectContainer() string {
 	if runtime.GOOS != "linux" {
 		return ""
@@ -51,15 +51,15 @@ func detectContainer() string {
 	return ""
 }
 
-// True when a container runtime wrote resolv.conf
+// Reports whether runtime uses Docker-style container DNS
 func dockerLike(kind string) bool {
 	return kind == containerDocker || kind == containerPodman
 }
 
-// Env names whose values never leave the host
+// Environment variable substrings redacted from diagnostic reports
 var secretEnvMarkers = []string{"SECRET", "PASSWORD", "TOKEN", "API_KEY", "APIKEY"}
 
-// Panel env overrides with secrets masked, sorted
+// Lists sorted panel environment overrides with secrets redacted
 func panelEnvOverrides() []string {
 	var out []string
 	for _, kv := range os.Environ() {
@@ -80,7 +80,7 @@ func panelEnvOverrides() []string {
 	return out
 }
 
-// Reports os, container, user, and paths as facts
+// Collects host OS, runtime, user, and path facts
 func (r *Runner) checkEnvironment(ctx context.Context, c *check) {
 	c.fact("os", runtime.GOOS)
 	c.fact("arch", runtime.GOARCH)
@@ -151,7 +151,7 @@ func (r *Runner) checkEnvironment(ctx context.Context, c *check) {
 	c.info("DiscoPanel %s running %s on %s/%s as %s", r.version, where, runtime.GOOS, runtime.GOARCH, who)
 }
 
-// Longest mount whose destination contains p
+// Finds most specific container mount covering path
 func bestMount(mounts []container.MountPoint, p string) *container.MountPoint {
 	var best *container.MountPoint
 	for i := range mounts {

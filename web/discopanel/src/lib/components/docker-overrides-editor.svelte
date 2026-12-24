@@ -44,7 +44,7 @@
 		value: string;
 	}
 
-	// Draft rows so blank keys never commit junk
+	// Draft rows prevent saving blank keys
 	let envRows = $state<KVRow[]>([]);
 	let labelRows = $state<KVRow[]>([]);
 	let suppressRowSync = false;
@@ -206,7 +206,7 @@
 			updates[key] = value;
 		}
 
-		// Proto metadata keys never count as user values
+		// Ignore protobuf metadata keys when checking values
 		const hasValues = Object.entries(updates).some(
 			([k, v]) =>
 				!k.startsWith('$') &&
@@ -672,7 +672,7 @@
 						<Input
 							id="log-driver"
 							type="text"
-							placeholder="local (default)"
+							placeholder="panel default"
 							value={overrides?.logDriver || ''}
 							onchange={(e) => {
 								const value = e.currentTarget.value;

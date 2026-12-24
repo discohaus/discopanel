@@ -26,7 +26,7 @@
 	let values = $state<Record<string, string>>({});
 	let submittingId = $state<string | null>(null);
 
-	// Drops stale values when the prompt set changes
+	// Remove stale input values when prompts change
 	$effect(() => {
 		const ids = new Set(prompts.map((p) => p.moduleId));
 		for (const key of Object.keys(values)) {
@@ -34,7 +34,7 @@
 		}
 	});
 
-	// Closes itself once nothing is waiting anymore
+	// Close dialog once all prompts are resolved
 	$effect(() => {
 		if (open && prompts.length === 0) {
 			open = false;

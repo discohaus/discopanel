@@ -8,7 +8,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/packet"
 )
 
-// One config dialect spoken through plugin channels
+// Plugin-channel handshake probe during configuration phase
 type dialectProbe struct {
 	query   string
 	body    []byte
@@ -16,7 +16,7 @@ type dialectProbe struct {
 	reshape func(reply []byte) ([]byte, error)
 }
 
-// Probes each dialect the era defines
+// Returns plugin-channel probes required for a protocol
 func dialectProbes(protocol int32) []dialectProbe {
 	switch {
 	case protocol == 765:
@@ -37,7 +37,7 @@ func dialectProbes(protocol int32) []dialectProbe {
 	return nil
 }
 
-// Component fields of one paired set entry
+// Reads one entry from a NeoForge channel declaration
 func readSetComponent(rd *bytes.Reader) (string, bool, string, error) {
 	id, err := packet.ReadString(rd)
 	if err != nil {
@@ -59,7 +59,7 @@ func readSetComponent(rd *bytes.Reader) (string, bool, string, error) {
 	return id, hasVer, ver, nil
 }
 
-// Eats the flow ordinal and optional flag
+// Skips flow direction and optional flag fields
 func skipFlowAndOptional(rd *bytes.Reader) error {
 	hasFlow, err := packet.ReadBool(rd)
 	if err != nil {
@@ -74,7 +74,7 @@ func skipFlowAndOptional(rd *bytes.Reader) error {
 	return err
 }
 
-// Replays a paired set declaration as accepted
+// Echoes 1.20.4 NeoForge channel sets as accepted
 func reshapeSetsDecl(reply []byte) ([]byte, error) {
 	rd := bytes.NewReader(reply)
 	var out bytes.Buffer
@@ -102,7 +102,7 @@ func reshapeSetsDecl(reply []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// Replays a keyed map declaration as accepted
+// Echoes 1.20.5+ NeoForge channel map as accepted
 func reshapeMapDecl(reply []byte) ([]byte, error) {
 	rd := bytes.NewReader(reply)
 	var out bytes.Buffer

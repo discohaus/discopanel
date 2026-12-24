@@ -35,11 +35,27 @@ DiscoPanel creates Docker bind mounts for each managed Minecraft server. When Di
 
 These **must** correspond to the same volume entry. If your compose file maps `/srv/minecraft/data:/app/data`, then set `DISCOPANEL_HOST_DATA_PATH=/srv/minecraft/data`.
 
+:::caution[Changing DISCOPANEL_DATA_DIR]
+The database does not follow `DISCOPANEL_DATA_DIR`. It stays at `/app/data/discopanel.db` (and the panel log at `/app/data/discopanel.log`) unless you also set `DISCOPANEL_DATABASE_PATH` and `DISCOPANEL_LOGGING_FILE_PATH`. Point the data dir at a different mount without them and the database stays behind at `/app/data`, outside your volume. The panel then starts on a new, empty database showing first-user setup, and loses it whenever the container is recreated. See [Moving the data directory](/configuration/#moving-the-data-directory).
+:::
+
 :::caution[SELinux]
-On Fedora, RHEL, CentOS, etc., append `:z` to volume mounts:
+On Fedora, RHEL, CentOS, Rocky, etc. with SELinux enforcing, append `:z` to the data volume mounts:
 ```yaml
-- /var/run/docker.sock:/var/run/docker.sock:z
+- /opt/discopanel/data:/app/data:z
+- /opt/discopanel/backups:/app/backups:z
+- /tmp/discopanel:/app/tmp:z
 ```
+Then uncomment the `security_opt` block at the top of the service so the panel can use the Docker socket:
+```yaml
+security_opt:
+  - label=disable
+```
+Adding `:z` to the socket mount is not enough. Relabelling the socket does not grant access, and the panel still gets "permission denied" from the daemon.
+:::
+
+:::note[Podman]
+DiscoPanel talks to Podman through its Docker compatible API socket. Enable it (`systemctl --user enable --now podman.socket` for rootless Podman) and mount that socket in place of `/var/run/docker.sock`, or point `docker.host` at it. Server and module containers get the `json-file` log driver automatically, because Podman has no `local` driver. Set `docker.log_driver` to choose another.
 :::
 
 Once running, open **http://\<your-host\>:8080** and create your admin account.

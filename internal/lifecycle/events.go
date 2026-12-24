@@ -72,7 +72,7 @@ func (m *Manager) resetRoster(serverID string) {
 	m.rosterMu.Unlock()
 }
 
-// Records a join, true if first connect since start
+// Records player join and reports first connect since start
 func (m *Manager) trackJoin(serverID, player string) bool {
 	m.rosterMu.Lock()
 	defer m.rosterMu.Unlock()
@@ -89,7 +89,7 @@ func (m *Manager) trackJoin(serverID, player string) bool {
 	return false
 }
 
-// Records a leave, true when server is now empty
+// Records player leave and reports when server is empty
 func (m *Manager) trackLeave(serverID, player string) bool {
 	m.rosterMu.Lock()
 	defer m.rosterMu.Unlock()
@@ -99,12 +99,10 @@ func (m *Manager) trackLeave(serverID, player string) bool {
 	return len(m.roster[serverID]) == 0
 }
 
-// --- proxy wake gate -------------------------------------------------------
-
-// Compile-time check that Manager implements the proxy's wake gate
+// Verifies Manager implements proxy ServerGate
 var _ proxy.ServerGate = (*Manager)(nil)
 
-// Reports whether server is paused, with data for sleeping status
+// Returns sleeping proxy info when server is paused
 func (m *Manager) SleepingInfo(serverID string) (*proxy.SleepingServer, bool) {
 	if !m.isPausedFast(serverID) {
 		return nil, false
@@ -129,14 +127,14 @@ func (m *Manager) SleepingInfo(serverID string) (*proxy.SleepingServer, bool) {
 	}, true
 }
 
-// Resumes a paused server for an incoming login (hot path)
+// Resumes paused server on incoming login
 func (m *Manager) WakeServer(ctx context.Context, serverID string) error {
 	return m.Wake(metrics.WithTrace(metrics.WithSource(ctx, "wake-on-connect")), serverID)
 }
 
 // Cold-starts a stopped server asynchronously for wake-on-connect login
 func (m *Manager) StartServer(serverID string) error {
-	// Busy servers need no second start
+	// Ignore if server is already transitioning
 	if err := m.BeginStart(serverID); err != nil {
 		return nil
 	}

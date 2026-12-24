@@ -19,7 +19,7 @@ import (
 
 const verifyTimeout = 6 * time.Minute
 
-// Joins the hub codec with the official client for one version
+// Launches the official Minecraft client against a local hub
 func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	javaBin := fs.String("java", "java", "java binary able to run the client")
@@ -90,7 +90,7 @@ func runVerify(args []string) error {
 	case <-ctx.Done():
 		result = fmt.Errorf("no verdict within %s", verifyTimeout)
 	}
-	// Grace lets the client log its disconnect reason
+	// Wait briefly so the client flushes disconnect logs
 	select {
 	case <-clientExit:
 	case <-time.After(5 * time.Second):
@@ -104,7 +104,7 @@ func runVerify(args []string) error {
 	return nil
 }
 
-// Disconnect and packet errors the client logged
+// Extracts disconnect and packet error lines from client log
 func clientReasons(path string) string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -197,7 +197,7 @@ func prepareClient(javaBin, dir string, meta *versionMeta) ([]string, error) {
 	return cmd, nil
 }
 
-// Options keeping the client out of first launch screens and vsync waits
+// Client options suppressing onboarding screens, tutorial, and vsync
 var clientOptions = map[string]string{
 	"onboardAccessibility":   "false",
 	"enableVsync":            "false",
@@ -207,7 +207,7 @@ var clientOptions = map[string]string{
 	"pauseOnLostFocus":       "false",
 }
 
-// Merges the verifier options over whatever the client saved
+// Writes client options overriding defaults for automated verification
 func writeClientOptions(path string) error {
 	var lines []string
 	seen := map[string]bool{}
@@ -236,7 +236,7 @@ func writeClientOptions(path string) error {
 
 const assetBase = "https://resources.download.minecraft.net/"
 
-// Fetches every indexed asset the renderer can touch, sounds excluded
+// Downloads non-sound client assets from the asset index
 func downloadAssets(indexPath, objects string) error {
 	var index struct {
 		Objects map[string]struct {
@@ -282,7 +282,7 @@ func offlineHex(name string) string {
 	return fmt.Sprintf("%x", id[:])
 }
 
-// Linux is the only platform the verifier launches on
+// Reports whether library OS rules allow Linux
 func libraryAllowed(lib library) bool {
 	for _, r := range lib.Rules {
 		if r.OS == nil {

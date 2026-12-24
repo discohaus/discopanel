@@ -9,7 +9,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/runtimespec"
 )
 
-// Dialects the server's platform reads, declared else observed
+// Returns supported manifest dialects for a server loader
 func ResolveDialects(loader v1.ModLoader, dataPath, modsDir string) []string {
 	if row, ok := loaderIndex[loader]; ok && len(row.Dialects) > 0 {
 		return slices.Clone(row.Dialects)
@@ -17,7 +17,7 @@ func ResolveDialects(loader v1.ModLoader, dataPath, modsDir string) []string {
 	return DetectDialects(dataPath, modsDir)
 }
 
-// Observes dialects from the install when nothing is declared
+// Detects manifest dialects from launch spec, markers, or jars
 func DetectDialects(dataPath, modsDir string) []string {
 	if dataPath != "" {
 		if spec, err := runtimespec.ReadLaunchSpec(dataPath); err == nil && spec != nil {
@@ -35,7 +35,7 @@ func DetectDialects(dataPath, modsDir string) []string {
 	return nil
 }
 
-// Probes disk markers, the longest dialect chain wins
+// Matches disk marker files preferring the longest dialect chain
 func markerHit(dataPath string) *LoaderInfo {
 	var best *LoaderInfo
 	for i := range registry {
@@ -52,7 +52,7 @@ func markerHit(dataPath string) *LoaderInfo {
 	return best
 }
 
-// Reports whether the platform supplies a dep id
+// Reports whether a dependency ID is platform-provided
 func dialectBuiltin(dialect, id string) bool {
 	if dialect == "" {
 		for d := range dialectIndex {
@@ -74,7 +74,7 @@ func dialectBuiltin(dialect, id string) bool {
 	return false
 }
 
-// Reports whether a dialect speaks maven ranges over semver
+// Reports whether a dialect uses Maven version ranges
 func dialectMavenRanges(dialect string) bool {
 	if row := definingLoader(dialect); row != nil {
 		return row.MavenRanges
@@ -82,7 +82,7 @@ func dialectMavenRanges(dialect string) bool {
 	return false
 }
 
-// Indexer loader facets that can source jars for these dialects
+// Returns indexer loader facets matching the given dialects
 func DialectFacets(dialects []string) []string {
 	var out []string
 	seen := make(map[string]bool)
@@ -101,7 +101,7 @@ func DialectFacets(dialects []string) []string {
 	return out
 }
 
-// Loader whose dialect chain reads every exclusive jar
+// Infers the mod loader from scanned jar manifests
 func inferLoader(metas []ModJarMeta) *LoaderInfo {
 	exclusive := make(map[string]bool)
 	present := make(map[string]bool)
@@ -119,11 +119,11 @@ func inferLoader(metas []ModJarMeta) *LoaderInfo {
 			}
 		}
 	}
-	// Shortest covering chain wins, ties fall to registry order
+	// Prefer shortest covering dialect chain in registry order
 	var best *LoaderInfo
 	for i := range registry {
 		row := &registry[i]
-		// Only rows defining a present dialect are candidates
+		// Consider only loaders defining an observed dialect
 		if len(row.Dialects) == 0 || definingLoader(row.Dialects[0]) != row || !present[row.Dialects[0]] {
 			continue
 		}
@@ -137,7 +137,7 @@ func inferLoader(metas []ModJarMeta) *LoaderInfo {
 	return best
 }
 
-// Reports whether a loader reads every listed dialect
+// Reports whether a loader supports all listed dialects
 func coversDialects(row *LoaderInfo, dialects map[string]bool) bool {
 	for d := range dialects {
 		if !slices.Contains(row.Dialects, d) {
@@ -147,7 +147,7 @@ func coversDialects(row *LoaderInfo, dialects map[string]bool) bool {
 	return true
 }
 
-// Loader the installed jar manifests testify, unspecified when mixed
+// Infers mod loader from jar manifests in modsDir
 func InferModsLoader(modsDir string) v1.ModLoader {
 	if row := inferLoader(ScanModsDir(modsDir)); row != nil {
 		return row.Loader()

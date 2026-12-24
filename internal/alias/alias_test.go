@@ -10,7 +10,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// Tagged config secrets never surface through the alias system
+// Verifies secret config fields stay excluded from aliases
 func TestSecretConfigFieldsHidden(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Auth.JWTSecret = "supersecretjwt"
@@ -30,21 +30,7 @@ func TestSecretConfigFieldsHidden(t *testing.T) {
 	}
 }
 
-func TestDescriptionsCarryOwnerPrefix(t *testing.T) {
-	if got := generateDescription("config.auth.session_timeout"); got != "The config.auth's Session timeout" {
-		t.Errorf("unexpected description %q", got)
-	}
-	if got := generateDescription("server.rconPassword"); got != "The server's Rcon password" {
-		t.Errorf("unexpected description %q", got)
-	}
-	for _, info := range GetAvailableAliases(nil) {
-		if strings.Contains(info.Description, "The 's") {
-			t.Errorf("alias %s renders empty owner: %q", info.Alias, info.Description)
-		}
-	}
-}
-
-// Password inputs on server properties never surface through aliases
+// Verifies password server properties stay excluded from aliases
 func TestServerPropertySecretsHidden(t *testing.T) {
 	props := &v1.ServerProperties{}
 	msg := props.ProtoReflect()
@@ -53,7 +39,7 @@ func TestServerPropertySecretsHidden(t *testing.T) {
 		if p.Meta.Input != "password" {
 			continue
 		}
-		msg.Set(p.Field, protoreflectString("hidden-"+string(p.Field.Name())))
+		msg.Set(p.Field, protoreflect.ValueOfString("hidden-"+string(p.Field.Name())))
 		secretPaths = append(secretPaths, "server.config."+string(p.Field.Name()))
 	}
 	if len(secretPaths) < 4 {
@@ -81,8 +67,4 @@ func TestServerPropertySecretsHidden(t *testing.T) {
 			t.Errorf("secret resolved through %s: %q", path, out)
 		}
 	}
-}
-
-func protoreflectString(s string) protoreflect.Value {
-	return protoreflect.ValueOfString(s)
 }

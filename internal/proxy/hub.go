@@ -23,37 +23,37 @@ import (
 	"github.com/discohaus/discopanel/pkg/minecraft"
 )
 
-// Login phase budget for one hub client
+// Timeout for completing lobby login
 const hubLoginTimeout = 30 * time.Second
 
-// Client keepalive cadence and patience
+// Keepalive interval and timeout for lobby clients
 const (
 	hubKeepAliveEvery = 10 * time.Second
 	hubKeepAliveGrace = 30 * time.Second
 )
 
-// Cadence for counts, gate light, and readiness
+// Interval for updating lobby counts and server readiness
 const hubTickEvery = 5 * time.Second
 
-// One backend probe budget per waking world
+// Timeout for probing a starting server
 const hubReadyDial = 1500 * time.Millisecond
 
-// Depth under bedrock that rescues a faller
+// Y level below bedrock that teleports players up
 const hubVoidDepth = 16
 
-// Most clients the lobby hosts at once
+// Max simultaneous players allowed in the lobby
 const hubMaxMembers = 20
 
-// Chat header matching the lobby wordmark
+// Chat prefix used for lobby announcements
 const hubChatHeader = "§f§lDisco§a§lPanel §8· §7lobby"
 
-// Status hover lines the card lists at most
+// Max status hover lines on lobby card
 const hubSampleLines = 8
 
-// Active relay conns per server for gate signs
+// Callback returning active player counts per server
 type HubCounts func() map[string]int64
 
-// Panel hosted lobby shared by every socket
+// Shared lobby server hosting players waiting for worlds
 type HubRuntime struct {
 	auth    *session.ServerAuth
 	logger  *logger.Logger
@@ -84,14 +84,14 @@ type HubRuntime struct {
 	nextEntity int32
 }
 
-// Room signal fanned into one member loop
+// Event dispatched to a single lobby player loop
 type memberSignal struct {
 	evs  []family.Event
 	hop  *family.Target
 	drop string
 }
 
-// One client standing in the lobby
+// Connected player inside the lobby
 type hubMember struct {
 	id          int64
 	entityID    int32
@@ -108,7 +108,7 @@ type hubMember struct {
 	fate        chan memberSignal
 }
 
-// Builds the hub runtime with one shared keypair
+// Creates the shared lobby runtime and RSA keypair
 func NewHubRuntime(online bool, log *logger.Logger, intents *IntentTable) (*HubRuntime, error) {
 	auth, err := session.NewServerAuth(online)
 	if err != nil {
@@ -131,12 +131,12 @@ func NewHubRuntime(online bool, log *logger.Logger, intents *IntentTable) (*HubR
 	return h, nil
 }
 
-// Ends the tick loop for good
+// Stops the lobby background tick loop
 func (h *HubRuntime) Stop() {
 	h.stopOnce.Do(func() { close(h.done) })
 }
 
-// Registers the wake gate for sleeping worlds
+// Registers callback used to start sleeping servers
 func (h *HubRuntime) SetGate(gate ServerGate) {
 	h.wakeMu.Lock()
 	h.wake = gate
@@ -149,7 +149,7 @@ func (h *HubRuntime) getGate() ServerGate {
 	return h.wake
 }
 
-// Installs the live counts source
+// Registers callback returning live server player counts
 func (h *HubRuntime) SetCounts(counts HubCounts) {
 	h.countsMu.Lock()
 	h.counts = counts
@@ -162,35 +162,35 @@ func (h *HubRuntime) countsFn() HubCounts {
 	return h.counts
 }
 
-// Turns the lobby on or off
+// Enables or disables the lobby
 func (h *HubRuntime) SetEnabled(on bool) {
 	h.mu.Lock()
 	h.enabled = on
 	h.mu.Unlock()
 }
 
-// Reports whether the lobby answers joins
+// Reports whether the lobby accepts player joins
 func (h *HubRuntime) Enabled() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.enabled
 }
 
-// Turns mojang session checks on or off
+// Enables or disables Mojang session verification
 func (h *HubRuntime) SetOnline(on bool) {
 	h.mu.Lock()
 	h.onlineMode = on
 	h.mu.Unlock()
 }
 
-// Reports whether mojang session checks run
+// Reports whether Mojang session verification is enabled
 func (h *HubRuntime) OnlineMode() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.onlineMode
 }
 
-// Auth copy honoring the current online switch
+// Returns session auth configured for current online mode
 func (h *HubRuntime) authFor() *session.ServerAuth {
 	a := *h.auth
 	h.mu.Lock()
@@ -199,14 +199,14 @@ func (h *HubRuntime) authFor() *session.ServerAuth {
 	return &a
 }
 
-// Members standing in the lobby right now
+// Returns current number of players in the lobby
 func (h *HubRuntime) Population() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.members)
 }
 
-// Waiting members counted per pending server
+// Returns waiting player counts grouped by server ID
 func (h *HubRuntime) WaitingByServer() map[string]int32 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -219,7 +219,7 @@ func (h *HubRuntime) WaitingByServer() map[string]int32 {
 	return out
 }
 
-// Replaces the fleet the gates offer
+// Replaces the list of servers shown in lobby
 func (h *HubRuntime) SetTargets(targets []family.Target) {
 	family.SortTargets(targets)
 	h.mu.Lock()
@@ -227,7 +227,7 @@ func (h *HubRuntime) SetTargets(targets []family.Target) {
 	h.mu.Unlock()
 }
 
-// Overlays counts then installs changed fleets
+// Applies player counts and updates lobby servers if changed
 func (h *HubRuntime) applyTargetsLocked(targets []family.Target) {
 	for i := range targets {
 		targets[i].Online = int(h.online[targets[i].ID])
@@ -240,12 +240,12 @@ func (h *HubRuntime) applyTargetsLocked(targets []family.Target) {
 	h.refreshLooksLocked()
 }
 
-// Target standing in one gate slot
+// Returns target server assigned to a gate slot
 func (h *HubRuntime) slotTargetLocked(slot int) *family.Target {
 	return h.targetAtLocked(family.TargetForSlot(slot, len(h.targets)))
 }
 
-// Target at one sorted fleet index
+// Returns target server at a sorted index
 func (h *HubRuntime) targetAtLocked(i int) *family.Target {
 	if i < 0 || i >= len(h.targets) {
 		return nil
@@ -253,8 +253,7 @@ func (h *HubRuntime) targetAtLocked(i int) *family.Target {
 	return &h.targets[i]
 }
 
-// Rebuilds room grids and streams every difference
-// Members always see the same world fresh bakes get
+// Rebuilds lobby grids and broadcasts block diffs to players
 func (h *HubRuntime) refreshLooksLocked() {
 	h.gen++
 	h.bundles = make(map[int32][][]byte)
@@ -274,13 +273,13 @@ func (h *HubRuntime) refreshLooksLocked() {
 	}
 }
 
-// Grid differences rendered as room events
+// Converts grid changes into lobby update events
 func gridChangeEvents(old, fresh *family.Grid) []family.Event {
 	blocks, signs := family.DiffGrids(old, fresh)
 	evs := make([]family.Event, 0, len(blocks)+len(signs))
 	for _, b := range blocks {
 		evs = append(evs, family.EvBlockChange{X: b.X, Y: b.Y, Z: b.Z, Block: b.Block})
-		// Fresh beacons need entities before they beam
+		// Initialize block entity before lighting new beacons
 		if b.Block == "beacon" {
 			evs = append(evs, family.EvBeaconInit{X: b.X, Y: b.Y, Z: b.Z})
 		}
@@ -291,8 +290,7 @@ func gridChangeEvents(old, fresh *family.Grid) []family.Event {
 	return evs
 }
 
-// Bakes or reuses grid and chunks for one protocol
-// Slow bakes run off the lock, stale bakes stay uncached
+// Builds or returns cached lobby chunks for a protocol
 func (h *HubRuntime) bundleFor(codec family.Codec, protocol int32) ([][]byte, *family.Grid, error) {
 	h.mu.Lock()
 	grid := h.grids[protocol]
@@ -322,8 +320,7 @@ func (h *HubRuntime) bundleFor(codec family.Codec, protocol int32) ([][]byte, *f
 	return baked, grid, nil
 }
 
-// Hands one signal over without ever blocking
-// Session ending signals ride their own reserved lane
+// Sends a non-blocking event to a lobby player
 func (h *HubRuntime) signal(m *hubMember, sig memberSignal) {
 	if sig.hop != nil || sig.drop != "" {
 		select {
@@ -338,17 +335,16 @@ func (h *HubRuntime) signal(m *hubMember, sig memberSignal) {
 	}
 }
 
-// Chat line straight to one member
+// Sends a chat line to one lobby player
 func (h *HubRuntime) tell(m *hubMember, line string) {
 	h.signal(m, memberSignal{evs: []family.Event{family.EvChat{Text: line}}})
 }
 
-// Adds a member, reveals the room back to it
-// Seen grid catches up to the current room look
+// Adds player to lobby and returns catch-up events
 func (h *HubRuntime) join(m *hubMember, seen *family.Grid) []family.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// Membership swallows the join reservation
+	// Convert login reservation into active lobby membership
 	if h.joining > 0 {
 		h.joining--
 	}
@@ -361,7 +357,7 @@ func (h *HubRuntime) join(m *hubMember, seen *family.Grid) []family.Event {
 		if o.id == m.id {
 			continue
 		}
-		// Same account elsewhere stays hidden, claim already dropped it
+		// Skip duplicate UUID since newer login already replaced it
 		if o.entry.UUID == m.entry.UUID {
 			continue
 		}
@@ -376,13 +372,13 @@ func (h *HubRuntime) join(m *hubMember, seen *family.Grid) []family.Event {
 	return world
 }
 
-// Drops a member and clears it from the room
+// Removes a player from the lobby
 func (h *HubRuntime) leave(m *hubMember) {
 	h.mu.Lock()
-	// Tab entry survives while the same account remains
+	// Keep tab list entry if same UUID remains connected
 	keep := false
 	delete(h.members, m.id)
-	// Claim releases unless a newer session took it
+	// Release UUID claim unless replaced by newer session
 	if h.claims[m.entry.UUID] == m {
 		delete(h.claims, m.entry.UUID)
 	}
@@ -401,7 +397,7 @@ func (h *HubRuntime) leave(m *hubMember) {
 	h.mu.Unlock()
 }
 
-// Applies one move, reports a freshly entered gate
+// Updates player position and returns entered gate target
 func (h *HubRuntime) move(m *hubMember, pos family.Pos) *family.Target {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -432,7 +428,7 @@ func (h *HubRuntime) move(m *hubMember, pos family.Pos) *family.Target {
 	return &picked
 }
 
-// Walks or types one member toward a target
+// Starts server or queues player for selected target
 func (h *HubRuntime) approach(m *hubMember, t *family.Target) {
 	switch family.StateOf(t, m.protocol) {
 	case family.StateVersionGap:
@@ -458,7 +454,7 @@ func (h *HubRuntime) approach(m *hubMember, t *family.Target) {
 	go h.wakeTarget(t.ID)
 }
 
-// Wakes or cold starts one sleeping world
+// Wakes or starts a stopped target server
 func (h *HubRuntime) wakeTarget(id string) {
 	gate := h.getGate()
 	if gate == nil {
@@ -481,7 +477,7 @@ func (h *HubRuntime) wakeTarget(id string) {
 	}
 }
 
-// Clears one world's waiters after a failed wake
+// Notifies waiting players when server startup fails
 func (h *HubRuntime) failPending(id string) {
 	h.mu.Lock()
 	for _, m := range h.members {
@@ -494,7 +490,7 @@ func (h *HubRuntime) failPending(id string) {
 	h.mu.Unlock()
 }
 
-// Runs counts, gate light, and readiness checks
+// Periodically refreshes player counts and probes starting servers
 func (h *HubRuntime) tickLoop() {
 	ticker := time.NewTicker(hubTickEvery)
 	defer ticker.Stop()
@@ -508,7 +504,7 @@ func (h *HubRuntime) tickLoop() {
 	}
 }
 
-// One pass of counts and pending readiness
+// Refreshes lobby counts and checks pending server readiness
 func (h *HubRuntime) tick() {
 	var fresh map[string]int64
 	if counts := h.countsFn(); counts != nil {
@@ -536,7 +532,7 @@ func (h *HubRuntime) tick() {
 
 	ready := make(map[string]family.Target, len(waiting))
 	for id, t := range waiting {
-		// Unresolved addresses keep the member parked
+		// Skip probing until backend address is resolved
 		if t.Addr == "" {
 			continue
 		}
@@ -564,7 +560,7 @@ func (h *HubRuntime) tick() {
 	h.mu.Unlock()
 }
 
-// Chat menu listing every world for one member
+// Builds chat list of available servers for a player
 func (h *HubRuntime) menuLines(protocol int32) []string {
 	h.mu.Lock()
 	targets := slices.Clone(h.targets)
@@ -580,7 +576,7 @@ func (h *HubRuntime) menuLines(protocol int32) []string {
 	return append(lines, "§7walk through a gate or type a number to join")
 }
 
-// Matches typed text to one target
+// Resolves chat input to a target server
 func (h *HubRuntime) matchTarget(text string) *family.Target {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -600,7 +596,7 @@ func (h *HubRuntime) matchTarget(text string) *family.Target {
 	return nil
 }
 
-// Routes one chat line to a pick or the room
+// Handles player chat as server selection or broadcast
 func (h *HubRuntime) chat(m *hubMember, text string) {
 	trimmed := strings.TrimSpace(text)
 	if t := h.matchTarget(trimmed); t != nil {
@@ -622,7 +618,7 @@ func (h *HubRuntime) chat(m *hubMember, text string) {
 	h.mu.Unlock()
 }
 
-// Server list card the lobby answers pings with
+// Builds synthetic status response for lobby pings
 func (h *HubRuntime) statusCard() synthStatus {
 	h.mu.Lock()
 	population := len(h.members)
@@ -652,20 +648,19 @@ func (h *HubRuntime) statusCard() synthStatus {
 	}
 }
 
-// Lifts room coordinates into one client's world
+// Converts room coordinates to client world coordinates
 func clientPos(p family.Pos, offset int) family.Pos {
 	p.Y += float64(offset)
 	return p
 }
 
-// Sinks client coordinates back into the room
+// Converts client coordinates back to room coordinates
 func roomPos(p family.Pos, offset int) family.Pos {
 	p.Y -= float64(offset)
 	return p
 }
 
-// Serves one lobby join from login start onward
-// Reports false when this client can't be hosted
+// Handles lobby login and play loop for one client
 func (h *HubRuntime) serve(s *ListenerSocket, clientConn net.Conn, br *bufio.Reader, handshake *mcproto.HandshakePacket, login *mcproto.LoginStart, hold *family.Target) bool {
 	protocol := int32(handshake.ProtocolVersion)
 	codec := family.Lookup(protocol)
@@ -673,7 +668,7 @@ func (h *HubRuntime) serve(s *ListenerSocket, clientConn net.Conn, br *bufio.Rea
 		return false
 	}
 
-	// Reservation holds the slot through the login dance
+	// Reserve capacity slot while login handshake runs
 	h.mu.Lock()
 	full := len(h.members)+h.joining >= hubMaxMembers
 	if !full {
@@ -741,14 +736,14 @@ func (h *HubRuntime) serve(s *ListenerSocket, clientConn net.Conn, br *bufio.Rea
 		signals:  make(chan memberSignal, 256),
 		fate:     make(chan memberSignal, 1),
 	}
-	// Newest claim on an account drops the older session
+	// Disconnect older lobby session for the same UUID
 	if prev := h.claims[profile.UUID]; prev != nil {
 		h.signal(prev, memberSignal{drop: "you joined the lobby from somewhere else"})
 	}
 	h.claims[profile.UUID] = m
 	h.mu.Unlock()
 
-	// Failed walks hand the claim back
+	// Release UUID claim if login fails before joining
 	defer func() {
 		if joined {
 			return
@@ -792,7 +787,7 @@ func (h *HubRuntime) serve(s *ListenerSocket, clientConn net.Conn, br *bufio.Rea
 	return true
 }
 
-// Refusal screen handing out every world address
+// Builds disconnect message listing available server addresses
 func (h *HubRuntime) plazaRefusalNote() string {
 	h.mu.Lock()
 	targets := slices.Clone(h.targets)
@@ -812,7 +807,7 @@ func (h *HubRuntime) plazaRefusalNote() string {
 	return strings.Join(lines, "\n")
 }
 
-// Greeting chat burst for one fresh member
+// Builds welcome chat lines for a joining player
 func (h *HubRuntime) greeting(m *hubMember) []string {
 	lines := h.menuLines(m.protocol)
 	h.mu.Lock()
@@ -824,9 +819,9 @@ func (h *HubRuntime) greeting(m *hubMember) []string {
 	return lines
 }
 
-// Pumps actions and room signals until either side ends
+// Runs main lobby event loop until client disconnects
 func (h *HubRuntime) runMember(s *ListenerSocket, sess family.Session, m *hubMember, clientR io.Reader, world []family.Event) {
-	// Close of gone frees a reader parked on a full lane
+	// Closing gone unblocks readers on a full channel
 	gone := make(chan struct{})
 	defer close(gone)
 	actions := make(chan family.Action, 64)
@@ -915,7 +910,7 @@ func (h *HubRuntime) runMember(s *ListenerSocket, sess family.Session, m *hubMem
 	}
 }
 
-// Renders one signal, true ends the session
+// Applies one lobby event and reports if session ended
 func (h *HubRuntime) deliver(sess family.Session, m *hubMember, sig memberSignal) bool {
 	if sig.drop != "" {
 		sess.Disconnect(sig.drop)
@@ -924,9 +919,9 @@ func (h *HubRuntime) deliver(sess family.Session, m *hubMember, sig memberSignal
 	if sig.hop != nil {
 		t := sig.hop
 		sess.Encode(family.EvChat{Text: fmt.Sprintf("§dtaking you to §b%s", t.Name)})
-		// Rejoin claim routes the client after it lands
+		// Save transfer intent so reconnect routes to target server
 		h.intents.Put(m.entry.Name, t.ID, 0)
-		// Hop rides the address the client already reached
+		// Transfer client using the address it originally dialed
 		host, port := m.origHost, m.origPort
 		if host == "" {
 			host, port = t.Hostname, t.Port
@@ -939,7 +934,7 @@ func (h *HubRuntime) deliver(sess family.Session, m *hubMember, sig memberSignal
 			}
 			return true
 		}
-		// Transferless eras rejoin by hand instead
+		// Disconnect older clients without transfer packet support
 		sess.Disconnect("your world is ready\njoin again to hop over")
 		return true
 	}
@@ -971,7 +966,7 @@ func (h *HubRuntime) deliver(sess family.Session, m *hubMember, sig memberSignal
 	return false
 }
 
-// Finds one target by server id
+// Looks up a lobby target by server ID
 func (h *HubRuntime) targetByID(id string) *family.Target {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -984,7 +979,7 @@ func (h *HubRuntime) targetByID(id string) *family.Target {
 	return nil
 }
 
-// Sends a kick over an already wrapped stream
+// Writes a disconnect packet over the stream
 func kickStream(w io.Writer, handshake *mcproto.HandshakePacket, screen minecraft.Text) {
 	reason, err := json.Marshal(screen.Render(int(handshake.ProtocolVersion)))
 	if err != nil {

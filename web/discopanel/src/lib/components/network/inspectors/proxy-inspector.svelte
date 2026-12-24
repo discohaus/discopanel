@@ -59,7 +59,7 @@
 	let draftBaseUrl = $state('');
 	let saving = $state(false);
 
-	// Draft reseeds whenever the saved config changes
+	// Reset form draft when saved config changes
 	let seeded = $state('unseeded');
 	$effect(() => {
 		const snapshot = `${enabled}|${catchAll}|${lobby}|${lobbyOnline}|${baseUrl}|${hostnames.join(',')}`;
@@ -82,11 +82,11 @@
 			draftHostnames.join(',') !== hostnames.join(',')
 	);
 
-	// Typed base wins else the live effective one
+	// Prefer typed base URL over effective fallback
 	let suggestionBase = $derived(draftBaseUrl.trim().toLowerCase() || effectiveBaseUrl);
 
 	function toggleEnabled(next: boolean) {
-		// Turning off proxied workloads goes through the convert dialog
+		// Open conversion dialog when disabling proxy with active workloads
 		if (!next && enabled && hasProxiedWorkloads) {
 			onRequestDisable();
 			return;

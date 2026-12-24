@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { guardUnsavedChanges } from '$lib/utils/unsaved-guard.svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { Button } from '$lib/components/ui/button';
@@ -9,14 +10,19 @@
 	import { Switch } from '$lib/components/ui/switch';
 	import { ServerAvatar } from '$lib/components/app';
 	import { rpcClient } from '$lib/api/rpc-client';
-	import { create } from '@bufbuild/protobuf';
+	import { clone, create, type MessageInitShape } from '@bufbuild/protobuf';
 	import { notify } from '$lib/stores/activity.svelte';
 	import { Loader2, Save, RotateCcw, Lock, Camera, CircleArrowUp } from '@lucide/svelte';
-	import type { Server, IndexedModpack } from '$lib/proto/discopanel/v1/storage_pb';
+	import type {
+		Server,
+		IndexedModpack,
+		DockerOverrides
+	} from '$lib/proto/discopanel/v1/storage_pb';
 	import {
 		ServerStatus,
 		ReleaseType,
-		ReleaseTypeSchema
+		ReleaseTypeSchema,
+		DockerOverridesSchema
 	} from '$lib/proto/discopanel/v1/storage_pb';
 	import type { Version } from '$lib/proto/discopanel/v1/modpack_pb';
 	import { enumLabel } from '$lib/proto-meta';
@@ -43,7 +49,7 @@
 
 	let { server, onUpdate }: Props = $props();
 
-	// Old section anchors stay valid for shared links
+	// Keep legacy section IDs for existing URL anchors
 	const SECTION_IDS = ['modpack', 'general', 'runtime', 'network', 'lifecycle', 'container'];
 
 	const FIELD_KEYS = [
@@ -95,7 +101,7 @@
 			selectedModpackVersion !== server.modpackVersionId
 	);
 
-	// Pack metadata and versions follow the linked pack
+	// Load modpack metadata when linked pack changes
 	$effect(() => {
 		const id = server.modpackId;
 		untrack(() => loadModpack(id));
@@ -123,7 +129,7 @@
 		}
 	}
 
-	// Pins the chosen version, the next start installs it
+	// Save selected modpack version for next server start
 	async function installModpackVersion() {
 		if (!canInstallModpackVersion) return;
 		updatingModpack = true;
@@ -140,7 +146,7 @@
 			);
 			onUpdate?.();
 		} catch (error) {
-			// Interceptor already toasts the failure
+			// Error toast handled by RPC interceptor
 			console.error(error);
 		} finally {
 			updatingModpack = false;
@@ -153,7 +159,7 @@
 			await dismissModpackUpdate(server);
 			onUpdate?.();
 		} catch (error) {
-			// Interceptor already toasts the failure
+			// Error toast handled by RPC interceptor
 			console.error(error);
 		} finally {
 			ignoringUpdate = false;
@@ -174,8 +180,9 @@
 		}
 	}
 
+	// Clone server fields so form edits stay isolated
 	function buildFormData(): UpdateServerRequest {
-		return create(UpdateServerRequestSchema, {
+		const built = create(UpdateServerRequestSchema, {
 			id: server.id,
 			name: server.name,
 			description: server.description || '',
@@ -194,52 +201,104 @@
 			additionalPorts: server.additionalPorts || [],
 			dockerOverrides: server.dockerOverrides
 		});
+		return clone(UpdateServerRequestSchema, built);
 	}
 
+	type FieldKey = (typeof FIELD_KEYS)[number];
+
+	// Track dirty state against last synced baseline
 	let formData = $state<UpdateServerRequest>(buildFormData());
+	let baseline = $state.raw<UpdateServerRequest>(buildFormData());
+
+	const EMPTY_OVERRIDES = create(DockerOverridesSchema, {});
+
+	function sameValue(a: unknown, b: unknown): boolean {
+		if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
+			return a === b;
+		}
+		return safeToString(a) === safeToString(b);
+	}
+
+	// Treat undefined overrides as empty for clean comparison
+	function sameField(key: FieldKey, a: unknown, b: unknown): boolean {
+		if (key === 'dockerOverrides') {
+			return sameValue(a ?? EMPTY_OVERRIDES, b ?? EMPTY_OVERRIDES);
+		}
+		return sameValue(a, b);
+	}
+
+	function isFieldKey(key: string): key is FieldKey {
+		return (FIELD_KEYS as readonly string[]).includes(key);
+	}
 
 	function fieldDirty(key: string): boolean {
-		switch (key) {
-			case 'name':
-				return formData.name !== server.name;
-			case 'description':
-				return formData.description !== (server.description || '');
-			case 'mcVersion':
-				return formData.mcVersion !== server.mcVersion;
-			case 'modLoader':
-				return formData.modLoader !== server.modLoader;
-			case 'memory':
-				return formData.memory !== server.memory;
-			case 'memoryMin':
-				return formData.memoryMin !== server.memoryMin;
-			case 'memoryMax':
-				return formData.memoryMax !== server.memoryMax;
-			case 'maxPlayers':
-				return formData.maxPlayers !== server.maxPlayers;
-			case 'dockerImage':
-				return formData.dockerImage !== server.dockerImage;
-			case 'port':
-				return formData.port !== server.port;
-			case 'additionalPorts':
-				return (
-					safeToString(formData.additionalPorts) !== safeToString(server.additionalPorts || [])
-				);
-			case 'detached':
-				return formData.detached !== server.detached;
-			case 'autoStart':
-				return formData.autoStart !== server.autoStart;
-			case 'dockerOverrides':
-				return (
-					safeToString($state.snapshot(formData.dockerOverrides)) !==
-					safeToString(server.dockerOverrides)
-				);
-			default:
-				return false;
+		if (!isFieldKey(key)) return false;
+		return !sameField(key, $state.snapshot(formData[key]), baseline[key]);
+	}
+
+	function copyField<K extends FieldKey>(
+		target: UpdateServerRequest,
+		source: UpdateServerRequest,
+		key: K
+	) {
+		target[key] = source[key];
+	}
+
+	type OverrideKey = Exclude<keyof DockerOverrides, '$typeName' | '$unknown'>;
+	const OVERRIDE_KEYS = DockerOverridesSchema.fields.map((f) => f.localName as OverrideKey);
+
+	function copyOverride<K extends OverrideKey>(
+		target: DockerOverrides,
+		source: DockerOverrides,
+		key: K
+	) {
+		target[key] = source[key];
+	}
+
+	// Merge external override updates into untouched fields
+	function mergeOverrides(
+		current: DockerOverrides | undefined,
+		base: DockerOverrides | undefined,
+		next: DockerOverrides | undefined
+	): DockerOverrides {
+		const mine = current ?? EMPTY_OVERRIDES;
+		const before = base ?? EMPTY_OVERRIDES;
+		const merged = clone(DockerOverridesSchema, mine);
+		const incoming = clone(DockerOverridesSchema, next ?? EMPTY_OVERRIDES);
+		for (const key of OVERRIDE_KEYS) {
+			if (sameValue(mine[key], before[key])) copyOverride(merged, incoming, key);
 		}
+		return merged;
+	}
+
+	// Sync external server updates without overwriting local edits
+	function rebaseOnServer() {
+		const fresh = buildFormData();
+		const copy = buildFormData();
+		for (const key of FIELD_KEYS) {
+			const current = $state.snapshot(formData[key]);
+			if (sameField(key, current, baseline[key])) {
+				// Preserve object reference when unchanged to keep drafts
+				if (!sameField(key, current, fresh[key])) copyField(formData, copy, key);
+			} else if (
+				key === 'dockerOverrides' &&
+				!sameField(key, baseline.dockerOverrides, fresh.dockerOverrides)
+			) {
+				// Rebase edited overrides to avoid sending stale values
+				formData.dockerOverrides = mergeOverrides(
+					current as DockerOverrides | undefined,
+					baseline.dockerOverrides,
+					fresh.dockerOverrides
+				);
+			}
+		}
+		baseline = fresh;
 	}
 
 	let dirtyCount = $derived(FIELD_KEYS.filter((key) => fieldDirty(key)).length);
 	let dirty = $derived(dirtyCount > 0);
+
+	guardUnsavedChanges(() => dirty && !saving);
 
 	let hostTotalMb = $state(0);
 	let memoryAllocations = $state<{ serverId: string; memory: number }[]>([]);
@@ -254,18 +313,22 @@
 		modLoaders.find((l) => l.loader === formData.modLoader)?.displayName || 'Select a mod loader'
 	);
 
-	// Rebuild the form when viewing a different server
+	// Reset form on server switch or rebase on refresh
 	let previousServerId = $state(server.id);
 	$effect(() => {
-		if (server.id !== previousServerId) {
-			previousServerId = server.id;
-			untrack(() => {
+		void server;
+		untrack(() => {
+			if (server.id !== previousServerId) {
+				previousServerId = server.id;
 				formData = buildFormData();
+				baseline = buildFormData();
 				saving = false;
 				uploadedFavicon = '';
 				loadOptions();
-			});
-		}
+				return;
+			}
+			rebaseOnServer();
+		});
 	});
 
 	onMount(() => {
@@ -288,7 +351,7 @@
 			minecraftVersions = versions;
 			modLoaders = loaders;
 			dockerImages = images;
-			// Backend registry is authoritative, this only hints early
+			// Exclude this server's ports for early conflict hints
 			const ownExtra = new Set((server.additionalPorts ?? []).map((p) => p.hostPort));
 			usedPorts = Object.fromEntries(
 				portData?.usedPorts?.filter((p) => !ownExtra.has(p.port)).map((p) => [p.port, true]) ?? []
@@ -305,16 +368,42 @@
 		}
 	}
 
+	// Send only changed fields to avoid overwriting concurrent edits
+	function buildUpdate(): UpdateServerRequest {
+		const snap = $state.snapshot(formData) as UpdateServerRequest;
+		const changed = (key: FieldKey) => !sameField(key, snap[key], baseline[key]);
+		const init: MessageInitShape<typeof UpdateServerRequestSchema> = { id: server.id };
+		if (changed('name')) init.name = snap.name;
+		if (changed('description')) init.description = snap.description;
+		if (changed('mcVersion')) init.mcVersion = snap.mcVersion;
+		if (changed('modLoader')) init.modLoader = snap.modLoader;
+		if (changed('dockerImage')) init.dockerImage = snap.dockerImage;
+		if (changed('maxPlayers')) init.maxPlayers = snap.maxPlayers;
+		if (changed('port')) init.port = snap.port;
+		if (changed('autoStart')) init.autoStart = snap.autoStart;
+		if (changed('detached')) init.detached = snap.detached;
+		// Backend expects all memory fields together when changed
+		if (changed('memory') || changed('memoryMin') || changed('memoryMax')) {
+			init.memory = snap.memory;
+			init.memoryMin = snap.memoryMin;
+			init.memoryMax = snap.memoryMax;
+		}
+		if (changed('additionalPorts')) {
+			init.additionalPorts = snap.additionalPorts;
+			init.clearAdditionalPorts = snap.additionalPorts.length === 0;
+		}
+		// Send empty message to clear overrides instead of omitting
+		if (changed('dockerOverrides')) {
+			init.dockerOverrides = snap.dockerOverrides ?? create(DockerOverridesSchema, {});
+		}
+		return create(UpdateServerRequestSchema, init);
+	}
+
 	async function save() {
 		if (!dirty || saving) return;
 		saving = true;
 		try {
-			await rpcClient.server.updateServer(
-				create(UpdateServerRequestSchema, {
-					...formData,
-					clearAdditionalPorts: (formData.additionalPorts?.length ?? 0) === 0
-				})
-			);
+			await rpcClient.server.updateServer(buildUpdate());
 			notify.success(
 				stopped ? 'Settings saved' : 'Settings saved. Restart the server to apply changes.'
 			);
@@ -329,6 +418,7 @@
 
 	function reset() {
 		formData = buildFormData();
+		baseline = buildFormData();
 	}
 
 	async function handleIconSelect(e: Event) {
@@ -377,7 +467,7 @@
 			return;
 		}
 
-		// Unknown hashes are property links, go to properties tab
+		// Forward unknown hash anchors to properties tab
 		goto(resolve(`/servers/${server.id}?tab=properties#${hash}`), {
 			noScroll: true,
 			keepFocus: true

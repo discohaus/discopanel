@@ -1,9 +1,8 @@
-// Badge variant type the UI component expects
 type BadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline';
 
 const BADGE_VARIANTS: BadgeVariant[] = ['default', 'secondary', 'destructive', 'outline'];
 
-// Hashes any role name onto a badge variant
+// Picks a deterministic badge variant from a role name
 export function getRoleBadgeVariant(roleName: string): BadgeVariant {
 	let hash = 0;
 	for (let i = 0; i < roleName.length; i++) {

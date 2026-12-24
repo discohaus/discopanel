@@ -6,40 +6,47 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/discohaus/discopanel/internal/auth"
 	storage "github.com/discohaus/discopanel/internal/db"
 	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/internal/scheduler"
 	"github.com/discohaus/discopanel/internal/webhook"
 	"github.com/discohaus/discopanel/pkg/logger"
+	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/discohaus/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
 	"github.com/discohaus/discopanel/pkg/protometa"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Compile-time check that TaskService implements the interface
+// Mask returned in place of stored webhook credentials
+const maskedWebhookValue = "********"
+
 var _ discopanelv1connect.TaskServiceHandler = (*TaskService)(nil)
 
-// TaskService implements the Task service
+// Manages scheduled server tasks and execution history
 type TaskService struct {
-	store     *storage.Store
-	scheduler *scheduler.Scheduler
-	rec       *metrics.Recorder
-	log       *logger.Logger
+	store       *storage.Store
+	scheduler   *scheduler.Scheduler
+	authManager *auth.Manager
+	rec         *metrics.Recorder
+	log         *logger.Logger
 }
 
-// NewTaskService creates a new task service
-func NewTaskService(store *storage.Store, sched *scheduler.Scheduler, rec *metrics.Recorder, log *logger.Logger) *TaskService {
+// Creates a new task service
+func NewTaskService(store *storage.Store, sched *scheduler.Scheduler, authManager *auth.Manager, rec *metrics.Recorder, log *logger.Logger) *TaskService {
 	return &TaskService{
-		store:     store,
-		scheduler: sched,
-		rec:       rec,
-		log:       log,
+		store:       store,
+		scheduler:   sched,
+		authManager: authManager,
+		rec:         rec,
+		log:         log,
 	}
 }
 
-// ListTasks lists all tasks for a server
+// Lists scheduled tasks for a server or all servers
 func (s *TaskService) ListTasks(ctx context.Context, req *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error) {
 	var tasks []*v1.ScheduledTask
 	var err error
@@ -55,8 +62,7 @@ func (s *TaskService) ListTasks(ctx context.Context, req *connect.Request[v1.Lis
 
 	protoTasks := make([]*v1.ScheduledTask, len(tasks))
 	for i, task := range tasks {
-		task.Server = nil
-		protoTasks[i] = task
+		protoTasks[i] = sanitizeTaskResponse(task)
 	}
 
 	return connect.NewResponse(&v1.ListTasksResponse{
@@ -64,35 +70,31 @@ func (s *TaskService) ListTasks(ctx context.Context, req *connect.Request[v1.Lis
 	}), nil
 }
 
-// GetTask gets a specific task
+// Returns a scheduled task by ID
 func (s *TaskService) GetTask(ctx context.Context, req *connect.Request[v1.GetTaskRequest]) (*connect.Response[v1.GetTaskResponse], error) {
 	task, err := s.store.GetScheduledTask(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("task not found"))
 	}
 
-	task.Server = nil
 	return connect.NewResponse(&v1.GetTaskResponse{
-		Task: task,
+		Task: sanitizeTaskResponse(task),
 	}), nil
 }
 
-// CreateTask creates a new scheduled task
+// Creates a new scheduled task
 func (s *TaskService) CreateTask(ctx context.Context, req *connect.Request[v1.CreateTaskRequest]) (*connect.Response[v1.CreateTaskResponse], error) {
 	msg := req.Msg
 
-	// Validate server exists
 	_, err := getServer(ctx, s.store, msg.ServerId)
 	if err != nil {
 		return nil, err
 	}
 
-	// Validate required fields
 	if msg.Name == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("name is required"))
 	}
 
-	// Validate cron expression if using cron schedule
 	scheduleType := msg.Schedule
 	if scheduleType == v1.ScheduleType_SCHEDULE_TYPE_CRON && msg.CronExpr != "" {
 		if err := s.scheduler.ValidateCronExpr(msg.CronExpr); err != nil {
@@ -100,21 +102,25 @@ func (s *TaskService) CreateTask(ctx context.Context, req *connect.Request[v1.Cr
 		}
 	}
 
-	// Validate event-triggered tasks
 	taskType := msg.TaskType
 	eventTriggers := msg.EventTriggers
 	if scheduleType == v1.ScheduleType_SCHEDULE_TYPE_EVENT && len(eventTriggers) == 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("at least one event_trigger is required for event-scheduled tasks"))
 	}
 
-	// Validate webhook task config
+	if err := requireTaskTypePermission(ctx, s.authManager, taskType); err != nil {
+		return nil, err
+	}
+
 	if taskType == v1.TaskType_TASK_TYPE_WEBHOOK {
 		if err := validateWebhookConfig(msg.WebhookConfig); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
+		if err := requireAdminChange(ctx, s.authManager, webhook.TargetsPrivateOrLoopback(msg.WebhookConfig.GetUrl()), "a webhook to a private or panel host"); err != nil {
+			return nil, err
+		}
 	}
 
-	// Create task
 	task := &v1.ScheduledTask{
 		Id:            uuid.New().String(),
 		ServerId:      msg.ServerId,
@@ -137,27 +143,24 @@ func (s *TaskService) CreateTask(ctx context.Context, req *connect.Request[v1.Cr
 		EventTriggers: eventTriggers,
 	}
 
-	// Set defaults
 	if task.Timezone == "" {
 		task.Timezone = "UTC"
 	}
 	if task.Timeout == 0 {
-		task.Timeout = 300 // 5 minutes default
+		task.Timeout = 300
 	}
 
-	// Set run_at for once schedule
 	if msg.RunAt != nil {
 		task.RunAt = msg.RunAt
 	}
 
-	// Bad schedules reject instead of never running
+	// Reject schedules that cannot compute a next run
 	nextRun, err := s.scheduler.CalculateNextRun(task)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid schedule: %w", err))
 	}
 	task.NextRun = nextRunPb(nextRun)
 
-	// Save to database
 	if err := s.store.CreateScheduledTask(ctx, task); err != nil {
 		s.log.Error("Failed to create task: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to create task"))
@@ -166,13 +169,12 @@ func (s *TaskService) CreateTask(ctx context.Context, req *connect.Request[v1.Cr
 	s.log.Info("Created scheduled task: %s for server %s", task.Name, task.ServerId)
 	s.rec.Record(ctx, task.ServerId, v1.ServerActionKind_SERVER_ACTION_KIND_TASK_CREATE, metrics.Attrs{"task": task.Name, "type": protometa.Name(task.TaskType)}, "created task %q", task.Name)
 
-	task.Server = nil
 	return connect.NewResponse(&v1.CreateTaskResponse{
-		Task: task,
+		Task: sanitizeTaskResponse(task),
 	}), nil
 }
 
-// UpdateTask updates an existing task
+// Updates an existing scheduled task
 func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.UpdateTaskRequest]) (*connect.Response[v1.UpdateTaskResponse], error) {
 	msg := req.Msg
 
@@ -180,8 +182,12 @@ func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.Up
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("task not found"))
 	}
+	storedTaskType := task.TaskType
+	var storedWebhook *v1.WebhookTaskConfig
+	if storedTaskType == v1.TaskType_TASK_TYPE_WEBHOOK {
+		storedWebhook = proto.CloneOf(task.WebhookConfig)
+	}
 
-	// Update fields if provided
 	if msg.Name != nil {
 		task.Name = *msg.Name
 	}
@@ -195,7 +201,6 @@ func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.Up
 		task.Schedule = *msg.Schedule
 	}
 	if msg.CronExpr != nil {
-		// Validate cron expression
 		if task.Schedule == v1.ScheduleType_SCHEDULE_TYPE_CRON && *msg.CronExpr != "" {
 			if err := s.scheduler.ValidateCronExpr(*msg.CronExpr); err != nil {
 				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid cron expression: %v", err))
@@ -222,7 +227,11 @@ func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.Up
 		task.ScriptConfig = msg.ScriptConfig
 	}
 	if msg.WebhookConfig != nil {
-		task.WebhookConfig = msg.WebhookConfig
+		merged, err := mergeMaskedWebhookConfig(msg.WebhookConfig, storedWebhook)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		task.WebhookConfig = merged
 	}
 	if msg.Timeout != nil {
 		task.Timeout = *msg.Timeout
@@ -243,26 +252,37 @@ func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.Up
 		task.EventTriggers = msg.EventTriggers
 	}
 
-	// Validate event-triggered tasks
 	if task.Schedule == v1.ScheduleType_SCHEDULE_TYPE_EVENT && len(task.EventTriggers) == 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("at least one event_trigger is required for event-scheduled tasks"))
 	}
 
-	// Validate webhook task config
+	if err := requireAdminChange(ctx, s.authManager, storedTaskType == v1.TaskType_TASK_TYPE_SCRIPT, "script tasks"); err != nil {
+		return nil, err
+	}
+	if err := requireTaskTypePermission(ctx, s.authManager, task.TaskType); err != nil {
+		return nil, err
+	}
+
 	if task.TaskType == v1.TaskType_TASK_TYPE_WEBHOOK {
 		if err := validateWebhookConfig(task.WebhookConfig); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
+		// Require admin rights to edit private or loopback webhooks
+		storedInternal := storedWebhook != nil && webhook.TargetsPrivateOrLoopback(storedWebhook.GetUrl())
+		nextInternal := webhook.TargetsPrivateOrLoopback(task.WebhookConfig.GetUrl())
+		webhookChanged := !proto.Equal(task.WebhookConfig, storedWebhook)
+		if err := requireAdminChange(ctx, s.authManager, (storedInternal || nextInternal) && webhookChanged, "a webhook to a private or panel host"); err != nil {
+			return nil, err
+		}
 	}
 
-	// Bad schedules reject instead of never running
+	// Reject schedules that cannot compute a next run
 	nextRun, err := s.scheduler.CalculateNextRun(task)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid schedule: %w", err))
 	}
 	task.NextRun = nextRunPb(nextRun)
 
-	// Save changes
 	if err := s.store.UpdateScheduledTask(ctx, task); err != nil {
 		s.log.Error("Failed to update task: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to update task"))
@@ -271,13 +291,12 @@ func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.Up
 	s.log.Info("Updated scheduled task: %s", task.Name)
 	s.rec.Record(ctx, task.ServerId, v1.ServerActionKind_SERVER_ACTION_KIND_TASK_UPDATE, metrics.Attrs{"task": task.Name}, "updated task %q", task.Name)
 
-	task.Server = nil
 	return connect.NewResponse(&v1.UpdateTaskResponse{
-		Task: task,
+		Task: sanitizeTaskResponse(task),
 	}), nil
 }
 
-// DeleteTask deletes a task
+// Deletes a scheduled task
 func (s *TaskService) DeleteTask(ctx context.Context, req *connect.Request[v1.DeleteTaskRequest]) (*connect.Response[v1.DeleteTaskResponse], error) {
 	task, err := s.store.GetScheduledTask(ctx, req.Msg.Id)
 	if err != nil {
@@ -295,11 +314,14 @@ func (s *TaskService) DeleteTask(ctx context.Context, req *connect.Request[v1.De
 	return connect.NewResponse(&v1.DeleteTaskResponse{}), nil
 }
 
-// ToggleTask toggles task enabled/disabled status
+// Enables or disables a scheduled task
 func (s *TaskService) ToggleTask(ctx context.Context, req *connect.Request[v1.ToggleTaskRequest]) (*connect.Response[v1.ToggleTaskResponse], error) {
 	task, err := s.store.GetScheduledTask(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("task not found"))
+	}
+	if err := requireTaskTypePermission(ctx, s.authManager, task.TaskType); err != nil {
+		return nil, err
 	}
 
 	task.Status = req.Msg.Status
@@ -321,14 +343,21 @@ func (s *TaskService) ToggleTask(ctx context.Context, req *connect.Request[v1.To
 	s.log.Info("Toggled task %s to status %s", task.Name, task.Status)
 	s.rec.Record(ctx, task.ServerId, v1.ServerActionKind_SERVER_ACTION_KIND_TASK_TOGGLE, metrics.Attrs{"task": task.Name, "status": protometa.Name(task.Status)}, "set task %q to %s", task.Name, protometa.Name(task.Status))
 
-	task.Server = nil
 	return connect.NewResponse(&v1.ToggleTaskResponse{
-		Task: task,
+		Task: sanitizeTaskResponse(task),
 	}), nil
 }
 
-// TriggerTask manually triggers a task execution
+// Manually triggers a scheduled task execution
 func (s *TaskService) TriggerTask(ctx context.Context, req *connect.Request[v1.TriggerTaskRequest]) (*connect.Response[v1.TriggerTaskResponse], error) {
+	task, err := s.store.GetScheduledTask(ctx, req.Msg.Id)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("task not found"))
+	}
+	if err := requireTaskTypePermission(ctx, s.authManager, task.TaskType); err != nil {
+		return nil, err
+	}
+
 	execution, err := s.scheduler.TriggerTask(ctx, req.Msg.Id)
 	if err != nil {
 		s.log.Error("Failed to trigger task: %v", err)
@@ -342,11 +371,11 @@ func (s *TaskService) TriggerTask(ctx context.Context, req *connect.Request[v1.T
 	}), nil
 }
 
-// ListTaskExecutions gets execution history for a task
+// Lists execution history for a task
 func (s *TaskService) ListTaskExecutions(ctx context.Context, req *connect.Request[v1.ListTaskExecutionsRequest]) (*connect.Response[v1.ListTaskExecutionsResponse], error) {
 	limit := int(req.Msg.Limit)
 	if limit == 0 {
-		limit = 50 // Default limit
+		limit = 50
 	}
 
 	executions, err := s.store.ListTaskExecutions(ctx, req.Msg.TaskId, limit)
@@ -367,11 +396,11 @@ func (s *TaskService) ListTaskExecutions(ctx context.Context, req *connect.Reque
 	}), nil
 }
 
-// ListServerExecutions gets execution history for a server
+// Lists execution history for a server
 func (s *TaskService) ListServerExecutions(ctx context.Context, req *connect.Request[v1.ListServerExecutionsRequest]) (*connect.Response[v1.ListServerExecutionsResponse], error) {
 	limit := int(req.Msg.Limit)
 	if limit == 0 {
-		limit = 50 // Default limit
+		limit = 50
 	}
 
 	executions, err := s.store.ListServerTaskExecutions(ctx, req.Msg.ServerId, limit)
@@ -392,7 +421,7 @@ func (s *TaskService) ListServerExecutions(ctx context.Context, req *connect.Req
 	}), nil
 }
 
-// GetTaskExecution gets a specific execution
+// Returns a specific task execution
 func (s *TaskService) GetTaskExecution(ctx context.Context, req *connect.Request[v1.GetTaskExecutionRequest]) (*connect.Response[v1.GetTaskExecutionResponse], error) {
 	execution, err := s.store.GetTaskExecution(ctx, req.Msg.Id)
 	if err != nil {
@@ -406,13 +435,12 @@ func (s *TaskService) GetTaskExecution(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-// CancelExecution cancels a running execution
+// Cancels a running task execution
 func (s *TaskService) CancelExecution(ctx context.Context, req *connect.Request[v1.CancelExecutionRequest]) (*connect.Response[v1.CancelExecutionResponse], error) {
 	if err := s.scheduler.CancelExecution(req.Msg.Id); err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("execution not found or already finished"))
 	}
 
-	// Wait briefly for cancellation to be recorded
 	execution, err := s.store.GetTaskExecution(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("execution not found"))
@@ -425,10 +453,22 @@ func (s *TaskService) CancelExecution(ctx context.Context, req *connect.Request[
 	}), nil
 }
 
-// Parses webhook task config and validates required fields
+// Validates webhook URL, timing limits, and optional payload template
 func validateWebhookConfig(wcfg *v1.WebhookTaskConfig) error {
 	if wcfg.GetUrl() == "" {
 		return fmt.Errorf("webhook URL is required")
+	}
+	if err := webhook.CheckURL(wcfg.GetUrl()); err != nil {
+		return err
+	}
+	if wcfg.MaxRetries < 0 || wcfg.MaxRetries > webhook.MaxRetries {
+		return fmt.Errorf("max_retries must be between 0 and %d", webhook.MaxRetries)
+	}
+	if wcfg.RetryDelayMs != 0 && (wcfg.RetryDelayMs < webhook.MinRetryDelayMs || wcfg.RetryDelayMs > webhook.MaxRetryDelayMs) {
+		return fmt.Errorf("retry_delay_ms must be between %d and %d", webhook.MinRetryDelayMs, webhook.MaxRetryDelayMs)
+	}
+	if wcfg.TimeoutMs != 0 && (wcfg.TimeoutMs < webhook.MinTimeoutMs || wcfg.TimeoutMs > webhook.MaxTimeoutMs) {
+		return fmt.Errorf("timeout_ms must be between %d and %d", webhook.MinTimeoutMs, webhook.MaxTimeoutMs)
 	}
 	if wcfg.PayloadTemplate != "" {
 		if err := webhook.ValidateTemplate(wcfg.PayloadTemplate); err != nil {
@@ -438,12 +478,108 @@ func validateWebhookConfig(wcfg *v1.WebhookTaskConfig) error {
 	return nil
 }
 
-// GetSchedulerStatus gets the scheduler status
+// Strips server relation and masks webhook secrets for responses
+func sanitizeTaskResponse(task *v1.ScheduledTask) *v1.ScheduledTask {
+	if task == nil {
+		return nil
+	}
+	task.Server = nil
+	if task.WebhookConfig != nil {
+		task.WebhookConfig = maskWebhookConfig(task.WebhookConfig)
+	}
+	return task
+}
+
+// Returns cloned webhook config with secret and headers masked
+func maskWebhookConfig(cfg *v1.WebhookTaskConfig) *v1.WebhookTaskConfig {
+	if cfg == nil {
+		return nil
+	}
+	cloned := proto.CloneOf(cfg)
+	if cloned.Secret != "" {
+		cloned.Secret = maskedWebhookValue
+	}
+	if len(cloned.Headers) > 0 {
+		masked := make(map[string]string, len(cloned.Headers))
+		for k, v := range cloned.Headers {
+			if v != "" {
+				masked[k] = maskedWebhookValue
+			} else {
+				masked[k] = ""
+			}
+		}
+		cloned.Headers = masked
+	}
+	return cloned
+}
+
+// Preserves stored webhook secrets when URL stays unchanged
+func mergeMaskedWebhookConfig(incoming, stored *v1.WebhookTaskConfig) (*v1.WebhookTaskConfig, error) {
+	merged := proto.CloneOf(incoming)
+	if merged == nil || stored == nil {
+		return merged, nil
+	}
+	urlChanged := merged.GetUrl() != stored.GetUrl()
+	if merged.Secret == maskedWebhookValue {
+		if urlChanged {
+			return nil, fmt.Errorf("re-enter webhook secret when changing the URL")
+		}
+		merged.Secret = stored.Secret
+	}
+	if len(merged.Headers) > 0 && len(stored.Headers) > 0 {
+		for k, v := range merged.Headers {
+			if v == maskedWebhookValue {
+				if prev, ok := stored.Headers[k]; ok {
+					if urlChanged {
+						return nil, fmt.Errorf("re-enter masked header %q when changing the URL", k)
+					}
+					merged.Headers[k] = prev
+				}
+			}
+		}
+	}
+	return merged, nil
+}
+
+// Checks caller permission for the task action
+func requireTaskTypePermission(ctx context.Context, am *auth.Manager, taskType v1.TaskType) error {
+	switch taskType {
+	case v1.TaskType_TASK_TYPE_COMMAND:
+		if !am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND) {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("command tasks require servers:command permission"))
+		}
+	case v1.TaskType_TASK_TYPE_RESTART:
+		if !am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_RESTART) {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("restart tasks require servers:restart permission"))
+		}
+	case v1.TaskType_TASK_TYPE_START:
+		if !am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_START) {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("start tasks require servers:start permission"))
+		}
+	case v1.TaskType_TASK_TYPE_STOP:
+		if !am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_STOP) {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("stop tasks require servers:stop permission"))
+		}
+	case v1.TaskType_TASK_TYPE_BACKUP:
+		if !am.Can(ctx, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_UPDATE) {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("backup tasks require servers:update permission"))
+		}
+	case v1.TaskType_TASK_TYPE_SCRIPT:
+		return requireAdminChange(ctx, am, true, "script tasks")
+	case v1.TaskType_TASK_TYPE_WEBHOOK:
+		return nil
+	default:
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported task type"))
+	}
+	return nil
+}
+
+// Returns current scheduler status
 func (s *TaskService) GetSchedulerStatus(ctx context.Context, req *connect.Request[v1.GetSchedulerStatusRequest]) (*connect.Response[v1.GetSchedulerStatusResponse], error) {
 	return connect.NewResponse(s.scheduler.GetStatus()), nil
 }
 
-// Optional next run as a proto timestamp
+// Converts optional next run time to proto timestamp
 func nextRunPb(t *time.Time) *timestamppb.Timestamp {
 	if t == nil {
 		return nil

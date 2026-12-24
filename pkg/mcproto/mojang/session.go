@@ -1,4 +1,4 @@
-// Package mojang talks to the session servers
+// Client for Mojang session authentication servers
 package mojang
 
 import (
@@ -15,10 +15,10 @@ import (
 	"time"
 )
 
-// Default session server base
+// Default Mojang session server base URL
 const DefaultSessionBase = "https://sessionserver.mojang.com"
 
-// One signed profile property such as textures
+// Signed profile property such as player textures
 type Property struct {
 	Name      string `json:"name"`
 	Value     string `json:"value"`
@@ -32,7 +32,7 @@ type Profile struct {
 	Properties []Property `json:"properties"`
 }
 
-// Digest for the join hash, minecraft flavored hex
+// Computes Minecraft signed hex SHA-1 join hash
 func Digest(serverID string, secret, publicKeyDER []byte) string {
 	h := sha1.New()
 	h.Write([]byte(serverID))
@@ -42,14 +42,14 @@ func Digest(serverID string, secret, publicKeyDER []byte) string {
 	n := new(big.Int).SetBytes(sum)
 	negative := sum[0]&0x80 != 0
 	if negative {
-		// Twos complement magnitude for the minus form
+		// Use two's complement magnitude for negative digests
 		n.Sub(new(big.Int).Lsh(big.NewInt(1), uint(len(sum)*8)), n)
 		return "-" + n.Text(16)
 	}
 	return n.Text(16)
 }
 
-// Checks the client joined this server with mojang
+// Verifies client session join with Mojang servers
 func HasJoined(ctx context.Context, base, username, hash string) (*Profile, error) {
 	if base == "" {
 		base = DefaultSessionBase
@@ -86,7 +86,7 @@ func HasJoined(ctx context.Context, base, username, hash string) (*Profile, erro
 	return profile, nil
 }
 
-// Offline mode uuid the vanilla way
+// Computes vanilla offline-mode v3 UUID from username
 func OfflineUUID(name string) [16]byte {
 	sum := md5.Sum([]byte("OfflinePlayer:" + name))
 	sum[6] = sum[6]&0x0f | 0x30
@@ -94,7 +94,7 @@ func OfflineUUID(name string) [16]byte {
 	return sum
 }
 
-// Dashed uuid text from the compact profile id
+// Formats a 32-char hex UUID with dashes
 func DashedUUID(id string) string {
 	if len(id) != 32 {
 		return id
@@ -102,7 +102,7 @@ func DashedUUID(id string) string {
 	return id[0:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:32]
 }
 
-// Compact uuid bytes from the profile id
+// Parses a UUID string into 16 raw bytes
 func UUIDBytes(id string) ([16]byte, error) {
 	var out [16]byte
 	clean := strings.ReplaceAll(id, "-", "")

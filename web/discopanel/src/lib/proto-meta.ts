@@ -1,4 +1,4 @@
-// Reads enum display metadata straight from proto descriptors
+// Reads enum display metadata from proto descriptors
 import { getOption, hasOption } from '@bufbuild/protobuf';
 import type { DescEnum } from '@bufbuild/protobuf';
 import { value as valueOption } from '$lib/proto/discopanel/options/v1/options_pb';
@@ -11,7 +11,6 @@ interface ValueMeta {
 
 const cache = new Map<DescEnum, Map<number, ValueMeta>>();
 
-// Cached metadata table for one enum descriptor
 function metaFor(desc: DescEnum): Map<number, ValueMeta> {
 	let table = cache.get(desc);
 	if (table) return table;
@@ -34,22 +33,19 @@ function metaFor(desc: DescEnum): Map<number, ValueMeta> {
 	return table;
 }
 
-// Canonical string for an enum value
 export function enumName(desc: DescEnum, value: number): string {
 	return metaFor(desc).get(value)?.name ?? '';
 }
 
-// Display label for an enum value
 export function enumLabel(desc: DescEnum, value: number): string {
 	return metaFor(desc).get(value)?.label ?? '';
 }
 
-// Label with a fallback value for unknown numbers
+// Returns enum label with fallback for unknown values
 export function enumLabelOr(desc: DescEnum, value: number, fallback = 0): string {
 	return enumLabel(desc, value) || enumLabel(desc, fallback);
 }
 
-// Longer help text for an enum value
 export function enumDesc(desc: DescEnum, value: number): string {
 	return metaFor(desc).get(value)?.desc ?? '';
 }

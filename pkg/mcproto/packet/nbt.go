@@ -7,7 +7,7 @@ import (
 	"math"
 )
 
-// Nbt tag type ids
+// NBT tag type IDs
 const (
 	tagEnd       = 0
 	tagByte      = 1
@@ -24,7 +24,7 @@ const (
 	tagLongArray = 12
 )
 
-// One nbt value of any tag type
+// Serializable NBT tag value
 type Tag interface {
 	typeID() byte
 	writePayload(w io.Writer) error
@@ -41,7 +41,7 @@ type NBTByteArray []byte
 type NBTIntArray []int32
 type NBTLongArray []int64
 
-// Ordered compound entries keep output deterministic
+// Named field inside an ordered NBT compound
 type NBTField struct {
 	Name string
 	Tag  Tag
@@ -49,7 +49,7 @@ type NBTField struct {
 
 type NBTCompound []NBTField
 
-// Uniform element list
+// Homogeneous NBT tag list
 type NBTList struct {
 	Elem []Tag
 }
@@ -173,7 +173,7 @@ func (v NBTList) writePayload(w io.Writer) error {
 	return nil
 }
 
-// Writes a named root tag the classic way
+// Writes a named root NBT tag
 func WriteNBT(w io.Writer, name string, root Tag) error {
 	if _, err := w.Write([]byte{root.typeID()}); err != nil {
 		return err
@@ -184,7 +184,7 @@ func WriteNBT(w io.Writer, name string, root Tag) error {
 	return root.writePayload(w)
 }
 
-// Writes a nameless root tag the network way
+// Writes a nameless network root NBT tag
 func WriteNetworkNBT(w io.Writer, root Tag) error {
 	if _, err := w.Write([]byte{root.typeID()}); err != nil {
 		return err

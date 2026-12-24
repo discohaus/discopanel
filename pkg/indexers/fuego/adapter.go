@@ -27,7 +27,6 @@ func init() {
 	)
 }
 
-// Implements ModpackIndexer
 var _ indexers.ModpackIndexer = (*FuegoIndexer)(nil)
 
 // Adapts the Fuego client to the ModpackIndexer interface
@@ -35,19 +34,17 @@ type FuegoIndexer struct {
 	client *Client
 }
 
-// Creates a new Fuego indexer
 func NewIndexer(apiKey string, userAgent string) *FuegoIndexer {
 	return &FuegoIndexer{
 		client: NewClient(apiKey, userAgent),
 	}
 }
 
-// Returns the name of this indexer
 func (f *FuegoIndexer) GetIndexerName() string {
 	return "fuego"
 }
 
-// Loader facet names per CurseForge loader code
+// Maps CurseForge loader codes to facet names
 var loaderNames = map[ModLoaderType]string{
 	ModLoaderForge:    "forge",
 	ModLoaderFabric:   "fabric",
@@ -55,7 +52,7 @@ var loaderNames = map[ModLoaderType]string{
 	ModLoaderNeoForge: "neoforge",
 }
 
-// Maps a loader name onto the CurseForge loader type
+// Converts a loader name to its CurseForge enum value
 func loaderType(modLoader string) ModLoaderType {
 	name := strings.ToLower(modLoader)
 	for code, facet := range loaderNames {
@@ -66,7 +63,7 @@ func loaderType(modLoader string) ModLoaderType {
 	return ModLoaderAny
 }
 
-// Maps CurseForge release codes onto the proto enum
+// Converts a CurseForge release code to proto ReleaseType
 func releaseType(code int) v1.ReleaseType {
 	switch code {
 	case 2:
@@ -78,7 +75,7 @@ func releaseType(code int) v1.ReleaseType {
 	}
 }
 
-// Normalizes one Fuego modpack into a proto row
+// Converts a CurseForge modpack into an IndexedModpack proto
 func toModpack(fm *Modpack) *v1.IndexedModpack {
 	categories := make([]string, len(fm.Categories))
 	for i, cat := range fm.Categories {
@@ -104,7 +101,7 @@ func toModpack(fm *Modpack) *v1.IndexedModpack {
 		Name:          fm.Name,
 		Slug:          fm.Slug,
 		Summary:       fm.Summary,
-		Description:   fm.Summary, // Fuego search carries no separate description
+		Description:   fm.Summary, // Search results include only summary text
 		LogoUrl:       fm.Logo.ThumbnailURL,
 		WebsiteUrl:    fm.Links.WebsiteURL,
 		DownloadCount: int32(fm.DownloadCount),
@@ -118,13 +115,12 @@ func toModpack(fm *Modpack) *v1.IndexedModpack {
 	}
 }
 
-// Search for modpacks
 func (f *FuegoIndexer) SearchModpacks(ctx context.Context, query string, gameVersion string, modLoader string, offset, limit int) (*v1.SearchModpacksResponse, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 
-	// CurseForge index counts items, not pages
+	// CurseForge index parameter is an item offset
 	resp, err := f.client.SearchModpacks(ctx, query, gameVersion, loaderType(modLoader), offset, limit)
 	if err != nil {
 		return nil, err
@@ -140,7 +136,6 @@ func (f *FuegoIndexer) SearchModpacks(ctx context.Context, query string, gameVer
 	}, nil
 }
 
-// Get a specific modpack
 func (f *FuegoIndexer) GetModpack(ctx context.Context, modpackID string) (*v1.IndexedModpack, error) {
 	id, err := strconv.Atoi(modpackID)
 	if err != nil {
@@ -154,7 +149,6 @@ func (f *FuegoIndexer) GetModpack(ctx context.Context, modpackID string) (*v1.In
 	return toModpack(fm), nil
 }
 
-// Get files for a modpack
 func (f *FuegoIndexer) GetModpackFiles(ctx context.Context, modpackID string, gameVersion string, modLoader string) ([]*v1.IndexedModpackFile, error) {
 	id, err := strconv.Atoi(modpackID)
 	if err != nil {
@@ -166,10 +160,9 @@ func (f *FuegoIndexer) GetModpackFiles(ctx context.Context, modpackID string, ga
 		return nil, err
 	}
 
-	// Normalizes Fuego files into proto rows
 	result := make([]*v1.IndexedModpackFile, len(files))
 	for i, file := range files {
-		// Extract primary mod loader w/ best effort score matching
+		// Detect primary mod loader from file game versions
 		fileLoader := ""
 		if loader, ok := minecraft.DetectModpackLoader(file.GameVersions...); ok {
 			fileLoader = protometa.Name(loader)

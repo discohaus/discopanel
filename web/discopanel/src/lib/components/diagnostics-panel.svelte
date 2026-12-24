@@ -100,7 +100,7 @@
 		!report ? 'idle' : report.failCount > 0 ? 'danger' : report.warnCount > 0 ? 'warn' : 'ok'
 	);
 
-	// Failures and warnings start open so the fix is visible
+	// Auto-expand failing and warning checks
 	function openProblems(next: DiagnosticReport | null) {
 		expanded.clear();
 		if (!next) return;
@@ -127,10 +127,10 @@
 		}
 	}
 
-	// Report a manual run should replace, null when idle
+	// Previous report replaced by a manual run
 	let manualBaseline: { startedAt?: Timestamp } | null = null;
 
-	// Starts a server run, polling collects the report
+	// Start diagnostic run and poll for results
 	async function run() {
 		if (running) return;
 		try {
@@ -147,7 +147,7 @@
 		}
 	}
 
-	// Announces the report a manual run produced
+	// Show toast when manual diagnostic run finishes
 	function announceManualRun() {
 		if (running || !manualBaseline) return;
 		const previous = manualBaseline.startedAt;
@@ -177,7 +177,7 @@
 		return Object.entries(check.facts).sort(([a], [b]) => a.localeCompare(b));
 	}
 
-	// Active runs are polled until settled, manual ones then announce
+	// Poll active runs until finished
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	$effect(() => {
 		if (!running || pollTimer) return;
@@ -194,7 +194,7 @@
 		};
 	});
 
-	// Reports handed in by the bundle flow open their problems
+	// Auto-expand problems when a new report arrives
 	let lastSeen: DiagnosticReport | null = null;
 	$effect(() => {
 		if (report && report !== lastSeen) {

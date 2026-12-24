@@ -17,10 +17,10 @@ import (
 	"github.com/docker/go-connections/nat"
 )
 
-// Label marking images built on this machine
+// Docker label marking locally built images
 const localBuildLabel = "app.discopanel.build"
 
-// Pings the daemon once per run and remembers the answer
+// Pings Docker daemon once per diagnostic run
 func (r *Runner) dockerReady(ctx context.Context, st *runState) error {
 	st.pingOnce.Do(func() {
 		if r.docker == nil {
@@ -32,7 +32,7 @@ func (r *Runner) dockerReady(ctx context.Context, st *runState) error {
 	return st.pingErr
 }
 
-// Socket path behind a unix docker host, empty otherwise
+// Extracts filesystem path from a unix Docker host URL
 func socketPath(host string) string {
 	if strings.HasPrefix(host, "unix://") {
 		return strings.TrimPrefix(host, "unix://")
@@ -40,7 +40,7 @@ func socketPath(host string) string {
 	return ""
 }
 
-// Explains a daemon connection failure with a fix
+// Records Docker daemon error and suggested fix
 func (r *Runner) explainDockerErr(c *check, err error) {
 	host := r.cfg.Docker.Host
 	sock := socketPath(host)
@@ -53,6 +53,11 @@ func (r *Runner) explainDockerErr(c *check, err error) {
 			detail = fmt.Sprintf(" The socket is owned by uid %d gid %d, DiscoPanel runs as uid %d with groups %v.", uid, gid, os.Getuid(), groupsOrEmpty())
 		}
 		c.fail("Docker socket %s refused access (permission denied)", sock)
+		// SELinux socket relabeling does not grant daemon access
+		if selinuxConfined() && (kind != "" || os.Getuid() == 0) {
+			c.fix("This looks like SELinux blocking the panel container from the Docker socket (common on Fedora, RHEL, CentOS and Rocky). Adding :z to the socket mount does not help here. In compose add `security_opt: [\"label=disable\"]` to the discopanel service (docker run: --security-opt label=disable) and recreate the container; keep :z on the data volumes."+detail, docsTroubleshooting)
+			return
+		}
 		c.fix("Add the DiscoPanel user to the socket's group (usually docker) and log in again, or run the panel as root."+detail+" In compose, run the container as root or add group_add with the socket's gid.", docsTroubleshooting)
 	case strings.Contains(lower, "no such file"), strings.Contains(lower, "cannot find the file"):
 		c.fail("Docker socket %s does not exist", sock)
@@ -70,7 +75,7 @@ func (r *Runner) explainDockerErr(c *check, err error) {
 	}
 }
 
-// Supplementary group ids, empty when unavailable
+// Returns process supplementary group IDs or nil
 func groupsOrEmpty() []int {
 	groups, err := os.Getgroups()
 	if err != nil {
@@ -79,7 +84,7 @@ func groupsOrEmpty() []int {
 	return groups
 }
 
-// Verifies the daemon answers and records its shape
+// Checks Docker daemon connectivity and host info
 func (r *Runner) checkDockerDaemon(ctx context.Context, c *check) {
 	c.fact("docker_host", r.cfg.Docker.Host)
 	if err := r.dockerReady(ctx, c.state); err != nil {
@@ -123,7 +128,7 @@ func (r *Runner) checkDockerDaemon(ctx context.Context, c *check) {
 	c.pass("Docker %s on %s (%s), API %s", info.ServerVersion, info.OperatingSystem, info.Architecture, cli.ClientVersion())
 }
 
-// Verifies the managed bridge and panel attachment
+// Checks managed Docker network and panel attachment
 func (r *Runner) checkDockerNetwork(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -180,7 +185,7 @@ func (r *Runner) checkDockerNetwork(ctx context.Context, c *check) {
 	}
 }
 
-// Host ports the panel container publishes for tcp
+// Collects host TCP ports published by a container
 func publishedTCPPorts(ports nat.PortMap) map[int]bool {
 	out := map[int]bool{}
 	for port, bindings := range ports {
@@ -196,7 +201,7 @@ func publishedTCPPorts(ports nat.PortMap) map[int]bool {
 	return out
 }
 
-// Ports the panel container must publish in bridge mode
+// Lists ports the panel must expose in bridge mode
 func (r *Runner) neededPorts(ctx context.Context) map[int]string {
 	needed := map[int]string{}
 	if p, err := strconv.Atoi(r.cfg.Server.Port); err == nil {
@@ -219,7 +224,7 @@ func (r *Runner) neededPorts(ctx context.Context) map[int]string {
 	return needed
 }
 
-// Bridge mode panels must publish panel and listener ports
+// Checks published panel and listener ports in bridge mode
 func (r *Runner) checkPublishedPorts(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -266,7 +271,7 @@ func (r *Runner) checkPublishedPorts(ctx context.Context, c *check) {
 	c.pass("All %d needed ports are published", len(needed))
 }
 
-// Explains a registry failure seen by the daemon
+// Classifies Docker registry error and returns suggested fix
 func registryRemedy(err error) (string, string) {
 	lower := strings.ToLower(err.Error())
 	switch {
@@ -282,7 +287,7 @@ func registryRemedy(err error) (string, string) {
 	return err.Error(), "Run docker pull on the host to see the daemon's own error message."
 }
 
-// Asks the daemon to resolve the runtime image on ghcr
+// Checks whether Docker daemon can query the image registry
 func (r *Runner) checkRegistry(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -301,13 +306,13 @@ func (r *Runner) checkRegistry(ctx context.Context, c *check) {
 	c.pass("Daemon can pull from %s", registryHost(ref))
 }
 
-// Registry hostname of an image reference
+// Extracts registry hostname from an image reference
 func registryHost(ref string) string {
 	host, _, _ := strings.Cut(ref, "/")
 	return host
 }
 
-// Compares local images against the registry for staleness
+// Compares local Docker images against remote registry digests
 func (r *Runner) checkImages(ctx context.Context, c *check) {
 	if err := r.dockerReady(ctx, c.state); err != nil {
 		c.skip("Docker unavailable, see docker.daemon")
@@ -422,4 +427,15 @@ func (r *Runner) checkImages(ctx context.Context, c *check) {
 	default:
 		c.pass("%s current, %d not pulled yet", plural(counts["current"], "image", "images"), counts["absent"])
 	}
+}
+
+// Reports whether SELinux enforcement is active for this process
+func selinuxConfined() bool {
+	if b, err := os.ReadFile("/sys/fs/selinux/enforce"); err == nil && strings.TrimSpace(string(b)) == "1" {
+		return true
+	}
+	if b, err := os.ReadFile("/proc/self/attr/current"); err == nil && strings.Contains(string(b), "container_t") {
+		return true
+	}
+	return false
 }

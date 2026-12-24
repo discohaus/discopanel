@@ -1,4 +1,4 @@
-// Reads enum display metadata straight from proto descriptors
+// Reads enum display metadata from protobuf descriptors
 package protometa
 
 import (
@@ -10,14 +10,12 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// Resolved strings for one enum value
 type valueMeta struct {
 	name  string
 	label string
 	desc  string
 }
 
-// Resolved strings for one enum type
 type enumMeta struct {
 	label  string
 	values map[protoreflect.EnumNumber]valueMeta
@@ -29,7 +27,7 @@ var (
 	cache = map[protoreflect.FullName]*enumMeta{}
 )
 
-// Cached metadata table for one enum descriptor
+// Returns cached display metadata for an enum descriptor
 func metaFor(ed protoreflect.EnumDescriptor) *enumMeta {
 	mu.RLock()
 	m, ok := cache[ed.FullName()]
@@ -44,7 +42,7 @@ func metaFor(ed protoreflect.EnumDescriptor) *enumMeta {
 	return m
 }
 
-// Builds the table from descriptor annotations
+// Extracts display metadata from enum descriptor annotations
 func buildMeta(ed protoreflect.EnumDescriptor) *enumMeta {
 	m := &enumMeta{
 		values: map[protoreflect.EnumNumber]valueMeta{},
@@ -76,27 +74,27 @@ func buildMeta(ed protoreflect.EnumDescriptor) *enumMeta {
 	return m
 }
 
-// Canonical string for an enum value
+// Returns the canonical string name for an enum value
 func Name(e protoreflect.Enum) string {
 	return metaFor(e.Descriptor()).values[e.Number()].name
 }
 
-// Display label for an enum value
+// Returns the display label for an enum value
 func Label(e protoreflect.Enum) string {
 	return metaFor(e.Descriptor()).values[e.Number()].label
 }
 
-// Longer help text for an enum value
+// Returns the description text for an enum value
 func Desc(e protoreflect.Enum) string {
 	return metaFor(e.Descriptor()).values[e.Number()].desc
 }
 
-// Display name for the enum type itself
+// Returns the display label for the enum type
 func TypeLabel(e protoreflect.Enum) string {
 	return metaFor(e.Descriptor()).label
 }
 
-// Enum value matching a canonical name, false when unknown
+// Parses an enum value from its canonical string name
 func FromName[E interface {
 	protoreflect.Enum
 	~int32
@@ -106,7 +104,7 @@ func FromName[E interface {
 	return E(n), ok
 }
 
-// Enum value prefix like MOD_LOADER_ from ModLoader
+// Builds uppercase enum prefix like MOD_LOADER_ from ModLoader
 func screamingPrefix(name string) string {
 	var b strings.Builder
 	for i, r := range name {

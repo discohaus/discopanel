@@ -10,14 +10,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Exit files hold the agent Exited message as protojson
-
+// Filenames for agent exit reports encoded as protojson
 const (
 	ExitReportFileName  = "last-exit.json"
 	ExitHistoryFileName = "exit-history.json"
 )
 
-// History ring stays small, loops repeat the same story
+// Maximum number of exit reports kept in history
 const maxExitHistory = 20
 
 func ExitReportPath(dataDir string) string {
@@ -28,7 +27,7 @@ func ExitHistoryPath(dataDir string) string {
 	return filepath.Join(dataDir, StateDir, ExitHistoryFileName)
 }
 
-// Loads the previous run's exit report, nil if absent
+// Reads the latest exit report or nil if missing
 func ReadExitReport(dataDir string) *agentv1.Exited {
 	data, err := os.ReadFile(ExitReportPath(dataDir))
 	if err != nil {
@@ -49,15 +48,15 @@ func WriteExitReport(dataDir string, r *agentv1.Exited) {
 	_ = os.WriteFile(ExitReportPath(dataDir), data, 0644)
 }
 
-// Loads the exit ring, oldest first, empty when absent
+// Reads exit history reports ordered oldest first
 func ReadExitHistory(dataDir string) []*agentv1.Exited {
 	return readProtoList(ExitHistoryPath(dataDir), func() *agentv1.Exited { return &agentv1.Exited{} })
 }
 
-// Appends one exit to the ring, survives panel acks
+// Appends an exit report to the bounded history ring
 func AppendExitHistory(dataDir string, r *agentv1.Exited) {
 	history := ReadExitHistory(dataDir)
-	// Restart replays must not duplicate entries
+	// Skip duplicate exit timestamps from container restarts
 	for i := range history {
 		if history[i].ExitedAtUnixMs == r.ExitedAtUnixMs {
 			return
@@ -77,7 +76,7 @@ func AppendExitHistory(dataDir string, r *agentv1.Exited) {
 	_ = os.WriteFile(ExitHistoryPath(dataDir), data, 0644)
 }
 
-// Encodes proto messages as a json array of protojson
+// Encodes protobuf messages as a JSON array
 func marshalProtoList[M proto.Message](items []M) ([]byte, error) {
 	raw := make([]json.RawMessage, 0, len(items))
 	for _, item := range items {
@@ -90,7 +89,7 @@ func marshalProtoList[M proto.Message](items []M) ([]byte, error) {
 	return json.Marshal(raw)
 }
 
-// Decodes a json array of protojson, empty when absent
+// Reads a JSON array of protojson messages from path
 func readProtoList[M proto.Message](path string, newMsg func() M) []M {
 	data, err := os.ReadFile(path)
 	if err != nil {

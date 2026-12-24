@@ -9,13 +9,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Template ids of the panel owned global modules
+// Built-in global module template IDs
 const (
 	doctorTemplateID = "builtin-doctor"
 	botTemplateID    = "builtin-bot"
 )
 
-// Panel user keeps seeded module writes owned by the panel
+// Run seeded modules as the host panel user
 const (
 	hostUID = "{{host.uid}}"
 	hostGID = "{{host.gid}}"
@@ -29,7 +29,7 @@ func doctorPorts(cfg *config.Config) []*v1.NetworkPort {
 		if cfg.Module.PortRangeMax > 0 {
 			port = int32(cfg.Module.PortRangeMax)
 		}
-		// Direct host bind keeps doctor reachable without proxy
+		// Use direct host port when proxy is disabled
 		proxied = cfg.Proxy.Enabled
 	}
 	return []*v1.NetworkPort{
@@ -47,7 +47,7 @@ func doctorEnv() map[string]string {
 	}
 }
 
-// Default access urls for the seeded doctor instance
+// Default access URLs for the doctor module
 func doctorAccessURLs() []string {
 	return []string{"http://{{host.hostname}}:{{module.ports.Web.host_port}}"}
 }
@@ -58,7 +58,7 @@ func doctorVolumes() []*v1.VolumeMount {
 	}
 }
 
-// Seeded doctor instance, bootstrapped builtins hold supermodule tokens
+// Default global doctor module instance
 func doctorInstance(cfg *config.Config) *v1.Module {
 	return &v1.Module{
 		Id:                    "builtin-doctor-instance",
@@ -84,14 +84,14 @@ func botEnv() map[string]string {
 	}
 }
 
-// Bot state lives in its own module data dir
+// Mounts dedicated data directory for bot state
 func botVolumes() []*v1.VolumeMount {
 	return []*v1.VolumeMount{
 		{Source: "{{module.data_path}}", Target: "/data", CreateDir: true},
 	}
 }
 
-// Seeded bot instance, stays off until a token is configured
+// Default Discord bot module disabled until configured
 func botInstance() *v1.Module {
 	return &v1.Module{
 		Id:                    "builtin-bot-instance",
@@ -108,7 +108,7 @@ func botInstance() *v1.Module {
 	}
 }
 
-// Seeds built-in templates and reseeds existing code owned rows
+// Seeds built-in module templates and updates existing ones
 func InitBuiltinTemplates(store *storage.Store) error {
 	ctx := context.Background()
 
@@ -339,7 +339,7 @@ func InitBuiltinTemplates(store *storage.Store) error {
 			DefaultGid:      "{{host.gid}}",
 			// Steam runtime sandbox requires user namespaces
 			DefaultSecurityOpt: []string{"seccomp=unconfined", "apparmor=unconfined"},
-			// Login raises a runtime prompt for the guard code
+			// Supports interactive Steam Guard code prompts
 			Metadata:      map[string]string{"supports_prompts": "true", "status_path": "/status"},
 			Documentation: "Runs a headless Steam client plus a gateway that terminates Steam Networking Sockets connections and relays them into the DiscoPanel hostname proxy, so wake-on-connect and sleeping-server behavior keep working. Requires a dedicated Steam account (never your personal one). Set STEAM_USERNAME and STEAM_PASSWORD, then start the module. https://store.steampowered.com/account/authorizeddevices -> Disable Guard Code, OR when Steam asks for a Steam Guard code the panel shows an input prompt in the module dialog, enter the current code from the account email or authenticator and login retries automatically. The login session persists in the module data volume. Players connect with the DiscoPanel Bridge app from https://github.com/discohaus/discomodule-releases/releases (no mods needed, works with any Minecraft version) by running it, entering this module's SteamID64 (shown on the module card while running), and joining localhost in Minecraft. The open source Steam Bridge client mod also works as an alternative. ACCESS_POLICY everyone, friends, or allowlist controls who may connect, with friends meaning friends of the module's Steam account. Voice traffic from Simple Voice Chat and Plasmo Voice tunnels automatically when VOICE_FORWARD is on. Uses Steam AppID 480 (Spacewar), so keep the account disposable.",
 			DefaultMemory: 2048,
@@ -536,7 +536,7 @@ func InitBuiltinTemplates(store *storage.Store) error {
 		},
 	}
 
-	// Builtins are code owned so reseed overwrites them
+	// Always overwrite built-in templates on startup
 	for _, template := range templates {
 		existing, err := store.GetModuleTemplate(ctx, template.Id)
 		if err != nil {
@@ -551,7 +551,7 @@ func InitBuiltinTemplates(store *storage.Store) error {
 		}
 	}
 
-	// Builtin rows the code no longer ships get dropped
+	// Remove retired built-in templates from database
 	keep := make(map[string]bool, len(templates))
 	for _, template := range templates {
 		keep[template.Id] = true

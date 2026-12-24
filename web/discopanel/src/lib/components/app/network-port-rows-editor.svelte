@@ -34,25 +34,25 @@
 		allowAdd = false
 	}: {
 		ports?: NetworkPort[];
-		// Panel owned modules only allow network edits
+		// Lock non-network fields for panel-owned modules
 		locked?: boolean;
-		// Everything read only, for in flight saves
+		// Disable all inputs while saving
 		disabled?: boolean;
-		// Hides hostname and relay details for template defaults
+		// Hide hostname and relay fields for template defaults
 		showRouting?: boolean;
-		// Proxy off limits protocols and hides routing
+		// Limit protocols and hide routing when proxy is off
 		proxyAvailable?: boolean;
 		serverHosts?: string[];
 		usedPorts?: Record<number, boolean>;
 		title?: string;
 		description?: string;
-		// Shows the built in add button and empty state
+		// Show built-in add button and empty state
 		allowAdd?: boolean;
 	} = $props();
 
 	const uid = $props.id();
 
-	// Base domain hostname suggestions derive from
+	// Base domain used for hostname suggestions
 	let suggestionBase = $state('');
 	onMount(async () => {
 		if (!showRouting) return;
@@ -60,11 +60,11 @@
 			const status = await rpcClient.proxy.getProxyStatus({}, silentCallOptions);
 			suggestionBase = status.effectiveBaseUrl;
 		} catch {
-			// No base just means no suggestion chips
+			// Skip hostname suggestions if config fetch fails
 		}
 	});
 
-	// Keeps a row's current protocol selectable with proxy off
+	// Keep current protocol selectable when proxy is disabled
 	function rowProtocolOptions(current: ModuleProtocol): ModuleProtocol[] {
 		const base = proxyAvailable
 			? [ModuleProtocol.TCP, ModuleProtocol.UDP, ModuleProtocol.MINECRAFT, ModuleProtocol.HTTP]
@@ -80,7 +80,7 @@
 	}
 
 	function addPort() {
-		// Registry assigns zero host ports on save
+		// Backend allocates host port when set to zero
 		ports = [
 			...ports,
 			create(NetworkPortSchema, {

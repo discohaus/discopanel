@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-// Classes whose bytecode shapes the hub wire format
+// Minecraft classes checked for hub wire format changes
 var hubClasses = map[string]bool{
 	"ClientboundLoginFinishedPacket": true, "ServerboundLoginAcknowledgedPacket": true,
 	"ClientboundRegistryDataPacket": true, "ClientboundUpdateEnabledFeaturesPacket": true,
@@ -46,7 +46,7 @@ var (
 	branchDest = regexp.MustCompile(`\b(if\w*|goto|goto_w|jsr)\s+\d+`)
 )
 
-// Lists hub relevant classes whose bytecode differs between two jars
+// Reports hub-relevant classes differing between two server jars
 func runDiff(args []string) error {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	javaBin := fs.String("java", "java", "java binary, javap must sit beside it")
@@ -126,7 +126,7 @@ func runDiff(args []string) error {
 	return nil
 }
 
-// Extracts the bundled server jar, older jars are their own
+// Extracts inner server jar from a Mojang bundler jar
 func innerJar(jar, dir string) (string, error) {
 	zr, err := zip.OpenReader(jar)
 	if err != nil {
@@ -162,7 +162,7 @@ func innerJar(jar, dir string) (string, error) {
 	return jar, nil
 }
 
-// Fully qualified hub relevant classes inside one jar
+// Lists hub-relevant Minecraft class names in a jar
 func classList(jar string) (map[string]bool, error) {
 	zr, err := zip.OpenReader(jar)
 	if err != nil {
@@ -185,7 +185,7 @@ func classList(jar string) (map[string]bool, error) {
 	return out, nil
 }
 
-// Disassembly with constant pool indices and offsets stripped
+// Disassembles class bytecode with offsets and pool indices normalized
 func disassemble(javap, jar, cls string) (string, error) {
 	out, err := exec.Command(javap, "-c", "-p", "-cp", jar, cls).Output()
 	if err != nil {
@@ -197,7 +197,7 @@ func disassemble(javap, jar, cls string) (string, error) {
 	return s, nil
 }
 
-// Lines present on one side only, marked by side
+// Formats unordered line additions and removals between two strings
 func lineDiff(a, b string) string {
 	la, lb := strings.Split(a, "\n"), strings.Split(b, "\n")
 	setA, setB := map[string]int{}, map[string]int{}

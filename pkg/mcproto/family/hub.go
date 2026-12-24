@@ -7,22 +7,22 @@ import (
 	"strings"
 )
 
-// Ground margin past the gate ring
+// Extra superflat ground margin outside the portal ring
 const groundMargin = 17
 
-// Heights stack on the superflat layers
+// Vertical Y levels for hub plaza layers
 const (
-	bedrockY = -64 // probe layer
+	bedrockY = -64 // bedrock layer
 	pyramidY = -63 // beacon pyramids under the gate thresholds
-	underY   = -62 // beacons and the dance floor lantern bed
+	underY   = -62 // beacons and dance floor lantern layer
 	floorY   = -61 // paved plaza surface
-	standY   = -60 // player feet
-	lintelY  = -57 // gate lintels and plaque signs
+	standY   = -60 // player feet height
+	lintelY  = -57 // gate lintels and signs
 	finialY  = -56 // end rods on the gate pillars
-	ballY    = -47 // mirror ball centre
+	ballY    = -47 // disco ball center
 )
 
-// Spawn contract every hub session shares
+// Default spawn position and yaw for hub sessions
 const (
 	SpawnX   = 0.5
 	SpawnY   = float64(standY)
@@ -30,7 +30,7 @@ const (
 	SpawnYaw = float32(180)
 )
 
-// One panel server the hub offers
+// Server entry represented by a portal in the hub
 type Target struct {
 	ID       string
 	Name     string
@@ -45,7 +45,7 @@ type Target struct {
 	Online   int
 }
 
-// Sorts targets into stable gate order
+// Sorts targets deterministically by name then ID
 func SortTargets(targets []Target) {
 	sort.Slice(targets, func(i, j int) bool {
 		if targets[i].Name != targets[j].Name {
@@ -55,7 +55,7 @@ func SortTargets(targets []Target) {
 	})
 }
 
-// One gate mood driving glass, planes, and words
+// Display state determining portal blocks and sign text
 type TargetState int
 
 const (
@@ -66,7 +66,7 @@ const (
 	StateOffline
 )
 
-// Classifies one target against a client protocol
+// Computes portal state for a target and client protocol
 func StateOf(t *Target, protocol int32) TargetState {
 	switch {
 	case t.Protocol != 0 && protocol != 0 && t.Protocol != protocol:
@@ -82,7 +82,7 @@ func StateOf(t *Target, protocol int32) TargetState {
 	}
 }
 
-// Beam glass under the gate for one state
+// Returns stained glass block for a portal state
 func stateGlass(st TargetState) string {
 	switch st {
 	case StateVersionGap:
@@ -96,7 +96,7 @@ func stateGlass(st TargetState) string {
 	}
 }
 
-// Portal plane filling the gate for one state
+// Returns portal interior block for a portal state
 func statePlane(st TargetState, axis string) string {
 	switch st {
 	case StateVersionGap:
@@ -112,7 +112,7 @@ func statePlane(st TargetState, axis string) string {
 	}
 }
 
-// Plaque lines for one target state
+// Formats four sign lines for a server portal
 func SignLines(t *Target, protocol int32) [4]string {
 	name := trimSign(t.Name)
 	switch StateOf(t, protocol) {
@@ -129,7 +129,7 @@ func SignLines(t *Target, protocol int32) [4]string {
 	}
 }
 
-// Chat status fragment for one target state
+// Formats colored chat status text for a target
 func ChatStatus(t *Target, protocol int32) string {
 	switch StateOf(t, protocol) {
 	case StateVersionGap:
@@ -145,7 +145,7 @@ func ChatStatus(t *Target, protocol int32) string {
 	}
 }
 
-// Signs hold about fifteen characters per line
+// Truncates sign text to 15 characters without newlines
 func trimSign(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' {
@@ -160,15 +160,15 @@ func trimSign(s string) string {
 	return s
 }
 
-// One free-standing portal gate on the ring
+// Position and orientation of a portal gate
 type gate struct {
-	X, Z   int    // threshold centre on the wall plane
+	X, Z   int    // gate center coordinates
 	UX, UZ int    // unit vector along the lintel
-	NX, NZ int    // unit vector toward the plaza centre
-	Facing string // plaque sign facing
+	NX, NZ int    // inward normal toward plaza center
+	Facing string // wall sign facing direction
 }
 
-// Clockwise ring starting north-west, slot order follows it
+// Default 8-gate clockwise ring starting northwest
 func hubGates() []gate {
 	return []gate{
 		{X: -8, Z: -15, UX: 1, UZ: 0, NX: 0, NZ: 1, Facing: "south"},
@@ -182,10 +182,10 @@ func hubGates() []gate {
 	}
 }
 
-// Slot spread keeps small fleets facing each other
+// Spreads small server counts symmetrically around the ring
 var slotSpread = [...]int{0, 4, 2, 6, 1, 5, 3, 7}
 
-// Plaza half size fitting one fleet
+// Computes plaza half-width needed for n gates
 func ringHalf(n int) int {
 	perWall := (n + 3) / 4
 	s := 4*(perWall-1) + 9
@@ -195,7 +195,7 @@ func ringHalf(n int) int {
 	return s
 }
 
-// Gate ring layout sized for one fleet
+// Returns gate positions sized for n servers
 func layoutGates(n int) []gate {
 	if n <= len(slotSpread) {
 		return hubGates()
@@ -203,7 +203,7 @@ func layoutGates(n int) []gate {
 	return grownGates(n)
 }
 
-// Clockwise walls packed for fleets past eight
+// Arranges more than 8 gates evenly along four walls
 func grownGates(n int) []gate {
 	s := ringHalf(n)
 	counts := [4]int{}
@@ -232,7 +232,7 @@ func grownGates(n int) []gate {
 	return out
 }
 
-// Gate slot holding one sorted target index
+// Maps a sorted target index to a gate slot
 func SlotForTarget(i, targets int) int {
 	if i < 0 || i >= targets {
 		return -1
@@ -243,7 +243,7 @@ func SlotForTarget(i, targets int) int {
 	return slotSpread[i]
 }
 
-// Sorted target index standing in one slot
+// Maps a gate slot back to a target index
 func TargetForSlot(slot, targets int) int {
 	if targets > len(slotSpread) {
 		if slot < 0 || slot >= targets {
@@ -259,18 +259,18 @@ func TargetForSlot(slot, targets int) int {
 	return -1
 }
 
-// Feet box covering one gate and its doorstep
+// Bounding box triggering portal entry for one gate
 type GateBox struct {
 	X1, Y1, Z1 float64
 	X2, Y2, Z2 float64
 }
 
-// Reports whether feet stand inside the box
+// Reports whether coordinates fall inside the trigger box
 func (b GateBox) Contains(x, y, z float64) bool {
 	return x >= b.X1 && x < b.X2 && y >= b.Y1 && y < b.Y2 && z >= b.Z1 && z < b.Z2
 }
 
-// Trigger boxes in gate slot order for one fleet
+// Computes portal trigger boxes for n targets
 func GateBoxes(targets int) []GateBox {
 	gates := layoutGates(targets)
 	out := make([]GateBox, len(gates))
@@ -279,7 +279,7 @@ func GateBoxes(targets int) []GateBox {
 		z1 := float64(min(g.Z-g.UZ, g.Z+g.UZ))
 		x2 := float64(max(g.X-g.UX, g.X+g.UX)) + 1
 		z2 := float64(max(g.Z-g.UZ, g.Z+g.UZ)) + 1
-		// Doorstep row reaches solid planes from outside
+		// Extend trigger box inward so solid portals still trigger
 		switch {
 		case g.NX > 0:
 			x2++
@@ -303,7 +303,7 @@ func set(x, y, z int, block string) Fill {
 	return fill(x, y, z, x, y, z, block)
 }
 
-// Row fills covering the annulus rIn to rOut at one height
+// Builds horizontal ring fills between rIn and rOut
 func ringFills(rIn, rOut float64, y int, block string) []Fill {
 	var out []Fill
 	zMax := int(rOut)
@@ -329,7 +329,7 @@ func ringFills(rIn, rOut float64, y int, block string) []Fill {
 	return out
 }
 
-// Tile colors cycling across the dance floor
+// Stained glass colors for the checkered dance floor
 var discoTiles = [4]string{
 	"minecraft:white_stained_glass",
 	"minecraft:light_blue_stained_glass",
@@ -337,7 +337,7 @@ var discoTiles = [4]string{
 	"minecraft:purple_stained_glass",
 }
 
-// Glowing checkered dance floor over the lantern bed
+// Builds illuminated checkered dance floor fills
 func danceFloorFills() []Fill {
 	const r = 4.7
 	var out []Fill
@@ -353,7 +353,7 @@ func danceFloorFills() []Fill {
 	return out
 }
 
-// Paved rings from the dance floor out to the rim
+// Builds concentric paved rings around the dance floor
 func plazaBandFills(s int) []Fill {
 	sf := float64(s)
 	bands := []struct {
@@ -375,7 +375,7 @@ func plazaBandFills(s int) []Fill {
 	return out
 }
 
-// Checkered sphere floating over the dance floor
+// Builds floating disco ball fills above plaza center
 func mirrorBallFills() []Fill {
 	var out []Fill
 	for dx := -2; dx <= 2; dx++ {
@@ -402,7 +402,7 @@ func mirrorBallFills() []Fill {
 	)
 }
 
-// One soul lantern post on a wall stem
+// Builds a soul lantern lamppost at x and z
 func lampFills(x, z int) []Fill {
 	return []Fill{
 		set(x, floorY, z, "minecraft:chiseled_polished_blackstone"),
@@ -411,7 +411,7 @@ func lampFills(x, z int) []Fill {
 	}
 }
 
-// Amethyst shrines mark the diagonals
+// Builds diagonal corner lamps and amethyst decorations
 func shrineFills(s int) []Fill {
 	var out []Fill
 	for _, sx := range []int{-1, 1} {
@@ -430,10 +430,10 @@ func shrineFills(s int) []Fill {
 	return out
 }
 
-// Plaza sized to one gate ring half size
+// Builds all plaza decoration fills for half-width s
 func plazaFills(s int) []Fill {
 	out := danceFloorFills()
-	// Grown plazas pave wall to wall under the rings
+	// Fill expanded square plaza base with smooth basalt
 	if s > 15 {
 		out = append(out, fill(-(s+6), floorY, -(s+6), s+6, floorY, s+6, "minecraft:smooth_basalt"))
 	}
@@ -446,7 +446,7 @@ func plazaFills(s int) []Fill {
 	return append(out, mirrorBallFills()...)
 }
 
-// One gate raised for one live target
+// Builds blocks and walkway for a single portal gate
 func gateFills(g gate, t *Target, protocol int32) []Fill {
 	st := StateOf(t, protocol)
 	axis := "x"
@@ -469,7 +469,7 @@ func gateFills(g gate, t *Target, protocol int32) []Fill {
 		fill(g.X-g.UX, standY, g.Z-g.UZ, g.X+g.UX, standY+2, g.Z+g.UZ, statePlane(st, axis)),
 		set(g.X+g.NX, lintelY, g.Z+g.NZ, fmt.Sprintf("minecraft:warped_wall_sign[facing=%s]", g.Facing)),
 	}
-	// Runway walks the plaza up to the doorstep
+	// Paved walkway leading from plaza to gate
 	for k := 1; k <= 4; k++ {
 		block := "minecraft:polished_diorite"
 		if k == 2 {
@@ -484,7 +484,7 @@ func gateFills(g gate, t *Target, protocol int32) []Fill {
 	return out
 }
 
-// Superflat layers under and around the plaza
+// Builds bedrock, dirt, and grass base layers
 func groundFills(edge int) []Fill {
 	return []Fill{
 		fill(-edge, bedrockY, -edge, edge-1, bedrockY, edge-1, "minecraft:bedrock"),
@@ -493,8 +493,7 @@ func groundFills(edge int) []Fill {
 	}
 }
 
-// Assembles the plaza for one fleet and protocol
-// Targets must already ride sorted order
+// Builds and rasterizes hub grid from sorted targets
 func BuildHub(targets []Target, protocol int32) *Grid {
 	grid := &Grid{
 		SpawnX:   SpawnX,
@@ -526,7 +525,7 @@ func BuildHub(targets []Target, protocol int32) *Grid {
 	return grid
 }
 
-// One filled cuboid of a single block
+// Axis-aligned cuboid fill with one block type
 type Fill struct {
 	X1    int
 	Y1    int
@@ -537,7 +536,7 @@ type Fill struct {
 	Block string
 }
 
-// One sign with its text lines
+// Placed sign block with four text lines
 type Sign struct {
 	X      int
 	Y      int
@@ -547,7 +546,7 @@ type Sign struct {
 	Lines  [4]string
 }
 
-// Static hub world the panel rasterizes and bakes
+// Rasterized hub world geometry and signs
 type Grid struct {
 	SpawnX   float64
 	SpawnY   float64
@@ -562,7 +561,7 @@ type Grid struct {
 	max    [3]int
 }
 
-// Applies fills in order onto the block map
+// Rasterizes cuboid fills into the block map
 func (g *Grid) Rasterize() {
 	g.blocks = make(map[[3]int]string)
 	first := true
@@ -611,12 +610,12 @@ func ordered(a, b int) (int, int) {
 	return a, b
 }
 
-// Block name without namespace, state suffix kept
+// Strips minecraft namespace while preserving block state properties
 func NormalizeBlock(name string) string {
 	return strings.TrimPrefix(strings.TrimSpace(name), "minecraft:")
 }
 
-// Splits a block name off its state suffix
+// Splits a block identifier into base name and properties
 func SplitState(name string) (base, state string) {
 	if i := strings.IndexByte(name, '['); i >= 0 {
 		state = strings.TrimSuffix(name[i+1:], "]")
@@ -625,7 +624,7 @@ func SplitState(name string) (base, state string) {
 	return name, ""
 }
 
-// Reads one property out of a state suffix
+// Extracts a single property value from block state text
 func StateProp(state, key string) string {
 	for _, pair := range strings.Split(state, ",") {
 		if k, v, ok := strings.Cut(pair, "="); ok && strings.TrimSpace(k) == key {
@@ -635,22 +634,22 @@ func StateProp(state, key string) string {
 	return ""
 }
 
-// Block at one position, empty means air
+// Returns block name at coordinates or empty for air
 func (g *Grid) BlockAt(x, y, z int) string {
 	return g.blocks[[3]int{x, y, z}]
 }
 
-// Touched bounds of the rasterized world
+// Returns minimum and maximum coordinates of rasterized blocks
 func (g *Grid) Bounds() (min, max [3]int) {
 	return g.min, g.max
 }
 
-// Every solid block for bakers to walk
+// Returns map of all non-air blocks
 func (g *Grid) Blocks() map[[3]int]string {
 	return g.blocks
 }
 
-// Chunk coordinates covering the touched bounds
+// Returns inclusive chunk coordinate range covering rasterized blocks
 func (g *Grid) ChunkRange() (cx1, cz1, cx2, cz2 int) {
 	return floorDiv(g.min[0], 16), floorDiv(g.min[2], 16),
 		floorDiv(g.max[0], 16), floorDiv(g.max[2], 16)
@@ -664,13 +663,13 @@ func floorDiv(a, b int) int {
 	return q
 }
 
-// One block write for live updates
+// Single block mutation for live world updates
 type BlockSet struct {
 	X, Y, Z int
 	Block   string
 }
 
-// Block and sign changes lifting old onto fresh
+// Computes block and sign differences between two grids
 func DiffGrids(old, fresh *Grid) ([]BlockSet, []Sign) {
 	if old == nil || fresh == nil {
 		return nil, nil

@@ -3,7 +3,7 @@ import { rpcClient } from '$lib/api/rpc-client';
 import { notify } from '$lib/stores/activity.svelte';
 import type { FileInfo } from '$lib/proto/discopanel/v1/file_pb';
 
-// One archive extension list for every file surface
+// Supported archive file extensions
 export const archiveExts = [
 	'zip',
 	'tar',
@@ -19,14 +19,12 @@ export const archiveExts = [
 	'txz'
 ];
 
-// True when the file looks like an archive
 export function isArchiveFile(f: FileInfo | null): boolean {
 	if (!f || f.isDir) return false;
 	const ext = f.name.toLowerCase().split('.').pop() || '';
 	return archiveExts.includes(ext);
 }
 
-// Depth of an entry inside the tree
 export function fileDepth(file: FileInfo): number {
 	return file.path.split('/').length - 1;
 }
@@ -37,7 +35,7 @@ export interface FlattenOptions {
 	dirsOnly?: boolean;
 }
 
-// Renders the tree as visible rows for flat lists
+// Flatten visible tree rows for rendering
 export function flattenTree(files: FileInfo[], opts: FlattenOptions = {}): FileInfo[] {
 	const filter = opts.filter?.toLowerCase() ?? '';
 	const result: FileInfo[] = [];
@@ -59,7 +57,6 @@ export function flattenTree(files: FileInfo[], opts: FlattenOptions = {}): FileI
 	return result;
 }
 
-// Finds one entry by exact path
 export function findFile(files: FileInfo[], path: string): FileInfo | undefined {
 	for (const item of files) {
 		if (item.path === path) return item;
@@ -71,7 +68,7 @@ export function findFile(files: FileInfo[], path: string): FileInfo | undefined 
 	return undefined;
 }
 
-// Collects entries whose paths sit in the set
+// Collect tree entries matching the given paths
 export function collectFiles(files: FileInfo[], paths: { has(path: string): boolean }): FileInfo[] {
 	const result: FileInfo[] = [];
 	function walk(items: FileInfo[]) {
@@ -84,7 +81,7 @@ export function collectFiles(files: FileInfo[], paths: { has(path: string): bool
 	return result;
 }
 
-// Fetches and holds one server's file tree with expansion
+// Reactive file tree and directory expansion state
 export class FileTreeState {
 	serverId = $state('');
 	files = $state<FileInfo[]>([]);
@@ -95,7 +92,6 @@ export class FileTreeState {
 		this.serverId = serverId;
 	}
 
-	// Fetches the whole tree in one call
 	load = async () => {
 		try {
 			this.loading = true;
@@ -112,7 +108,6 @@ export class FileTreeState {
 		}
 	};
 
-	// Clears state for a new server
 	reset = (serverId: string) => {
 		this.serverId = serverId;
 		this.files = [];
@@ -120,7 +115,6 @@ export class FileTreeState {
 		this.expanded.clear();
 	};
 
-	// Flips one directory open or closed
 	toggle = (path: string) => {
 		if (this.expanded.has(path)) {
 			this.expanded.delete(path);

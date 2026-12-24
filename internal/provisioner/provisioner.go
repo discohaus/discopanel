@@ -1,4 +1,4 @@
-// Prepares server data directories, containers never install
+// Provisions server files and config before containers start
 package provisioner
 
 import (
@@ -26,7 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Receives human-readable provisioning progress lines for a server
+// Callback receiving provisioning status lines for a server
 type ProgressSink func(serverID string, message string)
 
 type Provisioner struct {
@@ -41,14 +41,14 @@ type Provisioner struct {
 	active map[string]*sync.Mutex // Per-server provisioning locks
 }
 
-// Reports what a successful provision resolved
+// Resolved versions and files from a provisioning run
 type Result struct {
 	Loader        v1.ModLoader
 	LoaderVersion string
 	McVersion     string
 	JavaMajor     int
-	Modpack       *v1.ModpackRef // Installed pack identity, nil without a pack
-	PackFiles     []string       // Data dir relative files the pack shipped
+	Modpack       *v1.ModpackRef // Installed modpack metadata when applicable
+	PackFiles     []string       // Relative file paths installed by the modpack
 }
 
 func New(store *storage.Store, dockerClient *docker.Client, cfg *config.Config, rec *metrics.Recorder, log *logger.Logger) *Provisioner {
@@ -62,7 +62,7 @@ func New(store *storage.Store, dockerClient *docker.Client, cfg *config.Config, 
 	}
 }
 
-// Registers a sink for progress lines, e.g. log streamer
+// Registers callback for provisioning progress messages
 func (p *Provisioner) SetProgressSink(sink ProgressSink) {
 	p.sink = sink
 }
@@ -75,7 +75,7 @@ func (p *Provisioner) progress(server *v1.Server, format string, args ...any) {
 	}
 }
 
-// Progress line that also lands in the activity ledger
+// Logs progress and records an activity ledger entry
 func (p *Provisioner) action(ctx context.Context, server *v1.Server, source string, kind v1.ServerActionKind, attrs metrics.Attrs, format string, args ...any) {
 	p.progress(server, format, args...)
 	if p.rec != nil {
@@ -94,11 +94,11 @@ func (p *Provisioner) serverLock(serverID string) *sync.Mutex {
 	return l
 }
 
-// Identifies the modpack a server should be provisioned from
+// Target modpack source, ID, and optional version
 type desiredModpack struct {
 	source    optionsv1.PackSource
 	id        string
-	versionID string // Empty means whatever is installed or latest
+	versionID string // Empty uses installed or latest version
 }
 
 // Idempotently provisions server files and applies config
@@ -111,7 +111,7 @@ func (p *Provisioner) Ensure(ctx context.Context, server *v1.Server, cfg *v1.Ser
 		return nil, fmt.Errorf("failed to create server data directory: %w", err)
 	}
 
-	// Free gate belongs before any multi gigabyte install
+	// Require EULA acceptance before downloading server files
 	if !strings.EqualFold(strVal(cfg.Eula), "true") {
 		return nil, fmt.Errorf("the Minecraft EULA must be accepted before the server can start")
 	}
@@ -124,10 +124,17 @@ func (p *Provisioner) Ensure(ctx context.Context, server *v1.Server, cfg *v1.Ser
 	}
 
 	desired := p.desiredModpackFor(server, cfg)
+	p.settleModrinthPin(ctx, cfg, desired, manifest)
 
 	var result *Result
 	if p.needsInstall(server, manifest, desired, force, pinnedLoaderVersion(server, cfg)) {
-		p.snapshotWorld(server)
+		if err := p.snapshotWorld(server); err != nil {
+			// Fail first install if pre-provision world backup fails
+			if manifest == nil {
+				return nil, fmt.Errorf("world snapshot before the first install failed, resolve this and start again: %w", err)
+			}
+			p.log.Warn("Pre-provision snapshot failed: %v", err)
+		}
 		result, err = p.install(ctx, server, cfg, desired, force)
 		if err != nil {
 			return nil, err
@@ -140,7 +147,7 @@ func (p *Provisioner) Ensure(ctx context.Context, server *v1.Server, cfg *v1.Ser
 				Id:        desired.id,
 				VersionId: desired.versionID,
 			}
-			// Previous pack leftovers must not load beside the new version
+			// Remove stale files and superseded mods from previous pack
 			if manifest != nil {
 				p.sweepStalePackFiles(ctx, server, manifest.PackFiles, result.PackFiles)
 			}
@@ -176,12 +183,12 @@ func (p *Provisioner) Ensure(ctx context.Context, server *v1.Server, cfg *v1.Ser
 			protometa.Name(result.Loader), result.LoaderVersion, result.McVersion, result.JavaMajor)
 	}
 
-	// Pack-managed mods get the client-only sweep every pass
+	// Disable client-only mods on every modpack provision pass
 	if desired != nil {
 		p.disableClientOnlyMods(ctx, server, storage.ForceIncludePatterns(cfg), nil)
 	}
 
-	// Config files are cheap and authoritative, always applied
+	// Always regenerate panel-managed config files
 	if err := p.applyConfigFiles(ctx, server, cfg, result.McVersion, force); err != nil {
 		return nil, fmt.Errorf("failed to apply configuration files: %w", err)
 	}
@@ -189,7 +196,7 @@ func (p *Provisioner) Ensure(ctx context.Context, server *v1.Server, cfg *v1.Ser
 	return result, nil
 }
 
-// Pinned loader version for loaders that honor pins
+// Returns pinned loader version when supported
 func pinnedLoaderVersion(server *v1.Server, cfg *v1.ServerProperties) string {
 	switch server.ModLoader {
 	case v1.ModLoader_MOD_LOADER_FORGE, v1.ModLoader_MOD_LOADER_NEOFORGE:
@@ -205,7 +212,7 @@ func (p *Provisioner) needsInstall(server *v1.Server, manifest *v1.Manifest, des
 	if manifest.Loader != server.ModLoader {
 		return true
 	}
-	// Pinned loader version changes force a reinstall
+	// Reinstall when pinned loader version changes
 	if pinned != "" && manifest.LoaderVersion != pinned {
 		return true
 	}
@@ -228,7 +235,7 @@ func (p *Provisioner) needsInstall(server *v1.Server, manifest *v1.Manifest, des
 		}
 	}
 
-	// The launch target must still exist on disk
+	// Reinstall if recorded launch target is missing
 	spec, err := runtimespec.ReadLaunchSpec(server.DataPath)
 	if err != nil {
 		return true
@@ -236,14 +243,14 @@ func (p *Provisioner) needsInstall(server *v1.Server, manifest *v1.Manifest, des
 	return !launchTargetExists(server.DataPath, spec)
 }
 
-// Archives world dirs before a reinstall rewrites the tree
-func (p *Provisioner) snapshotWorld(server *v1.Server) {
+// Backs up world directories before reinstalling server files
+func (p *Provisioner) snapshotWorld(server *v1.Server) error {
 	if p.cfg == nil || p.cfg.Storage.BackupDir == "" {
-		return
+		return nil
 	}
 	worldDirs, err := files.FindWorldDirs(server.DataPath)
 	if err != nil || len(worldDirs) == 0 {
-		return
+		return nil
 	}
 	rels := make([]string, 0, len(worldDirs))
 	for _, w := range worldDirs {
@@ -253,24 +260,23 @@ func (p *Provisioner) snapshotWorld(server *v1.Server) {
 	}
 	destDir := filepath.Join(p.cfg.Storage.BackupDir, filepath.Base(server.DataPath))
 	if err := os.MkdirAll(destDir, 0755); err != nil {
-		p.log.Warn("Pre-provision snapshot skipped: %v", err)
-		return
+		return err
 	}
 	dest := filepath.Join(destDir, fmt.Sprintf("pre-provision_%s.zip", time.Now().UTC().Format("20060102-150405")))
 	if _, err := files.CreateZipArchive(rels, server.DataPath, dest, true); err != nil {
-		p.log.Warn("Pre-provision snapshot failed: %v", err)
-		return
+		return err
 	}
 	p.progress(server, "world snapshot saved (%s)", filepath.Base(dest))
+	return nil
 }
 
-// Derives the modpack identity from server and config
+// Resolves desired modpack target from server settings
 func (p *Provisioner) desiredModpackFor(server *v1.Server, cfg *v1.ServerProperties) *desiredModpack {
 	source := minecraft.PackSourceFor(server.ModLoader)
 	if source == optionsv1.PackSource_PACK_SOURCE_UNSPECIFIED {
 		return nil
 	}
-	// Staged archives win on every pack platform
+	// Uploaded zip archives take precedence over remote pack IDs
 	if v := strVal(cfg.CfModpackZip); v != "" {
 		return &desiredModpack{source: optionsv1.PackSource_PACK_SOURCE_ZIP, id: v}
 	}
@@ -288,7 +294,7 @@ func (p *Provisioner) desiredModpackFor(server *v1.Server, cfg *v1.ServerPropert
 
 type installFunc func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error)
 
-// One native install path per loader, absence means user files
+// Native installers keyed by mod loader
 var loaderInstallers = map[v1.ModLoader]installFunc{
 	v1.ModLoader_MOD_LOADER_VANILLA: func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
 		return p.installVanilla(ctx, server)
@@ -328,13 +334,13 @@ var loaderInstallers = map[v1.ModLoader]installFunc{
 	},
 }
 
-// Reports whether the loader installs without user files
+// Reports whether loader has a built-in installer
 func HasNativeInstaller(loader v1.ModLoader) bool {
 	_, ok := loaderInstallers[loader]
 	return ok
 }
 
-// Loader installs that take a pinned version, packs use these
+// Versioned loader installers used by modpacks
 var packLoaderInstallers = map[v1.ModLoader]func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, version string) (*Result, error){
 	v1.ModLoader_MOD_LOADER_FABRIC: func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, version string) (*Result, error) {
 		return p.installFabric(ctx, server, version)
@@ -350,7 +356,7 @@ var packLoaderInstallers = map[v1.ModLoader]func(p *Provisioner, ctx context.Con
 	},
 }
 
-// Installs a pack's pinned loader under the pack platform's name
+// Installs a pack loader preserving the server modloader field
 func (p *Provisioner) installLoaderForPack(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, loader v1.ModLoader, version string) (*Result, error) {
 	fn, ok := packLoaderInstallers[loader]
 	if !ok {
@@ -360,12 +366,12 @@ func (p *Provisioner) installLoaderForPack(ctx context.Context, server *v1.Serve
 	if err != nil {
 		return nil, err
 	}
-	// Reports pack platform as loader, keeps resolved version
+	// Keep pack platform loader while recording resolved version
 	result.Loader = server.ModLoader
 	return result, nil
 }
 
-// Performs the actual installation for the server's loader
+// Installs server files for the configured loader
 func (p *Provisioner) install(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
 	p.progress(server, "provisioning %s server (MC %s)...", protometa.Name(server.ModLoader), server.McVersion)
 	p.pruneCaches()
@@ -373,11 +379,11 @@ func (p *Provisioner) install(ctx context.Context, server *v1.Server, cfg *v1.Se
 	if fn, ok := loaderInstallers[server.ModLoader]; ok {
 		return fn(p, ctx, server, cfg, desired, force)
 	}
-	// Loaders without a native installer still use custom-jar
+	// Fall back to custom launch config for unsupported loaders
 	if strVal(cfg.CustomServer) != "" || strVal(cfg.CustomJarExec) != "" {
 		return p.installCustom(ctx, server, cfg)
 	}
-	// Uploaded FTB server files testify their pack
+	// Detect uploaded FTB installer scripts in data directory
 	if packID, versionID, ok := ftbInstallerRefDir(server.DataPath); ok {
 		p.progress(server, "found an FTB installer stub, using the FTB api...")
 		files := newPackFileSet(server.DataPath)
@@ -387,7 +393,7 @@ func (p *Provisioner) install(ctx context.Context, server *v1.Server, cfg *v1.Se
 		}
 		return res, err
 	}
-	// User staged server files can still testify a launch
+	// Detect existing runnable server files uploaded by user
 	if spec := detectPackLaunch(server.DataPath, server.ModLoader); spec != nil {
 		p.progress(server, "found launchable server files for %s", protometa.Name(server.ModLoader))
 		if err := p.adoptServerPackVersion(ctx, server, spec); err != nil {
@@ -400,7 +406,7 @@ func (p *Provisioner) install(ctx context.Context, server *v1.Server, cfg *v1.Se
 		protometa.Name(server.ModLoader))
 }
 
-// Computes java requirement, writes launch spec, builds Result
+// Resolves Java version, writes launch spec, and builds Result
 func (p *Provisioner) finishLaunch(server *v1.Server, spec *v1.LaunchSpec, loader v1.ModLoader, loaderVersion, mcVersion string) (*Result, error) {
 	javaMajor, err := docker.RequiredJavaMajor(mcVersion)
 	if err != nil {
@@ -450,8 +456,7 @@ func launchTargetExists(dataPath string, spec *v1.LaunchSpec) bool {
 	}
 }
 
-// Pack metadata client flags add evidence beside jar metadata
-// User toggle rows always win over the sweep
+// Disables client-only mods while respecting user mod toggles
 func (p *Provisioner) disableClientOnlyMods(ctx context.Context, server *v1.Server, forceIncludes, packFlagged []string) {
 	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
 	if modsDir == "" {
@@ -474,7 +479,7 @@ func (p *Provisioner) disableClientOnlyMods(ctx context.Context, server *v1.Serv
 		}
 		p.action(ctx, server, "mod check", v1.ServerActionKind_SERVER_ACTION_KIND_MOD_DISABLE, metrics.Attrs{"file": meta.FileName, "reason": "client-only"}, "disabled client-only mod %s", meta.FileName)
 	}
-	// Reinstalls must not resurrect files the user turned off
+	// Re-disable mods the user previously turned off
 	for name, enabled := range choices {
 		if enabled || !fileExists(filepath.Join(modsDir, name)) {
 			continue
@@ -487,7 +492,7 @@ func (p *Provisioner) disableClientOnlyMods(ctx context.Context, server *v1.Serv
 	}
 }
 
-// User toggle rows keyed by file name
+// Loads user mod enable/disable choices keyed by filename
 func (p *Provisioner) userModChoices(ctx context.Context, serverID string) map[string]bool {
 	rows, err := p.store.ListServerMods(ctx, serverID)
 	if err != nil {
@@ -517,7 +522,7 @@ func (p *Provisioner) runInstallerContainer(ctx context.Context, server *v1.Serv
 		gid = int(*cfg.Gid)
 	}
 
-	// Root panels hand the tree to the installer user first
+	// Chown data dir for non-root installer container user
 	if os.Getuid() == 0 && uid > 0 {
 		chownTree(server.DataPath, uid, gid)
 	}
@@ -541,7 +546,7 @@ func (p *Provisioner) runInstallerContainer(ctx context.Context, server *v1.Serv
 	})
 }
 
-// Chowns a whole tree best effort, like the runtime does
+// Best-effort recursive lchown on a directory tree
 func chownTree(dir string, uid, gid int) {
 	_ = filepath.WalkDir(dir, func(name string, _ fs.DirEntry, err error) error {
 		if err == nil {

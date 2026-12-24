@@ -17,7 +17,7 @@ import (
 	"github.com/discohaus/discopanel/pkg/protometa"
 )
 
-// Counts per-route proxy activity, keyed by server ID
+// Per-route connection and byte counters keyed by server ID
 type RouteStats struct {
 	ActiveConns    atomic.Int64
 	TotalConns     atomic.Int64
@@ -29,14 +29,14 @@ type RouteStats struct {
 	LastProtocol   atomic.Int32
 }
 
-// Relays and folds moved bytes into the counters
+// Relays connections and adds transferred bytes to counters
 func (st *RouteStats) countRelay(client, backend net.Conn) {
 	toBackend, toClient := relay(client, backend)
 	st.BytesToBackend.Add(toBackend)
 	st.BytesToClient.Add(toClient)
 }
 
-// Copies the live counters onto a fresh route message
+// Snapshots current route stats into a proto message
 func (st *RouteStats) Snapshot() *v1.ProxyRoute {
 	return &v1.ProxyRoute{
 		ActiveConnections:   st.ActiveConns.Load(),
@@ -50,7 +50,7 @@ func (st *RouteStats) Snapshot() *v1.ProxyRoute {
 	}
 }
 
-// Returns a route's counters, creating them on first use
+// Gets or creates stats counters for a server ID
 func (s *ListenerSocket) statsFor(serverID string) *RouteStats {
 	s.statsMu.Lock()
 	defer s.statsMu.Unlock()
@@ -62,7 +62,7 @@ func (s *ListenerSocket) statsFor(serverID string) *RouteStats {
 	return st
 }
 
-// Forgets counters matching the predicate
+// Deletes stats entries matching the predicate
 func (s *ListenerSocket) DropStats(match func(string) bool) {
 	s.statsMu.Lock()
 	for id := range s.stats {
@@ -73,7 +73,7 @@ func (s *ListenerSocket) DropStats(match func(string) bool) {
 	s.statsMu.Unlock()
 }
 
-// Copies every route's counters for the API
+// Snapshots stats for all routes on this socket
 func (s *ListenerSocket) StatsSnapshots() map[string]*v1.ProxyRoute {
 	s.statsMu.Lock()
 	defer s.statsMu.Unlock()
@@ -84,14 +84,14 @@ func (s *ListenerSocket) StatsSnapshots() map[string]*v1.ProxyRoute {
 	return out
 }
 
-// Wire side normalizer, config names use NormalizeHostname
+// Normalizes incoming wire hostnames for route lookup
 func normalizeWireHostname(hostname string) string {
 	hostname, _ = mcproto.SplitHostMarkers(hostname)
 	hostname, _, _ = strings.Cut(hostname, ":")
 	return strings.ToLower(strings.TrimSuffix(hostname, "."))
 }
 
-// Installs or replaces an mc route, silent when unchanged
+// Inserts or updates a Minecraft route if changed
 func (s *ListenerSocket) UpsertServerRoute(route Route) {
 	route.Protocol = v1.ModuleProtocol_MODULE_PROTOCOL_MINECRAFT
 	if route.State == v1.ProxyRouteState_PROXY_ROUTE_STATE_UNSPECIFIED {
@@ -113,7 +113,7 @@ func (s *ListenerSocket) UpsertServerRoute(route Route) {
 	}
 }
 
-// Removes an mc route and its counters
+// Removes a Minecraft route and its stats
 func (s *ListenerSocket) removeMCRoute(hostname string) {
 	hostname = normalizeWireHostname(hostname)
 
@@ -133,21 +133,21 @@ func (s *ListenerSocket) removeMCRoute(hostname string) {
 	s.logger.Info("Removed route: hostname=%s", hostname)
 }
 
-// Returns a snapshot of the mc route for hostname
+// Looks up the Minecraft route for a hostname
 func (s *ListenerSocket) lookupMCRoute(hostname string) (Route, bool) {
 	s.routesMu.RLock()
 	defer s.routesMu.RUnlock()
 	if route, exists := s.mcRoutes[hostname]; exists {
 		return *route, true
 	}
-	// Explicit catch all takes unmatched names, nothing else does
+	// Fall back only to explicit catch-all route
 	if route, exists := s.mcRoutes[""]; exists {
 		return *route, true
 	}
 	return Route{}, false
 }
 
-// Finds backend for a parsed handshake, wakes sleepers, relays
+// Routes a Minecraft connection after parsing its handshake
 func (s *ListenerSocket) serveMinecraft(clientConn net.Conn, br *bufio.Reader, handshake *mcproto.HandshakePacket) {
 	hostname := normalizeWireHostname(handshake.ServerAddress)
 	route, ok := s.lookupMCRoute(hostname)
@@ -156,7 +156,7 @@ func (s *ListenerSocket) serveMinecraft(clientConn net.Conn, br *bufio.Reader, h
 		s.serveHubless(clientConn, br, handshake, hostname)
 		return
 	}
-	// Claims from the lobby outrank the matched route
+	// Pending lobby transfer intents override matched routes
 	if handshake.NextState != mcproto.NextStateStatus {
 		if target, ok := s.claimRoutedIntent(br, route); ok {
 			login, err := mcproto.ReadLoginStart(br)
@@ -171,8 +171,7 @@ func (s *ListenerSocket) serveMinecraft(clientConn net.Conn, br *bufio.Reader, h
 	s.serveRoute(clientConn, br, handshake, hostname, route, nil)
 }
 
-// Peeks the login name and burns any pending claim
-// True reroutes toward a different claimed server
+// Peeks login username and resolves any pending transfer intent
 func (s *ListenerSocket) claimRoutedIntent(br *bufio.Reader, route Route) (Route, bool) {
 	if s.intents == nil {
 		return Route{}, false
@@ -193,7 +192,7 @@ func (s *ListenerSocket) claimRoutedIntent(br *bufio.Reader, route Route) (Route
 	return target, true
 }
 
-// Answers hostnames nothing routes, lobby first
+// Handles unmatched Minecraft hostnames via lobby or kick
 func (s *ListenerSocket) serveHubless(clientConn net.Conn, br *bufio.Reader, handshake *mcproto.HandshakePacket, hostname string) {
 	hubRT := s.hub
 	if hubRT == nil || !hubRT.Enabled() {
@@ -214,7 +213,7 @@ func (s *ListenerSocket) serveHubless(clientConn net.Conn, br *bufio.Reader, han
 		s.logger.Debug("Bad login start from %s: %v", clientConn.RemoteAddr(), err)
 		return
 	}
-	// Claimed rejoins hop to their promised world
+	// Route player to claimed target server if present
 	if targetID, ok := s.claimIntent(login.Name); ok {
 		if target, found := s.routeByServerID(targetID); found {
 			s.serveRoute(clientConn, br, handshake, hostname, target, login)
@@ -227,7 +226,7 @@ func (s *ListenerSocket) serveHubless(clientConn net.Conn, br *bufio.Reader, han
 	}
 }
 
-// Holds one login in the lobby while its world boots
+// Holds login in the lobby while target server starts
 func (s *ListenerSocket) holdInHub(clientConn net.Conn, br *bufio.Reader, handshake *mcproto.HandshakePacket, route Route, login *mcproto.LoginStart, fallback minecraft.Text) {
 	hubRT := s.hub
 	if hubRT == nil || !hubRT.Enabled() {
@@ -248,7 +247,7 @@ func (s *ListenerSocket) holdInHub(clientConn net.Conn, br *bufio.Reader, handsh
 	}
 }
 
-// Wakes sleepers and relays one routed connection
+// Wakes target server if needed and relays connection
 func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, handshake *mcproto.HandshakePacket, hostname string, route Route, login *mcproto.LoginStart) {
 	stats := s.statsFor(route.ServerID)
 	stats.TotalConns.Add(1)
@@ -259,14 +258,14 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 		stats.Logins.Add(1)
 	}
 
-	// Rerouted joins need a version the target speaks
+	// Reject transfer if client version mismatches target server
 	if login != nil && route.McProtocol != 0 &&
 		route.McProtocol != int32(handshake.ProtocolVersion) && route.McVersion != "" {
 		s.kick(clientConn, handshake, kickVersionMismatch(route.McVersion))
 		return
 	}
 
-	// Paused servers answer status pings without waking, wake on login
+	// Serve cached status for sleeping servers and wake logins
 	if gate := s.getGate(); gate != nil {
 		if info, sleeping := gate.SleepingInfo(route.ServerID); sleeping {
 			if handshake.NextState == mcproto.NextStateStatus {
@@ -286,7 +285,7 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 		}
 	}
 
-	// Stopped and booting servers answer synthetically instead of dialing
+	// Handle offline and starting servers without dialing backend
 	switch route.State {
 	case v1.ProxyRouteState_PROXY_ROUTE_STATE_OFFLINE:
 		if handshake.NextState == mcproto.NextStateStatus {
@@ -317,12 +316,12 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 			s.serveSyntheticStatus(clientConn, br, handshake, statusStarting(route))
 			return
 		}
-		// No backend yet, lobby holds the login instead
+		// Route to lobby while container address is unavailable
 		if route.BackendHost == "" {
 			s.holdInHub(clientConn, br, handshake, route, login, kickStillStarting())
 			return
 		}
-		// Backend exists, let dial retry ride out the boot
+		// Retry dialing backend while server finishes booting
 	}
 
 	if route.BackendHost == "" {
@@ -346,7 +345,7 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 
 	backendConn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 
-	// Real client address rides ahead of the handshake when enabled
+	// Prepend PROXY protocol v2 header when enabled
 	if route.ProxyProtocol {
 		if err := WriteProxyV2Header(backendConn, clientConn.RemoteAddr(), clientConn.LocalAddr()); err != nil {
 			s.logger.Error("Failed to write PROXY header to backend %s: %v", backendAddr, err)
@@ -361,7 +360,7 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 		return
 	}
 
-	// Consumed login start rides ahead of buffered bytes
+	// Replay already-read login start packet before buffered bytes
 	if login != nil {
 		if err := login.Replay(backendConn); err != nil {
 			s.logger.Error("Failed to replay login start to backend %s: %v", backendAddr, err)
@@ -369,7 +368,7 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 		}
 	}
 
-	// Flushes client bytes already buffered before relay handoff
+	// Flush buffered client bytes before starting raw relay
 	if buffered := br.Buffered(); buffered > 0 {
 		pending, _ := br.Peek(buffered)
 		if _, err := backendConn.Write(pending); err != nil {
@@ -379,7 +378,7 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 		br.Discard(buffered)
 	}
 
-	// Clears deadlines, relays raw sockets via splice fast path
+	// Clear deadlines and relay raw TCP traffic
 	clientConn.SetDeadline(time.Time{})
 	backendConn.SetDeadline(time.Time{})
 	stats.ActiveConns.Add(1)
@@ -387,7 +386,7 @@ func (s *ListenerSocket) serveRoute(clientConn net.Conn, br *bufio.Reader, hands
 	stats.ActiveConns.Add(-1)
 }
 
-// Burns a pending reroute when a table exists
+// Consumes a pending player transfer intent
 func (s *ListenerSocket) claimIntent(player string) (string, bool) {
 	if s.intents == nil {
 		return "", false
@@ -395,7 +394,7 @@ func (s *ListenerSocket) claimIntent(player string) (string, bool) {
 	return s.intents.Claim(player)
 }
 
-// Finds this socket's route for a server id
+// Finds the Minecraft route for a server ID
 func (s *ListenerSocket) routeByServerID(serverID string) (Route, bool) {
 	s.routesMu.RLock()
 	defer s.routesMu.RUnlock()
@@ -407,7 +406,7 @@ func (s *ListenerSocket) routeByServerID(serverID string) (Route, bool) {
 	return Route{}, false
 }
 
-// Points handshake at backend, loader markers ride along
+// Rewrites handshake address for backend while keeping loader markers
 func rewriteHandshakeAddress(handshake *mcproto.HandshakePacket, backendPort int, preserveHost bool) {
 	if !preserveHost {
 		_, markers := mcproto.SplitHostMarkers(handshake.ServerAddress)
@@ -416,7 +415,7 @@ func rewriteHandshakeAddress(handshake *mcproto.HandshakePacket, backendPort int
 	handshake.ServerPort = uint16(backendPort)
 }
 
-// Sends a styled kick screen to the client
+// Sends a disconnect packet to the Minecraft client
 func (s *ListenerSocket) kick(conn net.Conn, handshake *mcproto.HandshakePacket, screen minecraft.Text) {
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	reason, err := json.Marshal(screen.Render(int(handshake.ProtocolVersion)))
@@ -426,7 +425,7 @@ func (s *ListenerSocket) kick(conn net.Conn, handshake *mcproto.HandshakePacket,
 	mcproto.WriteLoginDisconnectJSON(conn, reason)
 }
 
-// Synthesizes a status reply so server lists never wake backends
+// Serves synthetic status ping without waking backend
 func (s *ListenerSocket) serveSyntheticStatus(conn net.Conn, r io.Reader, handshake *mcproto.HandshakePacket, card synthStatus) {
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 
@@ -440,7 +439,7 @@ func (s *ListenerSocket) serveSyntheticStatus(conn net.Conn, r io.Reader, handsh
 	}
 	status := map[string]any{
 		"version": map[string]any{
-			// Echo the client protocol so the entry renders as compatible
+			// Echo client protocol version for server list compatibility
 			"name":     card.version,
 			"protocol": int(handshake.ProtocolVersion),
 		},
@@ -460,7 +459,7 @@ func (s *ListenerSocket) serveSyntheticStatus(conn net.Conn, r io.Reader, handsh
 	}
 
 	for {
-		// Reads next packet, status request or ping
+		// Read status request or ping packet
 		length, err := mcproto.ReadVarInt(r)
 		if err != nil || length < 1 || length > 1024 {
 			return
@@ -476,7 +475,7 @@ func (s *ListenerSocket) serveSyntheticStatus(conn net.Conn, r io.Reader, handsh
 		}
 
 		switch packetID {
-		case 0x00: // Status request -> status response
+		case 0x00: // Status request
 			var payload bytes.Buffer
 			mcproto.WriteVarInt(&payload, 0x00)
 			mcproto.WriteVarInt(&payload, mcproto.VarInt(len(statusJSON)))
@@ -484,7 +483,7 @@ func (s *ListenerSocket) serveSyntheticStatus(conn net.Conn, r io.Reader, handsh
 			if err := mcproto.WriteFramed(conn, payload.Bytes()); err != nil {
 				return
 			}
-		case 0x01: // Ping -> pong, echoes the 8-byte payload
+		case 0x01: // Ping echo
 			var payload bytes.Buffer
 			mcproto.WriteVarInt(&payload, 0x01)
 			pingData := make([]byte, 8)
@@ -500,14 +499,14 @@ func (s *ListenerSocket) serveSyntheticStatus(conn net.Conn, r io.Reader, handsh
 	}
 }
 
-// Answers a pre-1.7 ping with a kick style status
+// Responds to pre-1.7 legacy Minecraft server list pings
 func (s *ListenerSocket) serveLegacyPing(conn net.Conn, raw []byte) {
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	motd, version, maxPlayers := s.legacyStatus(raw)
 	mcproto.WriteLegacyKick(conn, len(raw) > 1, motd, version, maxPlayers)
 }
 
-// Derives legacy status fields from the routed server
+// Extracts MOTD and player count for legacy pings
 func (s *ListenerSocket) legacyStatus(raw []byte) (string, string, int) {
 	route, ok := s.legacyPingRoute(raw)
 	if !ok {
@@ -538,12 +537,12 @@ func (s *ListenerSocket) legacyStatus(raw []byte) (string, string, int) {
 	return motd, version, route.MaxPlayers
 }
 
-// Resolves the route a legacy ping is asking about
+// Looks up route targeted by a legacy ping
 func (s *ListenerSocket) legacyPingRoute(raw []byte) (Route, bool) {
 	if hostname, ok := mcproto.LegacyPingHostname(raw); ok {
 		return s.lookupMCRoute(normalizeWireHostname(hostname))
 	}
 
-	// Hostnameless pings only ever see the catch all
+	// Fall back to catch-all for pings without hostname
 	return s.lookupMCRoute("")
 }

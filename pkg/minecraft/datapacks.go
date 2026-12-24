@@ -1,4 +1,4 @@
-// Datapack discovery and reference scanning, loader agnostic
+// Loader-agnostic datapack discovery and reference scanning
 package minecraft
 
 import (
@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// Dirs that never hold datapack directories
+// Directories skipped when searching for datapacks
 var datapackSkipDirs = map[string]bool{
 	"mods": true, "mods_disabled": true, "plugins": true, "libraries": true,
 	"versions": true, "logs": true, "crash-reports": true, "backups": true,
@@ -18,10 +18,10 @@ var datapackSkipDirs = map[string]bool{
 	"stats": true, "advancements": true,
 }
 
-// Caps how much of one zip entry a scan reads
+// Maximum bytes read per zip entry during scanning
 const maxDatapackEntryBytes = 4 << 20
 
-// Finds datapack zips in any datapacks dir three levels deep
+// Finds datapack zips up to three directories deep
 func FindDatapackZips(dataPath string) []string {
 	var zips []string
 	dirs := []string{""}
@@ -68,7 +68,7 @@ func datapackZipsIn(dataPath, relDir string) []string {
 	return zips
 }
 
-// Reports whether any json entry quotes one of the ids
+// Reports whether any JSON entry references the given IDs
 func ZipRefsAny(absPath string, ids []string) bool {
 	r, err := zip.OpenReader(absPath)
 	if err != nil {
@@ -101,7 +101,7 @@ func ZipRefsAny(absPath string, ids []string) bool {
 	return false
 }
 
-// Finds datapack zips referencing any of the missing entries
+// Returns datapack zips referencing any given ID
 func FindDatapackRefs(dataPath string, ids []string) []string {
 	var hits []string
 	for _, rel := range FindDatapackZips(dataPath) {
@@ -112,7 +112,7 @@ func FindDatapackRefs(dataPath string, ids []string) []string {
 	return hits
 }
 
-// Moves one datapack zip into a sibling disabled directory
+// Moves a datapack zip into a sibling disabled folder
 func DisableDatapack(dataPath, relPath string) error {
 	abs := filepath.Join(dataPath, relPath)
 	disabledDir := filepath.Dir(abs) + "_disabled"
@@ -122,7 +122,7 @@ func DisableDatapack(dataPath, relPath string) error {
 	return os.Rename(abs, filepath.Join(disabledDir, filepath.Base(abs)))
 }
 
-// Moves a disabled datapack zip back where it was
+// Moves a disabled datapack zip back to active
 func EnableDatapack(dataPath, relPath string) error {
 	abs := filepath.Join(dataPath, relPath)
 	return os.Rename(filepath.Join(filepath.Dir(abs)+"_disabled", filepath.Base(abs)), abs)

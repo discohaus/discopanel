@@ -9,10 +9,10 @@ import (
 	"strings"
 )
 
-// Represents the Minecraft server.properties file
+// Key-value map representing a server.properties file
 type PropertiesFile map[string]string
 
-// Loads the server.properties file into a map
+// Loads server.properties into a key-value map
 func LoadPropertiesFile(serverDataPath string) (PropertiesFile, error) {
 	data, err := os.ReadFile(filepath.Join(serverDataPath, "server.properties"))
 	if err != nil {
@@ -31,11 +31,10 @@ func LoadPropertiesFile(serverDataPath string) (PropertiesFile, error) {
 	return props, nil
 }
 
-// Saves the server.properties file
+// Writes updated properties preserving existing comments and order
 func SavePropertiesFile(serverDataPath string, properties PropertiesFile) error {
 	propertiesPath := filepath.Join(serverDataPath, "server.properties")
 
-	// Ensure directory exists
 	if err := os.MkdirAll(serverDataPath, 0755); err != nil {
 		return fmt.Errorf("failed to create server data directory: %w", err)
 	}
@@ -54,7 +53,7 @@ func SavePropertiesFile(serverDataPath string, properties PropertiesFile) error 
 		file.Close()
 	}
 
-	// Temp file plus rename keeps crashes from eating the file
+	// Write via temp file and rename atomically
 	tmpPath := propertiesPath + ".tmp"
 	file, err := os.Create(tmpPath)
 	if err != nil {
@@ -65,17 +64,14 @@ func SavePropertiesFile(serverDataPath string, properties PropertiesFile) error 
 	writer := bufio.NewWriter(file)
 	updatedKeys := make(map[string]bool)
 
-	// Update existing lines
 	for _, line := range originalLines {
 		trimmed := strings.TrimSpace(line)
 
-		// Keep comments and empty lines
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			fmt.Fprintf(writer, "%s\n", line)
 			continue
 		}
 
-		// Check if this is a property line
 		parts := strings.SplitN(trimmed, "=", 2)
 		if len(parts) == 2 {
 			key := strings.TrimSpace(parts[0])
@@ -90,7 +86,7 @@ func SavePropertiesFile(serverDataPath string, properties PropertiesFile) error 
 		}
 	}
 
-	// New keys append in stable sorted order
+	// Append new keys in sorted order
 	newKeys := make([]string, 0, len(properties))
 	for key := range properties {
 		if !updatedKeys[key] {

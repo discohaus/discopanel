@@ -25,13 +25,12 @@
 
 	let current = $derived(points.length ? points[points.length - 1].value : null);
 
-	// Range stats give the sparkline analytic weight
 	let avg = $derived(
 		points.length ? points.reduce((acc, p) => acc + p.value, 0) / points.length : null
 	);
 	let peak = $derived(points.length ? Math.max(...points.map((p) => p.value)) : null);
 
-	// Tick labels drop the date for ranges within one day
+	// Omit dates from axis ticks under 24 hours
 	let spanHours = $derived(
 		points.length > 1
 			? (points[points.length - 1].ts.getTime() - points[0].ts.getTime()) / 3600000

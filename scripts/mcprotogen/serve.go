@@ -27,7 +27,7 @@ const (
 	sessionLimit   = 5 * time.Minute
 )
 
-// Serves the hub codec to real clients for manual checks
+// Runs a standalone hub server for manual client testing
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	port := fs.Int("port", 25599, "listen port")
@@ -45,7 +45,7 @@ func runServe(args []string) error {
 	return serveHub(context.Background(), l, *worlds, *once)
 }
 
-// Accepts clients until the context ends or one session finishes with once
+// Accepts hub connections until context cancels or once completes
 func serveHub(ctx context.Context, l net.Listener, worlds int, once bool) error {
 	h := newHubServer(worlds)
 	go func() {
@@ -67,7 +67,7 @@ func serveHub(ctx context.Context, l net.Listener, worlds int, once bool) error 
 	}
 }
 
-// Stand in plaza with cached bakes per protocol
+// Mock hub server caching baked chunks per protocol
 type hubServer struct {
 	targets []family.Target
 	mu      sync.Mutex
@@ -114,7 +114,7 @@ func (h *hubServer) bake(codec family.Codec, protocol int32) ([][]byte, *family.
 	return bundle, grid, nil
 }
 
-// Answers one connection, reporting whether a login session ran
+// Handles one TCP connection and reports if login ran
 func (h *hubServer) handle(conn net.Conn) (error, bool) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
@@ -145,7 +145,7 @@ func (h *hubServer) handle(conn net.Conn) (error, bool) {
 	return h.session(conn, br, codec, protocol, login.Name), true
 }
 
-// Status answer echoing the client protocol as compatible
+// Replies to status pings echoing the client protocol
 func (h *hubServer) status(conn net.Conn, br *bufio.Reader, protocol int32) {
 	if _, err := packet.ReadFrame(br); err != nil {
 		return
@@ -167,7 +167,7 @@ func (h *hubServer) status(conn net.Conn, br *bufio.Reader, protocol int32) {
 	packet.WriteFrame(conn, ping)
 }
 
-// Runs one joined client through every encoder the hub uses
+// Runs a connected client through all hub event encoders
 func (h *hubServer) session(conn net.Conn, br *bufio.Reader, codec family.Codec, protocol int32, name string) error {
 	bundle, grid, err := h.bake(codec, protocol)
 	if err != nil {
@@ -259,7 +259,7 @@ func (h *hubServer) session(conn net.Conn, br *bufio.Reader, codec family.Codec,
 	}
 }
 
-// Fires every event the lobby can emit at one client
+// Sends a burst covering every hub event type
 func (h *hubServer) burst(sess family.Session, grid *family.Grid, spawn family.Pos, offset int) error {
 	other := family.PlayerEntry{UUID: mojang.OfflineUUID("mcprotogen-buddy"), Name: "buddy"}
 	pos := spawn

@@ -7,8 +7,7 @@ import (
 	"strings"
 )
 
-// Converts one vanilla json payload into nbt
-// Field order follows the json text exactly
+// Converts JSON to NBT preserving object field order
 func JSONToNBT(data []byte) (Tag, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -19,7 +18,7 @@ func JSONToNBT(data []byte) (Tag, error) {
 	return tag, nil
 }
 
-// Reads one json value as its nbt shape
+// Reads the next JSON value into an NBT tag
 func jsonValue(dec *json.Decoder) (Tag, error) {
 	tok, err := dec.Token()
 	if err != nil {
@@ -28,7 +27,7 @@ func jsonValue(dec *json.Decoder) (Tag, error) {
 	return jsonToken(dec, tok)
 }
 
-// Turns one decoded token into an nbt tag
+// Converts a decoded JSON token into an NBT tag
 func jsonToken(dec *json.Decoder, tok json.Token) (Tag, error) {
 	switch t := tok.(type) {
 	case json.Delim:

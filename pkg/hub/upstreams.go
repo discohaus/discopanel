@@ -5,14 +5,14 @@ import (
 	"slices"
 )
 
-// One discohaus-index cached upstream
+// Cached external service origin and optional index prefix
 type Upstream struct {
 	Name   string
 	Origin string
 	Prefix string
 }
 
-// Every upstream base url. We should be able to turn all of these off for airgapped instances.
+// Known upstream service origins and index proxy prefixes
 var Upstreams = []Upstream{
 	{Name: "modrinth", Origin: "https://api.modrinth.com", Prefix: "/modrinth"},
 	{Name: "curseforge", Origin: "https://api.curseforge.com", Prefix: "/curseforge"},
@@ -33,7 +33,7 @@ var Upstreams = []Upstream{
 	{Name: "ftb", Origin: "https://api.feed-the-beast.com", Prefix: "/ftb"},
 }
 
-// Looks an upstream up by name, panicking on a name the table lacks
+// Finds an upstream by name or panics if unknown
 func upstream(name string) Upstream {
 	for _, u := range Upstreams {
 		if u.Name == name {
@@ -43,7 +43,7 @@ func upstream(name string) Upstream {
 	panic("hub: unknown upstream " + name)
 }
 
-// Base url for a named upstream, the index prefix when enabled and fronted, its origin otherwise
+// Returns the base URL for a named upstream
 func Base(name string) string {
 	u := upstream(name)
 	st := current.Load()
@@ -71,8 +71,7 @@ func ForgeMaven() string     { return Base("forge-maven") }
 func NeoForge() string       { return Base("neoforge") }
 func FTB() string            { return Base("ftb") }
 
-// Hosts the panel contacts for upstream data, sorted and distinct
-// The index host plus the origins it does not front when enabled, every origin otherwise
+// Returns sorted distinct hostnames contacted for upstream requests
 func UpstreamHosts() []string {
 	st := current.Load()
 	hosts := make([]string, 0, len(Upstreams)+1)

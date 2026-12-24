@@ -31,5 +31,6 @@ func GetDiskSpace(path string) (int64, int64, error) {
 		return 0, 0, fmt.Errorf("failed to get disk stats for %s: %w", path, err)
 	}
 
-	return totalNumberOfBytes, totalNumberOfBytes - totalNumberOfFreeBytes, nil
+	// Use quota-aware free space available to the caller
+	return totalNumberOfBytes, totalNumberOfBytes - freeBytesAvailable, nil
 }

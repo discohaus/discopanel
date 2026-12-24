@@ -21,7 +21,8 @@ Open the **Console** tab and read the last few `[provision]` lines. The usual ca
 ![The Console tab](../../assets/screenshots/server-console.png)
 
 - **"the Minecraft EULA must be accepted"** - turn on **Accept EULA** in the server properties.
-- **A CurseForge API key error** - CurseForge packs need an API key. See the [Modpacks guide](/guides/modpacks/). New keys sometimes take a day or two to start working.
+- **A CurseForge API key error** - with `index.enabled: false`, CurseForge packs need an API key. See the [Modpacks guide](/guides/modpacks/). New keys sometimes take a day or two to start working.
+- **"world snapshot before the first install failed"** - before the first install into a server folder that already holds a world (a server carried over from v2, for example), the panel zips that world and refuses to start if it cannot. Make sure the backup directory (`storage.backup_dir`) exists or can be created and is writable by the panel, then start again.
 - **A list of mods with download links** - those mods must be downloaded manually. The [Modpacks guide](/guides/modpacks/#mods-that-need-a-manual-download) walks through it.
 - **Download or DNS errors** - usually your network, a firewall, or the upstream service (CurseForge, Modrinth, Mojang) having a moment. Try again later.
 

@@ -14,14 +14,14 @@ import (
 	"github.com/discohaus/discopanel/pkg/mcproto/family"
 )
 
-// Vanilla report tables the hub needs
+// Parsed vanilla data generator report tables
 type reports struct {
 	packets    map[string]map[string]map[string]int32
 	registries map[string]map[string]int32
 	blocks     map[string]blockReport
 }
 
-// One block with its state table
+// Block properties and states from blocks.json
 type blockReport struct {
 	Properties map[string][]string `json:"properties"`
 	States     []struct {
@@ -33,7 +33,7 @@ type blockReport struct {
 
 var javaVersionPattern = regexp.MustCompile(`version "(\d+)(?:\.(\d+))?`)
 
-// Major release of the java binary on the path
+// Parses major version number from a Java binary
 func javaMajor(javaBin string) (int, error) {
 	out, err := exec.Command(javaBin, "-version").CombinedOutput()
 	if err != nil {
@@ -50,7 +50,7 @@ func javaMajor(javaBin string) (int, error) {
 	return major, nil
 }
 
-// Runs the vanilla data generator unless its reports exist
+// Runs vanilla data generator if reports are missing
 func runDatagen(javaBin, jar, outDir string) error {
 	if _, err := os.Stat(filepath.Join(outDir, "reports", "registries.json")); err == nil {
 		return nil
@@ -79,13 +79,13 @@ func tail(s string, lines int) string {
 	return strings.Join(parts, "\n")
 }
 
-// Loads the three reports the hub tables derive from
+// Loads generated packets, registries, and blocks JSON reports
 func parseReports(dir string) (*reports, error) {
 	r := &reports{}
 	var packets map[string]map[string]map[string]struct {
 		ID int32 `json:"protocol_id"`
 	}
-	// Packet reports start with 1.21.2, older eras keep hand tables
+	// Ignore missing packets.json on versions before 1.21.2
 	if err := readJSON(filepath.Join(dir, "reports", "packets.json"), &packets); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -131,7 +131,7 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
-// Registry entry id or an error naming what is missing
+// Looks up a registry entry protocol ID
 func (r *reports) registryID(registry, entry string) (int32, error) {
 	id, ok := r.registries["minecraft:"+registry]["minecraft:"+entry]
 	if !ok {
@@ -140,8 +140,7 @@ func (r *reports) registryID(registry, entry string) (int32, error) {
 	return id, nil
 }
 
-// State id for one hub palette spelling
-// Unspecified properties take the block default
+// Resolves block state ID using defaults for omitted properties
 func (r *reports) stateID(spelling string) (int32, error) {
 	base, state := family.SplitState(spelling)
 	block, ok := r.blocks["minecraft:"+base]

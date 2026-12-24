@@ -1,4 +1,4 @@
-// Package diagnostics runs panel self checks and release probes
+// Runs panel health checks and release version checks
 package diagnostics
 
 import (
@@ -24,24 +24,24 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// What kicked a run off
+// Trigger labels identifying what started a diagnostic run
 const (
 	TriggerStartup = "startup"
 	TriggerManual  = "manual"
 	TriggerBundle  = "bundle"
 )
 
-// Settings row the last report persists under
+// System setting key storing latest diagnostic report JSON
 const reportSettingKey = "diagnostics.last_report"
 
-// Wall clock caps for one run and one check
+// Timeout and startup delay limits for diagnostic runs
 const (
 	runBudget    = 60 * time.Second
 	checkBudget  = 15 * time.Second
 	startupDelay = 3 * time.Second
 )
 
-// Docs pages remedies point at
+// Documentation URLs referenced in check remedies
 const (
 	docsBase            = "https://docs.discopanel.app"
 	docsTroubleshooting = docsBase + "/troubleshooting/"
@@ -54,7 +54,7 @@ const (
 	docsModules         = docsBase + "/guides/modules/"
 )
 
-// Runs checks, keeps the last report, probes releases
+// Coordinates diagnostic runs, persisted reports, and release checks
 type Runner struct {
 	store   *db.Store
 	docker  *docker.Client
@@ -72,16 +72,16 @@ type Runner struct {
 	versionRes  *v1.GetVersionStatusResponse
 	versionAt   time.Time
 	versionBusy bool
-	// Hub heartbeat answers, the release check reads them when telemetry is on
+	// Provides hub release data when telemetry is enabled
 	releases ReleaseSource
-	// Panel's own OIDC client, the provider check reads its live state
+	// Panel OIDC client checked by auth.oidc diagnostic
 	oidc OIDCSource
 
 	stop     chan struct{}
 	stopOnce sync.Once
 }
 
-// Creates a runner and loads the persisted report
+// Creates diagnostics runner and loads last persisted report
 func NewRunner(store *db.Store, dockerClient *docker.Client, cfg *config.Config, proxyManager *proxy.Manager, log *logger.Logger) *Runner {
 	r := &Runner{
 		store:   store,
@@ -93,7 +93,7 @@ func NewRunner(store *db.Store, dockerClient *docker.Client, cfg *config.Config,
 		http: &http.Client{
 			Timeout:   10 * time.Second,
 			Transport: hub.Transport(nil),
-			// Redirect targets could be anything, one hop is plenty
+			// Limit probe redirects to at most one hop
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 2 {
 					return http.ErrUseLastResponse
@@ -107,15 +107,15 @@ func NewRunner(store *db.Store, dockerClient *docker.Client, cfg *config.Config,
 	return r
 }
 
-// Source of the hub's last heartbeat answer
+// Provides latest hub heartbeat status for release checks
 type ReleaseSource interface {
-	// True while heartbeats go out
+	// Reports whether telemetry heartbeats are enabled
 	Enabled() bool
-	// Last answer, when it arrived, and the error of the most recent attempt
+	// Returns latest heartbeat response, timestamp, and error
 	LastHeartbeat() (*hub.HeartbeatResponse, time.Time, error)
 }
 
-// True while the heartbeat sender is wired and turned on
+// Reports whether telemetry release source is active
 func (r *Runner) telemetryOn() bool {
 	r.versionMu.Lock()
 	src := r.releases
@@ -123,36 +123,36 @@ func (r *Runner) telemetryOn() bool {
 	return src != nil && src.Enabled()
 }
 
-// Wires the heartbeat sender the release check reads when telemetry is on
+// Attaches telemetry heartbeat source for release checks
 func (r *Runner) SetReleaseSource(src ReleaseSource) {
 	r.versionMu.Lock()
 	r.releases = src
 	r.versionMu.Unlock()
 }
 
-// Live state of the panel's own OIDC client
+// Exposes panel OIDC discovery state for diagnostics
 type OIDCSource interface {
-	// True once provider discovery has completed
+	// Reports whether OIDC discovery completed
 	Ready() bool
-	// Runs discovery now when the provider is not ready
+	// Initializes OIDC provider if not ready
 	EnsureProvider(ctx context.Context) error
 }
 
-// Wires the OIDC handler the provider check exercises
+// Attaches OIDC handler for provider readiness checks
 func (r *Runner) SetOIDCSource(src OIDCSource) {
 	r.versionMu.Lock()
 	r.oidc = src
 	r.versionMu.Unlock()
 }
 
-// Wired OIDC client, nil until the server attaches one
+// Returns attached OIDC source or nil
 func (r *Runner) oidcSource() OIDCSource {
 	r.versionMu.Lock()
 	defer r.versionMu.Unlock()
 	return r.oidc
 }
 
-// Kicks off the startup run and the GitHub release refresher
+// Starts release check loop and optional startup diagnostics
 func (r *Runner) Start() {
 	go r.versionLoop()
 	if !r.cfg.Diagnostics.RunOnStartup {
@@ -160,7 +160,7 @@ func (r *Runner) Start() {
 		return
 	}
 	go func() {
-		// Sockets and modules settle before the first pass
+		// Wait briefly for listeners and modules to initialize
 		select {
 		case <-time.After(startupDelay):
 		case <-r.stop:
@@ -172,30 +172,29 @@ func (r *Runner) Start() {
 	}()
 }
 
-// Stops background refreshers
+// Stops background diagnostic and release loops
 func (r *Runner) Stop() {
 	r.stopOnce.Do(func() { close(r.stop) })
 }
 
-// Last completed report and whether one is running now
+// Returns latest report and whether a run is active
 func (r *Runner) Last() (*v1.DiagnosticReport, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.last, r.inflight != nil
 }
 
-// Runs every check, joining a run already in flight
-// Returns early on ctx cancel while the run continues
+// Runs or joins diagnostics and waits until completion
 func (r *Runner) Run(ctx context.Context, trigger string) (*v1.DiagnosticReport, error) {
 	return r.await(ctx, r.launch(trigger))
 }
 
-// Starts a run without waiting, joins one in flight
+// Starts or joins a diagnostic run asynchronously
 func (r *Runner) Launch(trigger string) {
 	r.launch(trigger)
 }
 
-// Starts or joins a run, returns its done channel
+// Starts or joins a run, returning completion channel
 func (r *Runner) launch(trigger string) chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -218,7 +217,7 @@ func (r *Runner) launch(trigger string) chan struct{} {
 	return done
 }
 
-// Last report when younger than maxAge, else a fresh run
+// Returns cached report within maxAge or runs fresh checks
 func (r *Runner) Fresh(ctx context.Context, maxAge time.Duration, trigger string) (*v1.DiagnosticReport, error) {
 	r.mu.Lock()
 	last := r.last
@@ -229,7 +228,7 @@ func (r *Runner) Fresh(ctx context.Context, maxAge time.Duration, trigger string
 	return r.Run(ctx, trigger)
 }
 
-// Waits for the run or the caller giving up
+// Waits for run completion or context cancellation
 func (r *Runner) await(ctx context.Context, done chan struct{}) (*v1.DiagnosticReport, error) {
 	select {
 	case <-done:
@@ -244,18 +243,18 @@ func (r *Runner) await(ctx context.Context, done chan struct{}) (*v1.DiagnosticR
 	}
 }
 
-// One check definition
+// Metadata and handler for one diagnostic check
 type spec struct {
 	id       string
 	category v1.DiagnosticCategory
 	title    string
 	timeout  time.Duration
-	// Nil applies always, false leaves the check out of the run
+	// Skip check when condition returns false
 	when func() bool
 	run  func(ctx context.Context, c *check)
 }
 
-// Facts checks share within one run
+// Shared cached probes within one diagnostic run
 type runState struct {
 	selfOnce sync.Once
 	self     *container.InspectResponse
@@ -269,7 +268,7 @@ type runState struct {
 	imageErr  error
 }
 
-// Executes every check in parallel and assembles the report
+// Runs all enabled checks in parallel and builds report
 func (r *Runner) execute(trigger string) *v1.DiagnosticReport {
 	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 	defer cancel()
@@ -317,7 +316,7 @@ func (r *Runner) execute(trigger string) *v1.DiagnosticReport {
 	return report
 }
 
-// Runs one check under its own deadline and panic guard
+// Runs one check with timeout and panic recovery
 func (r *Runner) runOne(ctx context.Context, state *runState, sp spec) *v1.DiagnosticCheck {
 	timeout := sp.timeout
 	if timeout <= 0 {
@@ -343,7 +342,7 @@ func (r *Runner) runOne(ctx context.Context, state *runState, sp spec) *v1.Diagn
 	select {
 	case <-done:
 	case <-cctx.Done():
-		// Late results after a timeout are dropped on purpose
+		// Discard slow check output after timeout
 		c = &check{runner: r, state: state, facts: map[string]string{}}
 		c.skip("Timed out after %s", timeout.Round(time.Second))
 	}
@@ -362,7 +361,7 @@ func (r *Runner) runOne(ctx context.Context, state *runState, sp spec) *v1.Diagn
 	return out
 }
 
-// Writes the report to the settings table
+// Saves diagnostic report JSON to system settings
 func (r *Runner) persist(report *v1.DiagnosticReport) {
 	raw, err := protojson.Marshal(report)
 	if err != nil {
@@ -377,7 +376,7 @@ func (r *Runner) persist(report *v1.DiagnosticReport) {
 	}
 }
 
-// Restores the previous report so the ui has one immediately
+// Loads previously saved diagnostic report from database
 func (r *Runner) loadPersisted() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -395,7 +394,7 @@ func (r *Runner) loadPersisted() {
 	r.mu.Unlock()
 }
 
-// Logs counts plus one line per warning or failure
+// Logs run summary counts and individual warnings or failures
 func (r *Runner) logSummary(report *v1.DiagnosticReport) {
 	elapsed := report.FinishedAt.AsTime().Sub(report.StartedAt.AsTime()).Round(100 * time.Millisecond)
 	r.log.Info("Diagnostics (%s): %d passed, %d info, %d warnings, %d failed, %d skipped in %s",
@@ -414,7 +413,7 @@ func (r *Runner) logSummary(report *v1.DiagnosticReport) {
 	}
 }
 
-// Own container inspect, cached for the run
+// Inspects panel container once per diagnostic run
 func (c *check) selfContainer(ctx context.Context) (*container.InspectResponse, error) {
 	st := c.state
 	st.selfOnce.Do(func() {

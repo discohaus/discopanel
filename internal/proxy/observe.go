@@ -7,13 +7,13 @@ import (
 	"time"
 )
 
-// Recent misses kept for diagnostics
+// Max unmatched requests retained for diagnostics
 const edgeMissCap = 64
 
-// Hostname diagnostics probes send, never counted
+// Synthetic probe hostname excluded from traffic counters
 const ProbeHostname = "discopanel-probe.invalid"
 
-// One arrival no route answered
+// Unmatched request recorded for proxy diagnostics
 type EdgeMiss struct {
 	At       time.Time
 	Lane     string
@@ -21,7 +21,7 @@ type EdgeMiss struct {
 	Remote   string
 }
 
-// Traffic shape counters every socket feeds
+// Tracks proxy traffic counters and recent route misses
 type EdgeObserver struct {
 	httpTotal     atomic.Int64
 	httpForwarded atomic.Int64
@@ -34,7 +34,7 @@ type EdgeObserver struct {
 	next   int
 }
 
-// Point in time copy for diagnostics
+// Snapshot of proxy traffic counters and recent misses
 type EdgeSnapshot struct {
 	HTTPTotal     int64
 	HTTPForwarded int64
@@ -48,7 +48,7 @@ func NewEdgeObserver() *EdgeObserver {
 	return &EdgeObserver{misses: make([]EdgeMiss, 0, edgeMissCap)}
 }
 
-// Records one http arrival and its routing outcome
+// Records an HTTP request and whether it matched
 func (o *EdgeObserver) noteHTTP(hostname string, forwarded, matched bool, remote string) {
 	if o == nil || hostname == ProbeHostname {
 		return
@@ -65,7 +65,7 @@ func (o *EdgeObserver) noteHTTP(hostname string, forwarded, matched bool, remote
 	}
 }
 
-// Records one minecraft handshake and its routing outcome
+// Records a Minecraft handshake and whether it matched
 func (o *EdgeObserver) noteMC(hostname string, matched bool, remote string) {
 	if o == nil || hostname == ProbeHostname {
 		return
@@ -79,7 +79,7 @@ func (o *EdgeObserver) noteMC(hostname string, matched bool, remote string) {
 	}
 }
 
-// Appends a miss to the ring, oldest entry drops first
+// Appends a route miss to the bounded ring buffer
 func (o *EdgeObserver) miss(lane, hostname, remote string) {
 	entry := EdgeMiss{At: time.Now(), Lane: lane, Hostname: hostname, Remote: remote}
 	o.mu.Lock()
@@ -92,7 +92,7 @@ func (o *EdgeObserver) miss(lane, hostname, remote string) {
 	o.next = (o.next + 1) % edgeMissCap
 }
 
-// Copies counters and misses, newest miss first
+// Returns traffic counters and recent misses newest first
 func (o *EdgeObserver) Snapshot() EdgeSnapshot {
 	if o == nil {
 		return EdgeSnapshot{}
@@ -118,12 +118,12 @@ func (o *EdgeObserver) Snapshot() EdgeSnapshot {
 	return snap
 }
 
-// Traffic shape snapshot for diagnostics
+// Returns current proxy traffic diagnostics snapshot
 func (m *Manager) EdgeSnapshot() EdgeSnapshot {
 	return m.edge.Snapshot()
 }
 
-// Ports with a tcp socket and whether each accepts
+// Returns active TCP listener ports and running states
 func (m *Manager) SocketStates() map[int]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
