@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -10,90 +9,252 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/nickheyer/discopanel/pkg/logger"
+	"github.com/discohaus/discopanel/pkg/logger"
 )
 
-// HTTPProxy handles HTTP reverse proxying with Host header based routing
-type HTTPProxy struct {
-	server       *http.Server
-	routes       map[string]*Route
+// Context key for TLS terminated connections
+type secureConnKey struct{}
+
+// Reports whether the proxy terminated TLS for this request
+func panelTerminated(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	secure, _ := r.Context().Value(secureConnKey{}).(bool)
+	return secure
+}
+
+// Sets X-Forwarded headers for proxied HTTP requests
+func (p *httpLane) stampForwarded(in *http.Request, header http.Header) {
+	// Strip client forwarding headers from untrusted peers
+	if !p.trustedEdge {
+		for _, name := range []string{"Forwarded", "X-Real-Ip", "X-Forwarded-Port", "X-Forwarded-Server", "X-Forwarded-Ssl", "Via"} {
+			header.Del(name)
+		}
+	}
+	prior := in.Header.Values("X-Forwarded-For")
+	switch clientIP, _, err := net.SplitHostPort(in.RemoteAddr); {
+	case err != nil:
+		header.Del("X-Forwarded-For")
+	case p.trustedEdge && len(prior) > 0:
+		header.Set("X-Forwarded-For", strings.Join(prior, ", ")+", "+clientIP)
+	default:
+		header.Set("X-Forwarded-For", clientIP)
+	}
+	header.Set("X-Forwarded-Host", in.Host)
+	switch proto := in.Header.Get("X-Forwarded-Proto"); {
+	case panelTerminated(in):
+		header.Set("X-Forwarded-Proto", "https")
+	case p.trustedEdge && proto != "":
+		header.Set("X-Forwarded-Proto", proto)
+	default:
+		header.Set("X-Forwarded-Proto", "http")
+	}
+}
+
+// Cache key for backend address and transport type
+type proxyKey struct {
+	addr string
+	h2c  bool
+}
+
+// Routes HTTP requests on a listener socket by host
+type httpLane struct {
+	routesMap    map[string]*Route
 	routesMutex  sync.RWMutex
+	proxies      map[proxyKey]*httputil.ReverseProxy
+	proxiesMutex sync.Mutex
+	server       *http.Server
+	serverMutex  sync.Mutex
 	logger       *logger.Logger
-	listenAddr   string
-	running      bool
-	runningMutex sync.RWMutex
+	trustedEdge  bool
+	stats        func(serverID string) *RouteStats
+	observer     *EdgeObserver
 }
 
-// NewHTTPProxy creates a new HTTP reverse proxy instance
-func NewHTTPProxy(cfg *Config) *HTTPProxy {
-	p := &HTTPProxy{
-		routes:     make(map[string]*Route),
-		logger:     cfg.Logger,
-		listenAddr: cfg.ListenAddr,
+// Creates an HTTP routing lane for one socket
+func newHTTPLane(log *logger.Logger, trustedEdge bool, stats func(string) *RouteStats) *httpLane {
+	return &httpLane{
+		routesMap:   make(map[string]*Route),
+		proxies:     make(map[proxyKey]*httputil.ReverseProxy),
+		logger:      log,
+		trustedEdge: trustedEdge,
+		stats:       stats,
 	}
+}
 
+// Tracks response bytes written to the client
+type countingWriter struct {
+	http.ResponseWriter
+	n *atomic.Int64
+}
+
+func (w *countingWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.n.Add(int64(n))
+	return n, err
+}
+
+// Exposes underlying ResponseWriter for ResponseController flushing
+func (w *countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Tracks request body bytes sent to the backend
+type countingReader struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (r *countingReader) Read(b []byte) (int, error) {
+	n, err := r.ReadCloser.Read(b)
+	r.n.Add(int64(n))
+	return n, err
+}
+
+// Starts the HTTP server reading from the mux feed
+func (p *httpLane) start(feed *connFeed) {
+	p.serverMutex.Lock()
+	defer p.serverMutex.Unlock()
+	// Timeout slow headers without breaking long streams
 	p.server = &http.Server{
-		Addr:    cfg.ListenAddr,
-		Handler: p,
+		Handler:           p,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
-
-	return p
+	// Enable cleartext HTTP/2 for agent streams
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	p.server.Protocols = protocols
+	// Mark TLS terminated connections in request context
+	p.server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		if rc, ok := c.(*replayConn); ok && rc.secure {
+			return context.WithValue(ctx, secureConnKey{}, true)
+		}
+		return ctx
+	}
+	go func(server *http.Server) {
+		if err := server.Serve(feed); err != nil && err != http.ErrServerClosed && err != net.ErrClosed {
+			p.logger.Error("HTTP lane error: %v", err)
+		}
+	}(p.server)
 }
 
-// isWebSocketRequest checks if this is a WebSocket upgrade request
+// Stops the HTTP server while letting hijacked connections drain
+func (p *httpLane) stop() {
+	p.serverMutex.Lock()
+	defer p.serverMutex.Unlock()
+	if p.server != nil {
+		p.server.Close()
+		p.server = nil
+	}
+}
+
+// Reports whether the request is a WebSocket upgrade
 func isWebSocketRequest(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
-// ServeHTTP implements http.Handler for routing requests
-func (p *HTTPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Extract hostname from Host header
-	hostname := strings.ToLower(strings.Split(r.Host, ":")[0])
+// Routes incoming HTTP requests to matching backends
+func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	hostname := normalizeWireHostname(r.Host)
 
-	// Find the route
+	// Fall back to the empty hostname catch-all route
 	p.routesMutex.RLock()
-	route, exists := p.routes[hostname]
+	route, exists := p.routesMap[hostname]
+	if !exists {
+		route, exists = p.routesMap[""]
+	}
 	p.routesMutex.RUnlock()
 
-	if !exists || !route.Active {
-		p.logger.Debug("No active route found for hostname: %s", hostname)
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	forwarded := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Proto") != ""
+	p.observer.noteHTTP(hostname, forwarded, exists, r.RemoteAddr)
+
+	if !exists {
+		p.logger.Debug("No route found for hostname: %s", hostname)
+		http.Error(w, "404 page not found", http.StatusNotFound)
 		return
 	}
 
-	// Handle WebSocket upgrade separately
+	st := p.stats(route.ServerID)
+	st.TotalConns.Add(1)
+	st.ActiveConns.Add(1)
+	defer st.ActiveConns.Add(-1)
+
 	if isWebSocketRequest(r) {
-		p.handleWebSocket(w, r, route)
+		p.handleWebSocket(w, r, route, st)
 		return
 	}
 
-	// Regular HTTP request - use reverse proxy
-	target := &url.URL{
-		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", route.BackendHost, route.BackendPort),
-	}
-
-	proxy := httputil.NewSingleHostReverseProxy(target)
-
-	originalDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		originalDirector(req)
-		req.Host = r.Host
-	}
-
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		p.logger.Error("Proxy error for %s: %v", hostname, err)
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-	}
-
-	proxy.ServeHTTP(w, r)
+	r.Body = &countingReader{ReadCloser: r.Body, n: &st.BytesToBackend}
+	p.proxyFor(route).ServeHTTP(&countingWriter{ResponseWriter: w, n: &st.BytesToClient}, r)
 }
 
-// handleWebSocket handles WebSocket upgrade requests
-func (p *HTTPProxy) handleWebSocket(w http.ResponseWriter, r *http.Request, route *Route) {
-	// Hijack the client connection
+func routeProxyKey(route *Route) proxyKey {
+	return proxyKey{addr: route.BackendAddr(), h2c: route.OwnerKind == OwnerPanel}
+}
+
+// Returns the cached reverse proxy for a backend
+func (p *httpLane) proxyFor(route *Route) *httputil.ReverseProxy {
+	key := routeProxyKey(route)
+
+	p.proxiesMutex.Lock()
+	defer p.proxiesMutex.Unlock()
+
+	if proxy, ok := p.proxies[key]; ok {
+		return proxy
+	}
+
+	target := &url.URL{Scheme: "http", Host: key.addr}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			// Set forwarding headers manually to preserve upstream scheme
+			p.stampForwarded(pr.In, pr.Out.Header)
+			pr.Out.Host = pr.In.Host
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			p.logger.Error("Proxy error for %s: %v", r.Host, err)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		},
+	}
+	// Use cleartext HTTP/2 transport for panel backend
+	if key.h2c {
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		proxy.Transport = &http.Transport{Protocols: protocols}
+	}
+	p.proxies[key] = proxy
+	return proxy
+}
+
+// Evicts cached reverse proxies unused by active routes
+func (p *httpLane) pruneProxies() {
+	p.routesMutex.RLock()
+	live := make(map[proxyKey]bool, len(p.routesMap))
+	for _, route := range p.routesMap {
+		live[routeProxyKey(route)] = true
+	}
+	p.routesMutex.RUnlock()
+
+	p.proxiesMutex.Lock()
+	defer p.proxiesMutex.Unlock()
+	for key, proxy := range p.proxies {
+		if live[key] {
+			continue
+		}
+		delete(p.proxies, key)
+		// Close idle connections on evicted custom transports
+		if t, ok := proxy.Transport.(*http.Transport); ok && t != nil {
+			t.CloseIdleConnections()
+		}
+	}
+}
+
+// Proxies WebSocket upgrade connections over raw TCP
+func (p *httpLane) handleWebSocket(w http.ResponseWriter, r *http.Request, route *Route, st *RouteStats) {
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		p.logger.Error("WebSocket: ResponseWriter doesn't support hijacking")
@@ -101,7 +262,7 @@ func (p *HTTPProxy) handleWebSocket(w http.ResponseWriter, r *http.Request, rout
 		return
 	}
 
-	clientConn, _, err := hijacker.Hijack()
+	clientConn, clientRW, err := hijacker.Hijack()
 	if err != nil {
 		p.logger.Error("WebSocket: Failed to hijack connection: %v", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -109,8 +270,7 @@ func (p *HTTPProxy) handleWebSocket(w http.ResponseWriter, r *http.Request, rout
 	}
 	defer clientConn.Close()
 
-	// Connect to backend
-	backendAddr := net.JoinHostPort(route.BackendHost, fmt.Sprintf("%d", route.BackendPort))
+	backendAddr := route.BackendAddr()
 	backendConn, err := net.DialTimeout("tcp", backendAddr, 5*time.Second)
 	if err != nil {
 		p.logger.Error("WebSocket: Failed to connect to backend %s: %v", backendAddr, err)
@@ -119,136 +279,63 @@ func (p *HTTPProxy) handleWebSocket(w http.ResponseWriter, r *http.Request, rout
 	}
 	defer backendConn.Close()
 
-	// Forward the original HTTP upgrade request to backend
+	// Write forwarding headers and replay upgrade request
+	p.stampForwarded(r, r.Header)
 	if err := r.Write(backendConn); err != nil {
 		p.logger.Error("WebSocket: Failed to forward upgrade request: %v", err)
 		return
 	}
 
+	// Flush buffered client bytes before starting raw relay
+	if buffered := clientRW.Reader.Buffered(); buffered > 0 {
+		pending, _ := clientRW.Reader.Peek(buffered)
+		if _, err := backendConn.Write(pending); err != nil {
+			p.logger.Error("WebSocket: Failed to flush buffered client data: %v", err)
+			return
+		}
+		clientRW.Reader.Discard(buffered)
+		st.BytesToBackend.Add(int64(buffered))
+	}
+
 	p.logger.Debug("WebSocket connection established: %s -> %s", r.RemoteAddr, backendAddr)
-
-	// Bidirectional copy
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		io.Copy(backendConn, clientConn)
-		backendConn.Close()
-	}()
-
-	go func() {
-		defer wg.Done()
-		io.Copy(clientConn, backendConn)
-		clientConn.Close()
-	}()
-
-	wg.Wait()
+	st.countRelay(clientConn, backendConn)
 }
 
-// AddRoute adds a new routing rule
-func (p *HTTPProxy) AddRoute(serverID, hostname, backendHost string, backendPort int) {
+// Replaces the HTTP route table
+func (p *httpLane) setRoutes(routes map[string]*Route) {
 	p.routesMutex.Lock()
-	defer p.routesMutex.Unlock()
-
-	hostname = strings.ToLower(strings.Split(hostname, ":")[0])
-
-	p.routes[hostname] = &Route{
-		ServerID:    serverID,
-		Hostname:    hostname,
-		BackendHost: backendHost,
-		BackendPort: backendPort,
-		Active:      true,
-	}
-
-	p.logger.Info("HTTP proxy added route: hostname=%s backend=%s:%d", hostname, backendHost, backendPort)
+	p.routesMap = routes
+	p.routesMutex.Unlock()
+	p.pruneProxies()
 }
 
-// RemoveRoute removes a routing rule
-func (p *HTTPProxy) RemoveRoute(hostname string) {
+// Removes an HTTP route by hostname
+func (p *httpLane) remove(hostname string) {
 	p.routesMutex.Lock()
-	defer p.routesMutex.Unlock()
-
-	hostname = strings.ToLower(strings.Split(hostname, ":")[0])
-	delete(p.routes, hostname)
-
-	p.logger.Info("HTTP proxy removed route: hostname=%s", hostname)
-}
-
-// UpdateRoute updates the backend for a route
-func (p *HTTPProxy) UpdateRoute(hostname, backendHost string, backendPort int) {
-	p.routesMutex.Lock()
-	defer p.routesMutex.Unlock()
-
-	hostname = strings.ToLower(strings.Split(hostname, ":")[0])
-	if route, exists := p.routes[hostname]; exists {
-		route.BackendHost = backendHost
-		route.BackendPort = backendPort
-		p.logger.Info("HTTP proxy updated route: hostname=%s backend=%s:%d", hostname, backendHost, backendPort)
+	_, existed := p.routesMap[hostname]
+	delete(p.routesMap, hostname)
+	p.routesMutex.Unlock()
+	if existed {
+		p.pruneProxies()
+		p.logger.Info("HTTP lane removed route: hostname=%s", hostname)
 	}
 }
 
-// GetRoutes returns a copy of all current routes
-func (p *HTTPProxy) GetRoutes() map[string]*Route {
+// Reports whether any HTTP routes are registered
+func (p *httpLane) empty() bool {
+	p.routesMutex.RLock()
+	defer p.routesMutex.RUnlock()
+	return len(p.routesMap) == 0
+}
+
+// Returns a copy of all current routes
+func (p *httpLane) routes() []Route {
 	p.routesMutex.RLock()
 	defer p.routesMutex.RUnlock()
 
-	routes := make(map[string]*Route)
-	for k, v := range p.routes {
-		routeCopy := *v
-		routes[k] = &routeCopy
+	out := make([]Route, 0, len(p.routesMap))
+	for _, v := range p.routesMap {
+		out = append(out, *v)
 	}
-	return routes
-}
-
-// Start starts the HTTP proxy server
-func (p *HTTPProxy) Start() error {
-	p.runningMutex.Lock()
-	defer p.runningMutex.Unlock()
-
-	if p.running {
-		return fmt.Errorf("HTTP proxy already running")
-	}
-
-	listener, err := net.Listen("tcp", p.listenAddr)
-	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", p.listenAddr, err)
-	}
-
-	p.running = true
-
-	go func() {
-		if err := p.server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			p.logger.Error("HTTP proxy error: %v", err)
-		}
-	}()
-
-	p.logger.Info("HTTP proxy started on %s", p.listenAddr)
-	return nil
-}
-
-// Stop stops the HTTP proxy server
-func (p *HTTPProxy) Stop() error {
-	p.runningMutex.Lock()
-	defer p.runningMutex.Unlock()
-
-	if !p.running {
-		return nil
-	}
-
-	p.running = false
-
-	if err := p.server.Shutdown(context.Background()); err != nil {
-		return fmt.Errorf("failed to shutdown HTTP proxy: %w", err)
-	}
-
-	p.logger.Info("HTTP proxy stopped")
-	return nil
-}
-
-// IsRunning returns whether the proxy is running
-func (p *HTTPProxy) IsRunning() bool {
-	p.runningMutex.RLock()
-	defer p.runningMutex.RUnlock()
-	return p.running
+	return out
 }

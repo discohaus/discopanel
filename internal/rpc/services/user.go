@@ -3,14 +3,14 @@ package services
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"connectrpc.com/connect"
-	"github.com/nickheyer/discopanel/internal/auth"
-	storage "github.com/nickheyer/discopanel/internal/db"
-	"github.com/nickheyer/discopanel/pkg/logger"
-	v1 "github.com/nickheyer/discopanel/pkg/proto/discopanel/v1"
-	"github.com/nickheyer/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"github.com/discohaus/discopanel/internal/auth"
+	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/pkg/logger"
+	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+	"github.com/discohaus/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
 )
 
 var _ discopanelv1connect.UserServiceHandler = (*UserService)(nil)
@@ -38,8 +38,8 @@ func (s *UserService) ListUsers(ctx context.Context, req *connect.Request[v1.Lis
 
 	protoUsers := make([]*v1.User, 0, len(users))
 	for _, user := range users {
-		roles, _ := s.store.GetUserRoleNames(ctx, user.ID)
-		protoUsers = append(protoUsers, dbUserToProto(user, roles))
+		user.Roles, _ = s.store.GetUserRoleNames(ctx, user.Id)
+		protoUsers = append(protoUsers, user.Redact())
 	}
 
 	return connect.NewResponse(&v1.ListUsersResponse{
@@ -58,10 +58,10 @@ func (s *UserService) GetUser(ctx context.Context, req *connect.Request[v1.GetUs
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("user not found"))
 	}
 
-	roles, _ := s.store.GetUserRoleNames(ctx, user.ID)
+	user.Roles, _ = s.store.GetUserRoleNames(ctx, user.Id)
 
 	return connect.NewResponse(&v1.GetUserResponse{
-		User: dbUserToProto(user, roles),
+		User: user.Redact(),
 	}), nil
 }
 
@@ -78,26 +78,36 @@ func (s *UserService) CreateUser(ctx context.Context, req *connect.Request[v1.Cr
 		return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("failed to create user"))
 	}
 
-	// Assign roles
 	for _, roleName := range msg.Roles {
-		if err := s.store.AssignRole(ctx, user.ID, roleName, "local"); err != nil {
-			s.log.Error("Failed to assign role %s to user %s: %v", roleName, user.ID, err)
+		if err := s.store.AssignRole(ctx, user.Id, roleName, v1.RoleSource_ROLE_SOURCE_LOCAL); err != nil {
+			s.log.Error("Failed to assign role %s to user %s: %v", roleName, user.Id, err)
 		}
 	}
 
-	// If no roles specified, assign default roles
 	if len(msg.Roles) == 0 {
 		defaultRoles, _ := s.store.GetDefaultRoles(ctx)
 		for _, role := range defaultRoles {
-			_ = s.store.AssignRole(ctx, user.ID, role.Name, "local")
+			_ = s.store.AssignRole(ctx, user.Id, role.Name, v1.RoleSource_ROLE_SOURCE_LOCAL)
 		}
 	}
 
-	roles, _ := s.store.GetUserRoleNames(ctx, user.ID)
+	user.Roles, _ = s.store.GetUserRoleNames(ctx, user.Id)
 
 	return connect.NewResponse(&v1.CreateUserResponse{
-		User: dbUserToProto(user, roles),
+		User: user.Redact(),
 	}), nil
+}
+
+// Counts active users holding the admin role
+func (s *UserService) countActiveAdmins(ctx context.Context) (int64, error) {
+	var count int64
+	err := s.store.DB().WithContext(ctx).
+		Model(&v1.UserRole{}).
+		Joins("JOIN users ON users.id = user_roles.user_id").
+		Where("user_roles.role_name = ? AND users.is_active = ?", "admin", true).
+		Distinct("user_roles.user_id").
+		Count(&count).Error
+	return count, err
 }
 
 func (s *UserService) UpdateUser(ctx context.Context, req *connect.Request[v1.UpdateUserRequest]) (*connect.Response[v1.UpdateUserResponse], error) {
@@ -112,6 +122,30 @@ func (s *UserService) UpdateUser(ctx context.Context, req *connect.Request[v1.Up
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("user not found"))
 	}
 
+	currentRoles, err := s.store.GetUserRoleNames(ctx, user.Id)
+	if err != nil {
+		s.log.Error("Failed to get user roles: %v", err)
+		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to read user roles"))
+	}
+
+	// Prevent removing admin access from the last active admin
+	wasAdmin := slices.Contains(currentRoles, "admin")
+	removingAdmin := len(msg.Roles) > 0 && wasAdmin && !slices.Contains(msg.Roles, "admin")
+	deactivating := msg.IsActive != nil && !*msg.IsActive && user.IsActive
+	if user.IsActive && wasAdmin && (removingAdmin || deactivating) {
+		activeAdmins, aerr := s.countActiveAdmins(ctx)
+		if aerr != nil {
+			s.log.Error("Failed to count active admins: %v", aerr)
+			return nil, connect.NewError(connect.CodeInternal, errors.New("failed to verify admin accounts"))
+		}
+		if activeAdmins <= 1 {
+			if removingAdmin {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot remove admin role from the last active admin"))
+			}
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot deactivate the last active admin"))
+		}
+	}
+
 	if msg.Email != nil {
 		user.Email = msg.Email
 	}
@@ -124,12 +158,7 @@ func (s *UserService) UpdateUser(ctx context.Context, req *connect.Request[v1.Up
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to update user"))
 	}
 
-	// Update roles if provided
 	if len(msg.Roles) > 0 {
-		// Get current roles
-		currentRoles, _ := s.store.GetUserRoleNames(ctx, user.ID)
-
-		// Build sets for comparison
 		currentSet := make(map[string]bool)
 		for _, r := range currentRoles {
 			currentSet[r] = true
@@ -139,25 +168,23 @@ func (s *UserService) UpdateUser(ctx context.Context, req *connect.Request[v1.Up
 			desiredSet[r] = true
 		}
 
-		// Remove roles not in desired set
 		for _, r := range currentRoles {
 			if !desiredSet[r] {
-				_ = s.store.UnassignRole(ctx, user.ID, r)
+				_ = s.store.UnassignRole(ctx, user.Id, r)
 			}
 		}
 
-		// Add roles not in current set
 		for _, r := range msg.Roles {
 			if !currentSet[r] {
-				_ = s.store.AssignRole(ctx, user.ID, r, "local")
+				_ = s.store.AssignRole(ctx, user.Id, r, v1.RoleSource_ROLE_SOURCE_LOCAL)
 			}
 		}
 	}
 
-	roles, _ := s.store.GetUserRoleNames(ctx, user.ID)
+	user.Roles, _ = s.store.GetUserRoleNames(ctx, user.Id)
 
 	return connect.NewResponse(&v1.UpdateUserResponse{
-		User: dbUserToProto(user, roles),
+		User: user.Redact(),
 	}), nil
 }
 
@@ -168,6 +195,31 @@ func (s *UserService) DeleteUser(ctx context.Context, req *connect.Request[v1.De
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("user ID is required"))
 	}
 
+	// Prevent users from deleting their own account
+	if actor := auth.GetUserFromContext(ctx); actor != nil && actor.Id == msg.Id {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("you cannot delete your own account"))
+	}
+
+	// Keep at least one active admin account
+	target, err := s.store.GetUser(ctx, msg.Id)
+	if err == nil && target.IsActive {
+		roles, rerr := s.store.GetUserRoleNames(ctx, msg.Id)
+		if rerr != nil {
+			s.log.Error("Failed to get user roles: %v", rerr)
+			return nil, connect.NewError(connect.CodeInternal, errors.New("failed to verify user roles"))
+		}
+		if slices.Contains(roles, "admin") {
+			admins, aerr := s.countActiveAdmins(ctx)
+			if aerr != nil {
+				s.log.Error("Failed to count active admins: %v", aerr)
+				return nil, connect.NewError(connect.CodeInternal, errors.New("failed to verify admin accounts"))
+			}
+			if admins <= 1 {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot delete the last active admin account"))
+			}
+		}
+	}
+
 	if err := s.store.DeleteUser(ctx, msg.Id); err != nil {
 		s.log.Error("Failed to delete user: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to delete user"))
@@ -176,21 +228,4 @@ func (s *UserService) DeleteUser(ctx context.Context, req *connect.Request[v1.De
 	return connect.NewResponse(&v1.DeleteUserResponse{
 		Message: "user deleted",
 	}), nil
-}
-
-func dbUserToProto(user *storage.User, roles []string) *v1.User {
-	protoUser := &v1.User{
-		Id:           user.ID,
-		Username:     user.Username,
-		Email:        user.Email,
-		AuthProvider: user.AuthProvider,
-		IsActive:     user.IsActive,
-		Roles:        roles,
-		CreatedAt:    timestamppb.New(user.CreatedAt),
-		UpdatedAt:    timestamppb.New(user.UpdatedAt),
-	}
-	if user.LastLogin != nil {
-		protoUser.LastLogin = timestamppb.New(*user.LastLogin)
-	}
-	return protoUser
 }

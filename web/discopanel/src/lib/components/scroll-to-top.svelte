@@ -7,12 +7,15 @@
 	let scrollElement = $state<Element | Window | null>(null);
 
 	onMount(() => {
-		// Function to find the scrollable element
 		const findScrollableElement = () => {
-			// Check the main element
+			// Prefer explicitly marked scroll container
+			const marked = document.querySelector('[data-scroll-root]');
+			if (marked) {
+				return marked;
+			}
+
 			const mainElement = document.querySelector('main');
 			if (mainElement) {
-				// Check if main scrolls
 				const mainStyle = window.getComputedStyle(mainElement);
 				if (mainStyle.overflowY === 'scroll' || mainStyle.overflowY === 'auto') {
 					if (mainElement.scrollHeight > mainElement.clientHeight) {
@@ -20,7 +23,7 @@
 					}
 				}
 
-				// Check main's parent (SidebarInset)
+				// Fall back to SidebarInset parent container
 				const parent = mainElement.parentElement;
 				if (parent) {
 					const parentStyle = window.getComputedStyle(parent);
@@ -32,7 +35,6 @@
 				}
 			}
 
-			// Default to window
 			return window;
 		};
 
@@ -46,11 +48,9 @@
 			}
 		};
 
-		// Add scroll listener
 		const target = scrollElement === window ? window : (scrollElement as Element);
 		target.addEventListener('scroll', handleScroll);
 
-		// Check initial scroll position
 		handleScroll();
 
 		return () => {
@@ -72,9 +72,9 @@
 		<Button
 			size="icon"
 			onclick={scrollToTop}
-			class="bg-primary text-primary-foreground shadow-lg transition-all hover:scale-110 hover:bg-primary/90 hover:shadow-xl"
+			class="bg-primary text-primary-foreground shadow-lg hover:bg-primary/90"
 		>
-			<ArrowUp class="h-5 w-5" />
+			<ArrowUp class="size-5" />
 		</Button>
 	</div>
 {/if}

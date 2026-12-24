@@ -9,7 +9,6 @@
 
 	let { name, class: className = '', fallback = 'Box' }: Props = $props();
 
-	// Convert kebab-case to PascalCase for icon lookup
 	function kebabToPascal(str: string): string {
 		return str
 			.split('-')
@@ -17,24 +16,20 @@
 			.join('');
 	}
 
-	// Get the icon component by name
 	let IconComponent = $derived.by(() => {
 		if (!name) {
 			return icons[fallback as keyof typeof icons] || null;
 		}
 
-		// Try exact match first (already PascalCase)
 		if (name in icons) {
 			return icons[name as keyof typeof icons];
 		}
 
-		// Try converting from kebab-case
 		const pascalName = kebabToPascal(name);
 		if (pascalName in icons) {
 			return icons[pascalName as keyof typeof icons];
 		}
 
-		// Try lowercase match
 		const lowerName = name.toLowerCase();
 		for (const key of Object.keys(icons)) {
 			if (key.toLowerCase() === lowerName) {
@@ -42,7 +37,6 @@
 			}
 		}
 
-		// Fallback
 		return icons[fallback as keyof typeof icons] || null;
 	});
 </script>

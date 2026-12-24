@@ -3,36 +3,44 @@ package ws
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/discohaus/discopanel/internal/auth"
+	"github.com/discohaus/discopanel/internal/command"
+	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/docker"
+	"github.com/discohaus/discopanel/internal/metrics"
+	"github.com/discohaus/discopanel/internal/rbac"
+	"github.com/discohaus/discopanel/pkg/logger"
+	"github.com/discohaus/discopanel/pkg/mcconsole"
+	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
+	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/gorilla/websocket"
-	"github.com/nickheyer/discopanel/internal/auth"
-	"github.com/nickheyer/discopanel/internal/command"
-	storage "github.com/nickheyer/discopanel/internal/db"
-	"github.com/nickheyer/discopanel/internal/docker"
-	"github.com/nickheyer/discopanel/internal/rbac"
-	"github.com/nickheyer/discopanel/pkg/logger"
-	v1 "github.com/nickheyer/discopanel/pkg/proto/discopanel/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	// Time allowed to write a message to the peer
+	// Max duration for writing a WebSocket frame
 	writeWait = 10 * time.Second
 
-	// Time allowed to read the next pong message from the peer
+	// Max wait for next pong frame
 	pongWait = 60 * time.Second
 
-	// Send pings to peer with this period (must be less than pongWait)
+	// Ping interval, must stay below pongWait
 	pingPeriod = (pongWait * 9) / 10
 
-	// Maximum message size allowed from peer
-	maxMessageSize = 512 * 1024 // 512KB
+	// Max incoming WebSocket message size
+	maxMessageSize = 512 * 1024
+
+	// Interval for pushing live metrics updates
+	metricsPushInterval = 5 * time.Second
 )
 
-// Hub manages WebSocket connections and log subscriptions
+// Manages active WebSocket connections and subscriptions
 type Hub struct {
 	logStreamer *logger.LogStreamer
 	authManager *auth.Manager
@@ -41,35 +49,42 @@ type Hub struct {
 	docker      *docker.Client
 	log         *logger.Logger
 	sender      *command.Sender
+	metrics     *metrics.Collector
+	rec         *metrics.Recorder
+	completion  *command.Completion
 
 	upgrader websocket.Upgrader
 
-	// Active clients
 	clients   map[*Client]bool
 	clientsMu sync.RWMutex
 
-	// Register/unregister channels
 	register   chan *Client
 	unregister chan *Client
 }
 
-// Client represents a single WebSocket connection
+// Represents one connected WebSocket client
 type Client struct {
 	hub  *Hub
 	conn *websocket.Conn
 	send chan []byte
+	done chan struct{}
 
-	// Authentication
-	user          *auth.AuthenticatedUser
+	// Auth state guarded by authMu across pumps
+	authMu        sync.RWMutex
+	user          *v1.User
 	authenticated bool
+	authMode      authMode
+	token         string
 
-	// Subscriptions: serverId -> log channel
+	// Log subscription channels keyed by server ID
 	subscriptions   map[string]chan *v1.LogEntry
 	subscriptionsMu sync.RWMutex
+
+	// Subscribed server IDs for metrics updates
+	metricsSubs map[string]bool
 }
 
-// NewHub creates a new WebSocket hub
-func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer *rbac.Enforcer, store *storage.Store, docker *docker.Client, sender *command.Sender, log *logger.Logger) *Hub {
+func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer *rbac.Enforcer, store *storage.Store, docker *docker.Client, sender *command.Sender, metricsCollector *metrics.Collector, rec *metrics.Recorder, log *logger.Logger, completion *command.Completion) *Hub {
 	return &Hub{
 		logStreamer: logStreamer,
 		authManager: authManager,
@@ -78,9 +93,21 @@ func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer
 		docker:      docker,
 		log:         log,
 		sender:      sender,
+		metrics:     metricsCollector,
+		rec:         rec,
+		completion:  completion,
 		upgrader: websocket.Upgrader{
+			// Enforce same-origin for browsers while allowing non-browser clients
 			CheckOrigin: func(r *http.Request) bool {
-				return true // Allow all origins (CORS handled elsewhere)
+				origin := r.Header.Get("Origin")
+				if origin == "" {
+					return true
+				}
+				u, err := url.Parse(origin)
+				if err != nil {
+					return false
+				}
+				return strings.EqualFold(u.Host, r.Host)
 			},
 		},
 		clients:    make(map[*Client]bool),
@@ -89,8 +116,11 @@ func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer
 	}
 }
 
-// Run starts the hub's main loop
+// Runs main hub registration and metrics loop
 func (h *Hub) Run() {
+	ticker := time.NewTicker(metricsPushInterval)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case client := <-h.register:
@@ -101,17 +131,68 @@ func (h *Hub) Run() {
 
 		case client := <-h.unregister:
 			h.clientsMu.Lock()
-			if _, ok := h.clients[client]; ok {
-				delete(h.clients, client)
-				close(client.send)
-			}
+			delete(h.clients, client)
 			h.clientsMu.Unlock()
 			h.log.Debug("WebSocket client disconnected")
+
+		case <-ticker.C:
+			h.pushMetrics()
 		}
 	}
 }
 
-// ServeHTTP handles WebSocket upgrade requests
+// Broadcasts current live metrics to subscribed clients
+func (h *Hub) pushMetrics() {
+	if h.metrics == nil {
+		return
+	}
+	h.clientsMu.RLock()
+	clients := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.clientsMu.RUnlock()
+
+	encoded := make(map[string][]byte)
+	for _, c := range clients {
+		for _, serverID := range c.metricsSubscriptions() {
+			data, seen := encoded[serverID]
+			if !seen {
+				data = h.encodeMetrics(serverID)
+				encoded[serverID] = data
+			}
+			if data != nil {
+				c.sendRaw(data)
+			}
+		}
+	}
+}
+
+// Encodes current live metrics sample for a running server
+func (h *Hub) encodeMetrics(serverID string) []byte {
+	if !h.metrics.ServerAlive(serverID) {
+		return nil
+	}
+	m := h.metrics.GetMetrics(serverID)
+	if m == nil {
+		return nil
+	}
+	msg := &v1.WebSocketServerMessage{
+		Type: v1.WSMessageType_WS_MESSAGE_TYPE_METRICS,
+		Payload: &v1.WebSocketServerMessage_Metrics{Metrics: &v1.MetricsMessage{
+			ServerId: serverID,
+			Sample:   m.Sample(serverID),
+		}},
+	}
+	data, err := proto.Marshal(msg)
+	if err != nil {
+		h.log.Error("Failed to marshal metrics message: %v", err)
+		return nil
+	}
+	return data
+}
+
+// Upgrades HTTP request to a WebSocket client
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -123,22 +204,32 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hub:           h,
 		conn:          conn,
 		send:          make(chan []byte, 256),
+		done:          make(chan struct{}),
 		subscriptions: make(map[string]chan *v1.LogEntry),
+		metricsSubs:   make(map[string]bool),
 	}
 
 	h.register <- client
 
-	// Start read/write pumps
 	go client.writePump()
 	go client.readPump()
 }
 
-// readPump reads messages from the WebSocket connection
+// Reads incoming messages until connection closes
 func (c *Client) readPump() {
 	defer func() {
+		if r := recover(); r != nil {
+			if c.hub != nil && c.hub.log != nil {
+				c.hub.log.Error("WebSocket readPump panic: %v\n%s", r, debug.Stack())
+			}
+		}
 		c.cleanup()
-		c.hub.unregister <- c
-		c.conn.Close()
+		if c.hub != nil {
+			c.hub.unregister <- c
+		}
+		if c.conn != nil {
+			c.conn.Close()
+		}
 	}()
 
 	c.conn.SetReadLimit(maxMessageSize)
@@ -161,37 +252,53 @@ func (c *Client) readPump() {
 	}
 }
 
-// writePump writes messages to the WebSocket connection
+// Writes outbound frames and periodic keepalive pings
 func (c *Client) writePump() {
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
+		if r := recover(); r != nil {
+			if c.hub != nil && c.hub.log != nil {
+				c.hub.log.Error("WebSocket writePump panic: %v\n%s", r, debug.Stack())
+			}
+		}
 		ticker.Stop()
-		c.conn.Close()
+		if c.conn != nil {
+			c.conn.Close()
+		}
 	}()
 
 	for {
 		select {
-		case message, ok := <-c.send:
+		case <-c.done:
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
+			c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+			return
 
+		case message := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.BinaryMessage, message); err != nil {
 				return
 			}
 
 		case <-ticker.C:
+			// Send ping before revalidating auth to avoid timeouts
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+			if !c.revalidate() {
+				// Notify client of session expiry before closing
+				if data, err := proto.Marshal(authFailMessage("session expired")); err == nil {
+					c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+					c.conn.WriteMessage(websocket.BinaryMessage, data)
+				}
 				return
 			}
 		}
 	}
 }
 
-// handleMessage processes incoming WebSocket messages
+// Decodes and dispatches incoming client protobuf messages
 func (c *Client) handleMessage(data []byte) {
 	msg := &v1.WebSocketClientMessage{}
 	if err := proto.Unmarshal(data, msg); err != nil {
@@ -209,6 +316,8 @@ func (c *Client) handleMessage(data []byte) {
 		c.handleUnsubscribe(msg.GetUnsubscribe())
 	case v1.WSMessageType_WS_MESSAGE_TYPE_COMMAND:
 		c.handleCommand(msg.GetCommand())
+	case v1.WSMessageType_WS_MESSAGE_TYPE_COMMAND_COMPLETIONS:
+		c.handleCommandCompletions(msg.GetCommandCompletions())
 	case v1.WSMessageType_WS_MESSAGE_TYPE_PING:
 		c.sendPong()
 	default:
@@ -216,22 +325,16 @@ func (c *Client) handleMessage(data []byte) {
 	}
 }
 
-// handleAuth authenticates the client
+// Authenticates client via session, API token, or anonymous access
 func (c *Client) handleAuth(msg *v1.AuthMessage) {
 	if msg == nil {
 		c.sendAuthFail("missing auth message")
 		return
 	}
 
-	// If no auth providers are enabled, bypass auth entirely - grant full admin access
+	// Grant system admin access when auth is disabled
 	if !c.hub.authManager.IsAnyAuthEnabled() {
-		c.user = &auth.AuthenticatedUser{
-			ID:       "admin",
-			Username: "admin",
-			Roles:    []string{"admin"},
-			Provider: "none",
-		}
-		c.authenticated = true
+		c.setIdentity(c.hub.authManager.SystemUser(), authModeSystem, "")
 		c.sendAuthOk()
 		return
 	}
@@ -239,39 +342,32 @@ func (c *Client) handleAuth(msg *v1.AuthMessage) {
 	ctx := context.Background()
 
 	if msg.Token != "" {
-		var user *auth.AuthenticatedUser
+		var user *v1.User
 		var err error
 		if strings.HasPrefix(msg.Token, "dp_") {
-			user, err = c.hub.authManager.ValidateAPIToken(ctx, msg.Token)
+			user, err = c.hub.authManager.ValidateApiToken(ctx, msg.Token)
 		} else {
 			user, err = c.hub.authManager.ValidateSession(ctx, msg.Token)
 		}
 		if err != nil {
-			// Try anonymous access
-			if c.hub.authManager.IsAnonymousAccessEnabled() {
-				c.user = c.hub.authManager.AnonymousUser()
-				c.authenticated = true
-				c.sendAuthOk()
-				return
-			}
+			// Reject invalid tokens instead of falling back to anonymous
 			c.sendAuthFail("invalid token")
 			return
 		}
-		c.user = user
-		c.authenticated = true
+		c.setIdentity(user, authModeToken, msg.Token)
 		c.sendAuthOk()
 	} else if c.hub.authManager.IsAnonymousAccessEnabled() {
-		c.user = c.hub.authManager.AnonymousUser()
-		c.authenticated = true
+		c.setIdentity(c.hub.authManager.AnonymousUser(), authModeAnonymous, "")
 		c.sendAuthOk()
 	} else {
 		c.sendAuthFail("authentication required")
 	}
 }
 
-// handleSubscribe subscribes to server logs
+// Subscribes client to server logs or live metrics
 func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
-	if !c.authenticated {
+	user, authenticated := c.identity()
+	if !authenticated || user == nil {
 		c.sendError("not authenticated")
 		return
 	}
@@ -281,20 +377,28 @@ func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
 		return
 	}
 
-	// Check permission
-	if c.hub.enforcer != nil && c.user != nil {
-		allowed, err := c.hub.enforcer.Enforce(c.user.Roles, rbac.ResourceServers, rbac.ActionRead, msg.ServerId)
-		if err != nil || !allowed {
-			c.sendError("permission denied")
-			return
-		}
+	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_READ, msg.ServerId)
+	if err != nil || !allowed {
+		c.sendError("permission denied")
+		return
 	}
 
-	// Get server to find container ID
 	ctx := context.Background()
 	server, err := c.hub.store.GetServer(ctx, msg.ServerId)
 	if err != nil {
 		c.sendError("server not found")
+		return
+	}
+
+	// Handle metrics subscription without attaching log streams
+	if msg.Metrics {
+		c.subscriptionsMu.Lock()
+		c.metricsSubs[msg.ServerId] = true
+		c.subscriptionsMu.Unlock()
+		if data := c.hub.encodeMetrics(msg.ServerId); data != nil {
+			c.sendRaw(data)
+		}
+		c.sendSubscribed(msg.ServerId)
 		return
 	}
 
@@ -303,74 +407,69 @@ func (c *Client) handleSubscribe(msg *v1.SubscribeMessage) {
 		tail = 500
 	}
 
-	// If server has no container yet (just created, never started),
-	// send empty logs and confirm subscription without starting streaming.
-	// The client will re-subscribe when the server status changes.
-	if server.ContainerID == "" {
-		c.sendLogs(msg.ServerId, nil)
-		c.sendSubscribed(msg.ServerId)
-		return
-	}
-
-	// Ensure log streaming is active for this container
-	if err := c.hub.logStreamer.StartStreaming(server.ContainerID); err != nil {
-		c.hub.log.Warn("Failed to start log streaming for container %s: %v", server.ContainerID, err)
-	}
-
-	// Check if already subscribed
+	// Subscribe once per server ID for this connection
 	c.subscriptionsMu.Lock()
 	if _, exists := c.subscriptions[msg.ServerId]; !exists {
-		// Subscribe to log streamer
-		ch := c.hub.logStreamer.Subscribe(server.ContainerID)
+		ch := c.hub.logStreamer.Subscribe(msg.ServerId)
 		c.subscriptions[msg.ServerId] = ch
 		go c.forwardLogs(msg.ServerId, ch)
 	}
 	c.subscriptionsMu.Unlock()
 
-	// Send initial logs
-	logs := c.hub.logStreamer.GetLogs(server.ContainerID, tail)
+	// Start container log stream if not already active
+	if server.ContainerId != "" {
+		if err := c.hub.logStreamer.StartStreaming(msg.ServerId, server.ContainerId); err != nil {
+			c.hub.log.Warn("Failed to start log streaming for server %s: %v", msg.ServerId, err)
+		}
+	}
+
+	logs := c.hub.logStreamer.GetLogs(msg.ServerId, tail)
 	c.sendLogs(msg.ServerId, logs)
 
-	// Confirm subscription
 	c.sendSubscribed(msg.ServerId)
 }
 
-// forwardLogs forwards log entries from the log streamer to the client
+// Forwards streamed log entries to client
 func (c *Client) forwardLogs(serverId string, ch chan *v1.LogEntry) {
 	for entry := range ch {
 		c.sendLog(serverId, entry)
 	}
 }
 
-// handleUnsubscribe unsubscribes from server logs
+// Unsubscribes from server logs or metrics
 func (c *Client) handleUnsubscribe(msg *v1.UnsubscribeMessage) {
 	if msg == nil || msg.ServerId == "" {
 		c.sendError("missing server_id")
 		return
 	}
 
-	// Get server to find container ID
-	ctx := context.Background()
-	server, err := c.hub.store.GetServer(ctx, msg.ServerId)
-
-	// Always clean up the subscription
 	c.subscriptionsMu.Lock()
-	if ch, exists := c.subscriptions[msg.ServerId]; exists {
+	if msg.Metrics {
+		delete(c.metricsSubs, msg.ServerId)
+	} else if ch, exists := c.subscriptions[msg.ServerId]; exists {
 		delete(c.subscriptions, msg.ServerId)
-		if err == nil && server.ContainerID != "" {
-			c.hub.logStreamer.Unsubscribe(server.ContainerID, ch)
-		} else {
-			close(ch) // Close the channel to stop the forwardLogs goroutine
-		}
+		c.hub.logStreamer.Unsubscribe(msg.ServerId, ch)
 	}
 	c.subscriptionsMu.Unlock()
 
 	c.sendUnsubscribed(msg.ServerId)
 }
 
-// handleCommand executes a command on the server
+// Returns server IDs subscribed to live metrics
+func (c *Client) metricsSubscriptions() []string {
+	c.subscriptionsMu.RLock()
+	defer c.subscriptionsMu.RUnlock()
+	ids := make([]string, 0, len(c.metricsSubs))
+	for id := range c.metricsSubs {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// Runs a console command on a target server
 func (c *Client) handleCommand(msg *v1.CommandMessage) {
-	if !c.authenticated {
+	user, authenticated := c.identity()
+	if !authenticated || user == nil {
 		c.sendError("not authenticated")
 		return
 	}
@@ -385,48 +484,18 @@ func (c *Client) handleCommand(msg *v1.CommandMessage) {
 		silent = *msg.Silent
 	}
 
-	// Check command permission
-	if c.hub.enforcer != nil && c.user != nil {
-		allowed, err := c.hub.enforcer.Enforce(c.user.Roles, rbac.ResourceServers, rbac.ActionCommand, msg.ServerId)
-		if err != nil || !allowed {
-			c.sendCommandResult(msg.ServerId, false, "", "permission denied")
-			return
-		}
-	}
-
-	ctx := context.Background()
-	server, err := c.hub.store.GetServer(ctx, msg.ServerId)
-	if err != nil {
-		c.sendCommandResult(msg.ServerId, false, "", "server not found")
+	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
+	if err != nil || !allowed {
+		c.sendCommandResult(msg.ServerId, false, "", "permission denied")
 		return
 	}
 
-	if server.ContainerID == "" {
-		c.sendCommandResult(msg.ServerId, false, "", "server has no container")
-		return
+	ctx := metrics.WithTrace(context.Background())
+	if user.Username != "" {
+		ctx = metrics.WithSource(ctx, user.Username)
 	}
 
-	// Check server status
-	status, err := c.hub.docker.GetContainerStatus(ctx, server.ContainerID)
-	if err != nil || status != storage.StatusRunning {
-		c.sendCommandResult(msg.ServerId, false, "", "server is not running")
-		return
-	}
-
-	// Add command to log stream if not silent
-	commandTime := time.Now()
-	if !silent {
-		c.hub.logStreamer.AddCommandEntry(server.ContainerID, msg.Command, commandTime)
-	}
-
-	output, err := c.hub.sender.SendCommand(ctx, server.ID, msg.Command)
-	success := err == nil
-
-	// Add output to log stream if not silent
-	if !silent && (output != "" || !success) {
-		c.hub.logStreamer.AddCommandOutput(server.ContainerID, output, success, commandTime)
-	}
-
+	output, err := c.hub.sender.Run(ctx, msg.ServerId, msg.Command, silent)
 	if err != nil {
 		c.sendCommandResult(msg.ServerId, false, "", err.Error())
 		return
@@ -435,22 +504,78 @@ func (c *Client) handleCommand(msg *v1.CommandMessage) {
 	c.sendCommandResult(msg.ServerId, true, output, "")
 }
 
-// cleanup removes all subscriptions when client disconnects
+// Fetches command autocomplete suggestions for a server
+func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
+	user, authenticated := c.identity()
+	if !authenticated || user == nil {
+		c.sendError("not authenticated")
+		return
+	}
+
+	if msg == nil || msg.ServerId == "" {
+		c.sendError("missing server_id")
+		return
+	}
+
+	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
+	if err != nil || !allowed {
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		return
+	}
+
+	if c.hub.completion == nil {
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		return
+	}
+
+	ctx := context.Background()
+	tokens, err := c.hub.completion.GetCompletion(ctx, msg.ServerId, msg.Command)
+	if err != nil {
+		c.hub.log.Warn("Failed to get WS completions for server %s: %v", msg.ServerId, err)
+		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+		return
+	}
+
+	c.sendCommandCompletionsResult(msg.ServerId, msg.Command, mcconsole.ProtoTokens(tokens))
+}
+
+// Sends autocomplete tokens paired with original command text
+func (c *Client) sendCommandCompletionsResult(serverId, command string, tokens []*v1.CommandToken) {
+	c.sendMessage(&v1.WebSocketServerMessage{
+		Type: v1.WSMessageType_WS_MESSAGE_TYPE_COMMAND_COMPLETIONS_RESULT,
+		Payload: &v1.WebSocketServerMessage_CommandCompletionsResult{
+			CommandCompletionsResult: &v1.CommandCompletionsResultMessage{
+				ServerId: serverId,
+				Command:  command,
+				Tokens:   tokens,
+			},
+		},
+	})
+}
+
+// Cleans up subscriptions and signals write pump on disconnect
 func (c *Client) cleanup() {
 	c.subscriptionsMu.Lock()
 	defer c.subscriptionsMu.Unlock()
 
-	ctx := context.Background()
+	close(c.done)
 	for serverId, ch := range c.subscriptions {
-		server, err := c.hub.store.GetServer(ctx, serverId)
-		if err == nil && server.ContainerID != "" {
-			c.hub.logStreamer.Unsubscribe(server.ContainerID, ch)
-		}
+		c.hub.logStreamer.Unsubscribe(serverId, ch)
 	}
 	c.subscriptions = make(map[string]chan *v1.LogEntry)
+	c.metricsSubs = make(map[string]bool)
 }
 
-// sendMessage marshals and sends a server message
+// Queues encoded message, dropping if buffer is full
+func (c *Client) sendRaw(data []byte) {
+	select {
+	case <-c.done:
+	case c.send <- data:
+	default:
+	}
+}
+
+// Marshals and queues a server message
 func (c *Client) sendMessage(msg *v1.WebSocketServerMessage) {
 	data, err := proto.Marshal(msg)
 	if err != nil {
@@ -458,19 +583,15 @@ func (c *Client) sendMessage(msg *v1.WebSocketServerMessage) {
 		return
 	}
 
-	select {
-	case c.send <- data:
-	default:
-		// Channel full, skip
-	}
+	c.sendRaw(data)
 }
 
 func (c *Client) sendAuthOk() {
 	userId := ""
 	username := ""
-	if c.user != nil {
-		userId = c.user.ID
-		username = c.user.Username
+	if user, _ := c.identity(); user != nil {
+		userId = user.Id
+		username = user.Username
 	}
 	c.sendMessage(&v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_AUTH_OK,
@@ -484,14 +605,18 @@ func (c *Client) sendAuthOk() {
 }
 
 func (c *Client) sendAuthFail(errMsg string) {
-	c.sendMessage(&v1.WebSocketServerMessage{
+	c.sendMessage(authFailMessage(errMsg))
+}
+
+func authFailMessage(errMsg string) *v1.WebSocketServerMessage {
+	return &v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_AUTH_FAIL,
 		Payload: &v1.WebSocketServerMessage_AuthFail{
 			AuthFail: &v1.AuthFailMessage{
 				Error: errMsg,
 			},
 		},
-	})
+	}
 }
 
 func (c *Client) sendSubscribed(serverId string) {

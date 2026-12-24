@@ -35,6 +35,20 @@ export function getUniqueDockerImages(images: DockerImage[]): DockerImage[] {
 	return Array.from(seen.values());
 }
 
+// Parses Java major version from a runtime tag
+export function runtimeTagMajor(tag: string): number {
+	return Number(/^java(\d+)(?:-graal)?$/.exec(tag)?.[1] ?? 0);
+}
+
+// Rounds Java version up to nearest available image
+export function publishedJavaMajor(required: number, images: DockerImage[]): number {
+	const majors = [...new Set(images.map((img) => runtimeTagMajor(img.tag)))]
+		.filter((major) => major > 0)
+		.sort((a, b) => a - b);
+	if (majors.length === 0) return required;
+	return majors.find((major) => major >= required) ?? majors[majors.length - 1];
+}
+
 export function getDockerImageDisplayName(
 	tagOrImage: string | DockerImage,
 	dockerImages?: DockerImage[]
@@ -44,22 +58,34 @@ export function getDockerImageDisplayName(
 			? dockerImages?.find((img) => img.tag === tagOrImage)
 			: tagOrImage;
 	if (!image) return tagOrImage as string;
-	// Use the displayName field from the generated type
 	return image.displayName || image.tag;
 }
 
-export function getStringForEnum(map: Record<string, unknown>, val: unknown) {
-	return Object.keys(map).find((key) => map[key] === val);
+// Centers the active tab in a scrollable rail
+export function centerInRail(rail: HTMLElement | null, tab: EventTarget | null | undefined) {
+	if (!rail || !(tab instanceof HTMLElement) || rail.scrollWidth <= rail.clientWidth) return;
+	const railRect = rail.getBoundingClientRect();
+	const tabRect = tab.getBoundingClientRect();
+	rail.scrollBy({
+		left: tabRect.left - railRect.left - (railRect.width - tabRect.width) / 2,
+		behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+	});
 }
 
-// Convert proto enum value to the lowercase string name used by backend
-// NOTE: ModLoader.MOD_LOADER_VANILLA (1) -> "vanilla"
-export function enumToString(map: Record<string, unknown>, val: unknown): string {
-	const enumKey = getStringForEnum(map, val);
-	if (!enumKey) return '';
-	const parts = enumKey.split('_');
-	if (parts.length > 2) {
-		return parts.slice(2).join('_').toLowerCase();
-	}
-	return enumKey.toLowerCase();
+const MAX_ICON_SOURCE_PX = 512;
+
+// Resizes icon to PNG and applies EXIF orientation
+export async function encodeIconUpload(file: File): Promise<Uint8Array<ArrayBuffer>> {
+	const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+	const scale = Math.min(1, MAX_ICON_SOURCE_PX / Math.max(bitmap.width, bitmap.height));
+	const canvas = document.createElement('canvas');
+	canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+	canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+	const ctx = canvas.getContext('2d');
+	if (!ctx) throw new Error('Canvas is unavailable');
+	ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+	bitmap.close();
+	const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+	if (!blob) throw new Error('Could not encode the icon');
+	return new Uint8Array(await blob.arrayBuffer());
 }

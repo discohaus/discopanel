@@ -2,105 +2,268 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/nickheyer/discopanel/internal/config"
-	storage "github.com/nickheyer/discopanel/internal/db"
-	"github.com/nickheyer/discopanel/internal/proxy"
-	rcon "github.com/nickheyer/discopanel/internal/rcon"
+	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/docker"
+	"github.com/discohaus/discopanel/internal/metrics"
+	"github.com/discohaus/discopanel/pkg/config"
+	"github.com/discohaus/discopanel/pkg/logger"
+	"github.com/discohaus/discopanel/pkg/mcconsole"
+
+	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+	"github.com/discohaus/go-rcon"
 )
 
-type DockerExecutor interface {
-	ExecCommand(ctx context.Context, containerID string, command string) (string, error)
+var (
+	ErrEmptyCommand   = errors.New("command is required")
+	ErrInvalidCommand = errors.New("command contains invalid control characters")
+	ErrEmptyMessage   = errors.New("message is required")
+	ErrServerNotFound = errors.New("server not found")
+	ErrNoContainer    = errors.New("server has no container")
+	ErrNotRunning     = errors.New("server is not running")
+)
+
+// Rejects commands with newline or null bytes
+func validateCommand(cmd string) error {
+	if strings.ContainsAny(cmd, "\r\n\x00") {
+		return ErrInvalidCommand
+	}
+	return nil
+}
+
+// Agent console interface used when RCON is unavailable
+type ConsoleAgent interface {
+	Connected(serverID string) bool
+	SendConsole(ctx context.Context, serverID, command string) error
+	SendChat(ctx context.Context, serverID, sender, message string) error
 }
 
 type Sender struct {
-	store  *storage.Store
-	config *config.Config
-	docker DockerExecutor
+	store    *storage.Store
+	docker   *docker.Client
+	config   *config.Config
+	agent    ConsoleAgent
+	rec      *metrics.Recorder
+	streamer *logger.LogStreamer
 }
 
-func NewSender(store *storage.Store, cfg *config.Config, docker DockerExecutor) *Sender {
+func NewSender(store *storage.Store, dockerClient *docker.Client, cfg *config.Config) *Sender {
 	return &Sender{
 		store:  store,
+		docker: dockerClient,
 		config: cfg,
-		docker: docker,
 	}
 }
 
+// Sets agent hub after construction
+func (s *Sender) SetAgent(agent ConsoleAgent) {
+	s.agent = agent
+}
+
+// Sets activity recorder and log streamer
+func (s *Sender) SetJournal(rec *metrics.Recorder, streamer *logger.LogStreamer) {
+	s.rec = rec
+	s.streamer = streamer
+}
+
+// Sends one RCON command bounded by context deadline
+func SendCommand(ctx context.Context, RCONHost string, RCONPort int, RCONPassword string, command string) (string, error) {
+	if err := validateCommand(command); err != nil {
+		return "", err
+	}
+	var dialer net.Dialer
+	sock, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(RCONHost, strconv.Itoa(RCONPort)))
+	if err != nil {
+		return "", fmt.Errorf("failed to establish connection: %w", err)
+	}
+	// Enforce context deadline on socket I/O
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = sock.SetDeadline(deadline)
+	}
+	// Close socket on cancellation to unblock reader
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = sock.Close()
+		case <-done:
+		}
+	}()
+
+	// NewConn closes the socket on auth failure
+	conn, err := rcon.NewConn(sock, RCONPassword, rcon.CharSetLatin1)
+	if err != nil {
+		return "", ctxOrErr(ctx, err)
+	}
+	defer conn.Close()
+
+	output, err := conn.SendCommand(command)
+	if err != nil {
+		return "", ctxOrErr(ctx, err)
+	}
+	// Treat closed connection before response as error
+	if conn.IsClosed() {
+		return "", ctxOrErr(ctx, errors.New("rcon connection closed before the response completed"))
+	}
+	return output, nil
+}
+
+// Returns context error if cancelled or expired
+func ctxOrErr(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	// Socket deadline may trigger slightly before context timer
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// Loads server and verifies its container is running
+func (s *Sender) runningServer(ctx context.Context, serverID string) (*v1.Server, error) {
+	server, err := s.store.GetServer(ctx, serverID)
+	if err != nil {
+		return nil, ErrServerNotFound
+	}
+	if server.ContainerId == "" {
+		return nil, ErrNoContainer
+	}
+	status, err := s.docker.GetContainerStatus(ctx, server.ContainerId)
+	if err != nil || (status != v1.ServerStatus_SERVER_STATUS_RUNNING && status != v1.ServerStatus_SERVER_STATUS_UNHEALTHY) {
+		return nil, ErrNotRunning
+	}
+	return server, nil
+}
+
+// Validates, sends, logs, and records one console command
+func (s *Sender) Run(ctx context.Context, serverID, cmd string, silent bool) (string, error) {
+	if cmd == "" {
+		return "", ErrEmptyCommand
+	}
+	if err := validateCommand(cmd); err != nil {
+		return "", err
+	}
+	server, err := s.runningServer(ctx, serverID)
+	if err != nil {
+		return "", err
+	}
+
+	commandTime := time.Now()
+	if !silent && s.streamer != nil {
+		s.streamer.AddCommandEntry(server.Id, cmd, commandTime)
+	}
+
+	output, err := s.SendCommand(ctx, server.Id, cmd)
+	if err == nil {
+		s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_COMMAND_RUN, metrics.Attrs{"command": cmd}, "ran command %q", cmd)
+	}
+	if !silent && s.streamer != nil && (output != "" || err != nil) {
+		s.streamer.AddCommandOutput(server.Id, output, err == nil, commandTime)
+	}
+	return output, err
+}
+
+// Sends an in-game chat message without logging
+func (s *Sender) Chat(ctx context.Context, serverID, sender, message string) error {
+	if strings.TrimSpace(message) == "" {
+		return ErrEmptyMessage
+	}
+	if sender == "" {
+		sender = "Panel"
+	}
+	server, err := s.runningServer(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	// Prefer agent chat to avoid RCON connection log spam
+	if s.agent != nil && s.agent.Connected(server.Id) {
+		return s.agent.SendChat(ctx, server.Id, sender, message)
+	}
+	_, err = s.SendCommand(ctx, server.Id, mcconsole.TellrawCommand(sender, message))
+	return err
+}
+
+// Sends command via agent stdin without response output
+func (s *Sender) sendViaAgent(ctx context.Context, serverID, command string) (string, error) {
+	if err := validateCommand(command); err != nil {
+		return "", err
+	}
+	if err := s.agent.SendConsole(ctx, serverID, command); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
 func (s *Sender) SendCommand(ctx context.Context, serverID string, command string) (string, error) {
+	if err := validateCommand(command); err != nil {
+		return "", err
+	}
 	server, err := s.store.GetServer(ctx, serverID)
 
 	if err != nil {
 		return "", fmt.Errorf("server container not found")
 	}
-	if server.ContainerID == "" {
+	if server.ContainerId == "" {
 		return "", fmt.Errorf("server container not found")
 	}
 
-	// old docker exec command
-	dockerExec := func(cause error) (string, error) {
-		output, err := s.docker.ExecCommand(ctx, server.ContainerID, command)
-		if err != nil {
-			return "", fmt.Errorf("rcon path failed: %w; fallback exec failed: %v", cause, err)
-		}
-		return output, nil
-	}
-
-	serverCfg, err := s.store.GetServerConfig(ctx, serverID)
+	serverCfg, err := s.store.GetServerProperties(ctx, serverID)
 	if err != nil {
-		return dockerExec(fmt.Errorf("failed to load server config: %w", err))
+		return "", fmt.Errorf("failed to load server config: %w", err)
 	}
 
-	if serverCfg.EnableRCON != nil && *serverCfg.EnableRCON == false {
-		return dockerExec(fmt.Errorf("rcon is disabled for this server"))
-	}
+	agentAvailable := s.agent != nil && s.agent.Connected(serverID)
 
-	var rconPort int
-	if v, ok := s.config.Minecraft.GlobalConfig["rconPort"]; ok && v != nil {
-		switch t := v.(type) {
-		case int:
-			rconPort = t
-		case int64:
-			rconPort = int(t)
-		case float64:
-			rconPort = int(t)
-		case string:
-			if p, err := strconv.Atoi(t); err == nil {
-				rconPort = p
-			}
+	if serverCfg.EnableRcon != nil && !*serverCfg.EnableRcon {
+		if agentAvailable {
+			return s.sendViaAgent(ctx, serverID, command)
 		}
-	}
-	if serverCfg.RCONPort != nil {
-		rconPort = *serverCfg.RCONPort
+		return "", fmt.Errorf("rcon is disabled for this server")
 	}
 
+	// Fall back to global RCON settings when unset
+	rconPort := 25575
 	var rconPassword string
-	if v, ok := s.config.Minecraft.GlobalConfig["rconPassword"]; ok && v != nil {
-		if p, ok := v.(string); ok {
-			rconPassword = p
-		} else {
-			rconPassword = fmt.Sprint(v)
+	if global, _, gerr := s.store.GetGlobalSettings(ctx); gerr == nil && global != nil {
+		if global.RconPort != nil {
+			rconPort = int(*global.RconPort)
+		}
+		if global.RconPassword != nil {
+			rconPassword = *global.RconPassword
 		}
 	}
-	if serverCfg.RCONPassword != nil {
-		rconPassword = *serverCfg.RCONPassword
+	if serverCfg.RconPort != nil {
+		rconPort = int(*serverCfg.RconPort)
+	}
+	if serverCfg.RconPassword != nil {
+		rconPassword = *serverCfg.RconPassword
 	}
 
-	ip, err := proxy.GetContainerIP(server.ContainerID, s.config.Docker.NetworkName)
+	ip, err := s.docker.ContainerIP(ctx, server.ContainerId)
 	if err != nil {
-		return dockerExec(fmt.Errorf("failed to resolve container ip: %w", err))
+		if agentAvailable {
+			return s.sendViaAgent(ctx, serverID, command)
+		}
+		return "", fmt.Errorf("failed to resolve container ip: %w", err)
 	}
 
-	// run comamand in dedicated context with timeout
-	rconCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	rconCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	output, err := rcon.SendCommand(rconCtx, ip, rconPort, rconPassword, command)
-
+	output, err := SendCommand(rconCtx, ip, rconPort, rconPassword, command)
 	if err != nil {
-		return dockerExec(fmt.Errorf("rcon command failed: %w", err))
+		// Fall back to agent stdin when RCON fails
+		if agentAvailable {
+			return s.sendViaAgent(ctx, serverID, command)
+		}
+		return "", fmt.Errorf("rcon command failed: %w", err)
 	}
 
 	return output, nil

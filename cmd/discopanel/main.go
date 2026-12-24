@@ -4,51 +4,64 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/nickheyer/discopanel/internal/command"
-	"github.com/nickheyer/discopanel/internal/config"
-	storage "github.com/nickheyer/discopanel/internal/db"
-	"github.com/nickheyer/discopanel/internal/docker"
-	"github.com/nickheyer/discopanel/internal/events"
-	"github.com/nickheyer/discopanel/internal/metrics"
-	"github.com/nickheyer/discopanel/internal/module"
-	"github.com/nickheyer/discopanel/internal/proxy"
-	"github.com/nickheyer/discopanel/internal/rpc"
-	"github.com/nickheyer/discopanel/internal/scheduler"
-	"github.com/nickheyer/discopanel/pkg/logger"
-	v1 "github.com/nickheyer/discopanel/pkg/proto/discopanel/v1"
+	"github.com/discohaus/discopanel/internal/alias"
+	"github.com/discohaus/discopanel/internal/command"
+	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/docker"
+	"github.com/discohaus/discopanel/internal/lifecycle"
+	"github.com/discohaus/discopanel/internal/memlimit"
+	"github.com/discohaus/discopanel/internal/metrics"
+	"github.com/discohaus/discopanel/internal/module"
+	"github.com/discohaus/discopanel/internal/provisioner"
+	"github.com/discohaus/discopanel/internal/proxy"
+	"github.com/discohaus/discopanel/internal/rpc"
+	"github.com/discohaus/discopanel/internal/scheduler"
+	"github.com/discohaus/discopanel/pkg/config"
+	"github.com/discohaus/discopanel/pkg/events"
+	"github.com/discohaus/discopanel/pkg/hub"
+	"github.com/discohaus/discopanel/pkg/indexers"
+	"github.com/discohaus/discopanel/pkg/logger"
+	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
 func main() {
-	var configPath = flag.String("config", "./config.yaml", "Path to configuration file")
+	var configPath = flag.String("config", "", "Path to config file, default locations searched when empty")
 	flag.Parse()
 
-	// Load configuration
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Init logger
-	logConfig := &logger.Config{
-		Enabled:    cfg.Logging.Enabled,
-		FilePath:   cfg.Logging.FilePath,
-		MaxSize:    cfg.Logging.MaxSize,
-		MaxBackups: cfg.Logging.MaxBackups,
-		MaxAge:     cfg.Logging.MaxAge,
-		Compress:   cfg.Logging.Compress,
-	}
-	log := logger.NewWithConfig(logConfig)
+	log := logger.NewWithConfig(&cfg.Logging)
 	defer log.Close()
+	indexers.SetLogger(log)
 
-	// Create required directories
+	// Apply Go heap memory limit
+	limit, err := memlimit.Resolve(cfg.Server.MemoryLimit, memlimit.DefaultPaths())
+	if err != nil {
+		log.Fatal("Invalid server.memory_limit: %v", err)
+	}
+	memlimit.Apply(limit)
+	switch {
+	case limit.Source == memlimit.SourceNone:
+		log.Info("Go memory limit not set, no cgroup memory limit found")
+	case limit.Bytes == 0:
+		log.Info("Go memory limit disabled by %s", limit.Source)
+	default:
+		log.Info("Go memory limit %d MiB from %s", limit.Bytes>>20, limit.Source)
+	}
+
 	dirs := []string{
 		cfg.Storage.DataDir,
 		cfg.Storage.BackupDir,
@@ -60,7 +73,27 @@ func main() {
 		}
 	}
 
-	// Initialize storage w/ migrations and seeding
+	// Load persistent install ID used for hub requests
+	installID, err := hub.LoadInstallID(cfg.Storage.DataDir)
+	if err != nil {
+		log.Error("Hub features disabled, the install id could not be stored: %v", err)
+	}
+	if err := hub.Configure(hub.Settings{
+		SupportBase:  cfg.Support.BaseURL,
+		IndexBase:    cfg.Index.BaseURL,
+		IndexEnabled: cfg.Index.Enabled,
+		InstallID:    installID,
+		TenantToken:  os.Getenv(config.TenantTokenEnv),
+	}); err != nil {
+		log.Fatal("Failed to configure the hub client: %v", err)
+	}
+	if !cfg.Index.Enabled {
+		log.Info("Install %s, support %s, upstreams contacted directly", installID, hub.SupportBase())
+	} else {
+		log.Info("Install %s, support %s, upstreams through %s", installID, hub.SupportBase(), hub.IndexBase())
+	}
+
+	// Open SQLite store and run migrations
 	store, err := storage.NewSQLiteStore(cfg)
 	if err != nil {
 		log.Fatal("Failed to initialize storage: %v", err)
@@ -69,25 +102,25 @@ func main() {
 
 	ctx := context.Background()
 
-	// Initialize Docker client with configuration
 	dockerClient, err := docker.NewClient(cfg.Docker.Host, log, docker.ClientConfig{
-		APIVersion:  cfg.Docker.Version,
-		NetworkName: cfg.Docker.NetworkName,
-		RegistryURL: cfg.Docker.RegistryURL,
-		DNS:         cfg.Docker.DNS,
-		Labels:      cfg.Docker.Labels,
+		APIVersion:   cfg.Docker.Version,
+		NetworkName:  cfg.Docker.NetworkName,
+		RuntimeImage: cfg.Docker.RuntimeImage,
+		DataDir:      cfg.Storage.DataDir,
+		DNS:          cfg.Docker.DNS,
+		Labels:       cfg.Docker.Labels,
+		LogDriver:    cfg.Docker.LogDriver,
 	})
 	if err != nil {
 		log.Fatal("Failed to initialize Docker client: %v", err)
 	}
 	defer dockerClient.Close()
 
-	// Ensure Docker network exists
 	if err := dockerClient.EnsureNetwork(); err != nil {
 		log.Error("Failed to ensure Docker network: %v", err)
 	}
 
-	// Clean up orphaned containers on startup
+	// Remove untracked Docker containers on startup
 	log.Info("Checking for orphaned containers...")
 	servers, err := store.ListServers(ctx)
 	if err != nil {
@@ -98,127 +131,154 @@ func main() {
 		log.Error("Failed to list modules for cleanup: %v", err)
 	}
 
-	// Build map of tracked container IDs
 	trackedIDs := make(map[string]bool)
 	for _, server := range servers {
-		if server.ContainerID != "" {
-			trackedIDs[server.ContainerID] = true
+		if server.ContainerId != "" {
+			trackedIDs[server.ContainerId] = true
 		}
 	}
 	for _, module := range modules {
-		if module.ContainerID != "" {
-			trackedIDs[module.ContainerID] = true
+		if module.ContainerId != "" {
+			trackedIDs[module.ContainerId] = true
 		}
 	}
 
-	// Clean up orphaned containers
 	if err := dockerClient.CleanupOrphanedContainers(ctx, trackedIDs, log); err != nil {
 		log.Error("Failed to cleanup orphaned containers: %v", err)
 	}
 
-	// Load proxy configuration from database
 	proxyConfig, isNew, err := store.GetProxyConfig(ctx)
 	if err != nil {
 		log.Warn("Failed to load proxy config from database, using file config: %v", err)
 	} else {
 		if isNew {
 			proxyConfig.Enabled = cfg.Proxy.Enabled
-			proxyConfig.BaseURL = cfg.Proxy.BaseURL
+		} else {
+			cfg.Proxy.Enabled = proxyConfig.Enabled
+		}
+		// Seed base domain from config when unset in DB
+		seededBase := false
+		if base := proxy.NormalizeHostname(cfg.Proxy.BaseURL); base != "" && proxyConfig.BaseUrl == "" {
+			if proxy.ValidHostname(base) {
+				proxyConfig.BaseUrl = base
+				seededBase = true
+			} else {
+				log.Warn("Ignoring invalid proxy.base_url %q", cfg.Proxy.BaseURL)
+			}
+		}
+		if isNew || seededBase {
 			err = store.SaveProxyConfig(ctx, proxyConfig)
 			if err != nil {
 				log.Error("Failed to set proxy configs from startup configuration values: %v", err)
 			}
-		} else {
-			cfg.Proxy.Enabled = proxyConfig.Enabled
-			cfg.Proxy.BaseURL = proxyConfig.BaseURL
 		}
 
-		// Load listeners and build ports array
-		listeners, err := store.GetProxyListeners(ctx)
-		if err == nil && len(listeners) > 0 {
-			listenPorts := make([]int, 0, len(listeners))
-			for _, l := range listeners {
-				if l.Enabled {
-					listenPorts = append(listenPorts, l.Port)
-				}
-			}
-			if len(listenPorts) > 0 {
-				cfg.Proxy.ListenPorts = listenPorts
-				cfg.Proxy.ListenPort = listenPorts[0]
-			}
-		}
-
-		log.Info("Loaded proxy configuration from database: enabled=%v, base_url=%v, listeners=%d",
-			cfg.Proxy.Enabled, cfg.Proxy.BaseURL, len(cfg.Proxy.ListenPorts))
+		log.Info("Loaded proxy configuration from database: enabled=%v, hostnames=%v",
+			cfg.Proxy.Enabled, proxyConfig.Hostnames)
 	}
 
-	// Initialize proxy manager
-	proxyManager := proxy.NewManager(store, cfg, log)
+	proxyManager, err := proxy.NewManager(store, dockerClient, cfg, log)
+	if err != nil {
+		log.Fatal("Failed to create proxy manager: %v", err)
+	}
 
-	// Start proxy if enabled
+	// Resolve host.hostname aliases via proxy manager
+	alias.SetHostnameSource(proxyManager.PanelHostname)
+
+	// Serve panel HTTP on loopback behind proxy listener
+	panelLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal("Failed to bind the panel backend: %v", err)
+	}
+	proxyManager.SetPanelBackend(panelLn.Addr().(*net.TCPAddr).Port)
+
+	// Start proxy manager and panel listener
 	if err := proxyManager.Start(); err != nil {
-		log.Error("Failed to start proxy manager: %v", err)
+		log.Fatal("Failed to start proxy manager: %v", err)
 	}
 	defer proxyManager.Stop()
 
-	// Initialize command sender
-	sender := command.NewSender(store, cfg, dockerClient)
-
-	// Initialize the central event bus
+	sender := command.NewSender(store, dockerClient, cfg)
 	eventBus := events.NewBus(log)
 
-	// Initialize metrics collector
-	metricsCollector := metrics.NewCollector(store, dockerClient, sender, cfg, eventBus, log)
+	// Records per-server lifecycle and action history
+	rec := metrics.NewRecorder(store, log)
 
-	// Initialize task scheduler
-	taskScheduler := scheduler.NewScheduler(store, dockerClient, sender, cfg, metricsCollector, log, scheduler.Config{
-		CheckInterval: time.Duration(cfg.Docker.SyncInterval) * time.Second, // Use same interval as container status monitor
+	// Collects panel-side server health metrics
+	metricsCollector := metrics.NewCollector(store, dockerClient, cfg, eventBus, log, metrics.DefaultConfig())
+	metricsCollector.SetRecorder(rec)
+	dockerClient.SetHealthChecker(metricsCollector)
+	metricsCollector.SetProxyTrafficSource(proxyManager.GetRouteStats)
+
+	// Receives agent telemetry and sends console commands
+	agentHub := metrics.NewHub(metricsCollector, eventBus, rec, log)
+	sender.SetAgent(agentHub)
+
+	// Manages server start, stop, and pause transitions
+	prov := provisioner.New(store, dockerClient, cfg, rec, log)
+	lifecycleManager := lifecycle.NewManager(store, dockerClient, prov, sender, proxyManager, eventBus, cfg, rec, log)
+	lifecycleManager.SetPlayerCounter(metricsCollector)
+
+	// Let proxy handle paused pings and wake-on-connect
+	proxyManager.SetServerGate(lifecycleManager)
+
+	taskScheduler := scheduler.NewScheduler(store, dockerClient, sender, lifecycleManager, cfg, metricsCollector, rec, log, scheduler.Config{
+		CheckInterval: time.Duration(cfg.Docker.SyncInterval) * time.Second, // Match container status monitor interval
 	})
 
-	// Start the scheduler
 	if err := taskScheduler.Start(); err != nil {
 		log.Error("Failed to start task scheduler: %v", err)
 	}
 	defer taskScheduler.Stop()
 
-	// Initialize builtin module templates
-	if err := module.InitBuiltinTemplates(store); err != nil {
-		log.Error("Failed to initialize builtin module templates: %v", err)
-	}
-
-	// Initialize module manager
+	// Module manager starts after RPC wires token minter
 	moduleManager := module.NewManager(store, dockerClient, sender, cfg, proxyManager, log)
-	if err := moduleManager.Start(); err != nil {
-		log.Error("Failed to start module manager: %v", err)
-	}
-	defer moduleManager.Stop()
 
-	// Register event consumers on the event bus - EVENT CONSUMERS REGISTER HERE...
+	// Subscribe managers to server lifecycle events
 	eventBus.Subscribe(moduleManager.HandleServerEvent)
 	eventBus.Subscribe(taskScheduler.HandleServerEvent)
+	eventBus.Subscribe(lifecycleManager.HandleServerEvent)
 
-	// Start the metrics collector now that consumers are subscribed
+	// Start metrics after all event consumers subscribe
 	if err := metricsCollector.Start(); err != nil {
 		log.Error("Failed to start metrics collector: %v", err)
 	}
 	defer metricsCollector.Stop()
 
-	// Initialize RPC server with full configuration
-	rpcServer := rpc.NewServer(store, dockerClient, sender, cfg, proxyManager, taskScheduler, metricsCollector, moduleManager, eventBus, log)
+	// Start autopause and autostop idle watcher
+	lifecycleManager.StartIdleWatcher()
+	defer lifecycleManager.StopIdleWatcher()
 
-	// Print recovery key
+	rpcServer, err := rpc.NewServer(store, dockerClient, sender, cfg, proxyManager, taskScheduler, lifecycleManager, metricsCollector, moduleManager, eventBus, agentHub, prov, rec, log)
+	if err != nil {
+		log.Fatal("Failed to initialize RPC server: %v", err)
+	}
+
+	// Start modules after RPC wires token minter
+	if err := moduleManager.Start(); err != nil {
+		log.Error("Failed to start module manager: %v", err)
+	}
+	defer moduleManager.Stop()
+
+	// Forward system and agent messages to server console
+	if streamer := rpcServer.LogStreamer(); streamer != nil {
+		prov.SetProgressSink(streamer.AddSystemEntry)
+		agentHub.SetConsoleSink(streamer.AddSystemEntry)
+		rec.SetConsoleSink(streamer.AddSystemEntry)
+	}
+
 	if key := rpcServer.RecoveryKey(); key != "" {
-		fmt.Fprintf(os.Stderr, "\n═══════════════════════════════════════════════════════════════════════\n")
+		fmt.Fprintf(os.Stderr, "\n=======================================================================\n")
 		fmt.Fprintf(os.Stderr, "RECOVERY KEY (use to reset panel access if locked out)\n")
 		fmt.Fprintf(os.Stderr, "%s\n", key)
-		fmt.Fprintf(os.Stderr, "═══════════════════════════════════════════════════════════════════════\n\n")
+		fmt.Fprintf(os.Stderr, "=======================================================================\n\n")
 		keyPath := filepath.Join(cfg.Storage.DataDir, "recovery.key")
 		if err := os.WriteFile(keyPath, []byte(key), 0600); err != nil {
 			log.Error("Failed to write recovery key file: %v", err)
 		}
 	}
 
-	// Auto-start servers that have auto_start enabled
+	// Auto-start enabled non-detached servers
 	log.Info("Checking for servers with auto-start enabled...")
 	autoStartServers, err := store.ListServers(ctx)
 	if err != nil {
@@ -230,65 +290,36 @@ func main() {
 			server := autoStartServers[i]
 			log.Info("Auto-starting server: %s", server.Name)
 			go func() {
-				// Wait a moment for everything to initialize
+				// Wait briefly for startup wiring to finish
 				time.Sleep(2 * time.Second)
 
-				// Get server config
-				_, err := store.GetServerConfig(ctx, server.ID)
-				if err != nil {
-					log.Error("Failed to get config for auto-start server %s: %v", server.Name, err)
-					return
-				}
-
-				status, err := dockerClient.GetContainerStatus(ctx, server.ContainerID)
-				if err != nil {
-					log.Error("Failed to find existing container for auto-start server %s: %v", server.Name, err)
-					return
-				}
-
-				if status == storage.StatusStopped {
-					// Start the container
-					if err := dockerClient.StartContainer(ctx, server.ContainerID); err != nil {
-						log.Error("Failed to start container for auto-start server %s: %v", server.Name, err)
+				// Reattach log stream if container is already running
+				if server.ContainerId != "" {
+					if status, err := dockerClient.GetContainerStatus(ctx, server.ContainerId); err == nil &&
+						(status == v1.ServerStatus_SERVER_STATUS_RUNNING || status == v1.ServerStatus_SERVER_STATUS_STARTING) {
+						if err := rpcServer.StartLogStreaming(server.Id, server.ContainerId); err != nil {
+							log.Error("Failed to start log streaming for running server %s: %v", server.Name, err)
+						}
+						if err := proxyManager.SyncServerRoutes(ctx, server); err != nil {
+							log.Error("Failed to update proxy routes for %s: %v", server.Name, err)
+						}
 						return
 					}
 				}
 
-				// Start log streaming for this container (whether it was just started or already running)
-				if status == storage.StatusRunning || status == storage.StatusStopped {
-					if err := rpcServer.StartLogStreaming(server.ContainerID); err != nil {
-						log.Error("Failed to start log streaming for auto-started server %s: %v", server.Name, err)
-					}
+				startCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+				defer cancel()
+				if err := lifecycleManager.Start(metrics.WithTrace(metrics.WithSource(startCtx, "autostart")), server.Id); err != nil {
+					log.Error("Failed to auto-start server %s: %v", server.Name, err)
+					return
 				}
-
-				// Update server status
-				server.Status = storage.StatusRunning
-				now := time.Now()
-				server.LastStarted = &now
-				if err := store.UpdateServer(ctx, server); err != nil {
-					log.Error("Failed to update auto-start server %s: %v", server.Name, err)
-				}
-
-				// Update proxy route if enabled
-				if server.ProxyHostname != "" {
-					if err := proxyManager.UpdateServerRoute(server); err != nil {
-						log.Error("Failed to update proxy route for auto-started server %s: %v", server.Name, err)
-					}
-				}
-
 				log.Info("Successfully auto-started server: %s", server.Name)
-
-				// Emit the server-start event
-				eventBus.Emit(ctx, events.Event{
-					Type:     v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_START,
-					ServerID: server.ID,
-				})
 			}()
 		}
 	}
 
-	// Clean expired sessions on startup, then periodically
-	if err := store.CleanExpiredSessions(ctx); err != nil {
+	// Clean expired sessions on startup and hourly
+	if err := store.CleanExpiredSessions(ctx, time.Now().UTC()); err != nil {
 		log.Error("Failed to clean expired sessions on startup: %v", err)
 	}
 	stopSessionCleanup := make(chan struct{})
@@ -298,7 +329,7 @@ func main() {
 		for {
 			select {
 			case <-ticker.C:
-				if err := store.CleanExpiredSessions(context.Background()); err != nil {
+				if err := store.CleanExpiredSessions(context.Background(), time.Now().UTC()); err != nil {
 					log.Error("Failed to clean expired sessions: %v", err)
 				}
 			case <-stopSessionCleanup:
@@ -307,7 +338,7 @@ func main() {
 		}
 	}()
 
-	// Start container status monitor
+	// Poll container and module status periodically
 	stopMonitor := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.Docker.SyncInterval) * time.Second)
@@ -316,29 +347,61 @@ func main() {
 		for {
 			select {
 			case <-ticker.C:
-				// Update status for all servers with containers
 				ctx := context.Background()
 				servers, err := store.ListServers(ctx)
 				if err != nil {
 					continue
 				}
 
+				// Batch listener syncs once per tick
+				needSync := false
 				for _, server := range servers {
-					if server.ContainerID != "" {
-						status, err := dockerClient.GetContainerStatus(ctx, server.ContainerID)
-						if err == nil && server.Status != status {
-							oldStatus := server.Status
-							server.Status = status
-							if err := store.UpdateServer(ctx, server); err != nil {
-								log.Error("Failed to update server status: %v", err)
-							}
-							// Update proxy route if status changed and server has proxy configured
-							if server.ProxyHostname != "" && oldStatus != status {
-								if err := proxyManager.UpdateServerRoute(server); err != nil {
-									log.Error("Failed to update proxy route for %s: %v", server.Name, err)
-								}
-							}
+					if server.ContainerId == "" {
+						continue
+					}
+					status, err := dockerClient.GetContainerStatus(ctx, server.ContainerId)
+					if err != nil || server.Status == status {
+						continue
+					}
+					server.Status = status
+					if err := store.UpdateServerFields(ctx, server.Id, map[string]any{"status": status}); err != nil {
+						log.Error("Failed to update server status: %v", err)
+					}
+					// Refresh proxy route when status changes
+					if len(server.ProxyHostnames) > 0 {
+						if err := proxyManager.UpdateServerRoute(server); err != nil {
+							log.Error("Failed to update proxy route for %s: %v", server.Name, err)
 						}
+					}
+					if proxy.HasProxyPorts(server.AdditionalPorts) {
+						needSync = true
+					}
+				}
+
+				// Sync routes if a module changes status
+				modules, err := store.ListModules(ctx)
+				if err == nil {
+					for _, mod := range modules {
+						if mod.ContainerId == "" {
+							continue
+						}
+						status, serr := moduleManager.StatusForModule(ctx, mod)
+						if serr != nil || mod.Status == status {
+							continue
+						}
+						mod.Status = status
+						if err := store.UpdateModule(ctx, mod); err != nil {
+							log.Error("Failed to update module status: %v", err)
+						}
+						if proxy.HasProxyPorts(mod.Ports) {
+							needSync = true
+						}
+					}
+				}
+
+				if needSync {
+					if err := proxyManager.SyncListeners(ctx); err != nil {
+						log.Error("Failed to sync proxy routes: %v", err)
 					}
 				}
 			case <-stopMonitor:
@@ -347,52 +410,82 @@ func main() {
 		}
 	}()
 
-	// Setup HTTP server
+	// Omit body timeouts for long-lived agent streams
 	srv := &http.Server{
-		Addr:         fmt.Sprintf("%s:%s", cfg.Server.Host, cfg.Server.Port),
-		Handler:      rpcServer.Handler(),
-		ReadTimeout:  time.Duration(cfg.Server.ReadTimeout) * time.Second,
-		WriteTimeout: time.Duration(cfg.Server.WriteTimeout) * time.Second,
-		IdleTimeout:  time.Duration(cfg.Server.IdleTimeout) * time.Second,
+		Handler:           rpcServer.Handler(),
+		ReadHeaderTimeout: time.Duration(cfg.Server.ReadHeaderTimeout) * time.Second,
+		IdleTimeout:       time.Duration(cfg.Server.IdleTimeout) * time.Second,
 	}
 
-	// Start server in goroutine
+	// Serve HTTP behind proxy panel listener
 	go func() {
 		log.Info("Starting DiscoPanel on %s:%s", cfg.Server.Host, cfg.Server.Port)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(panelLn); err != nil && err != http.ErrServerClosed {
 			log.Fatal("Failed to start server: %v", err)
 		}
 	}()
 
-	// Wait for interrupt signal
+	// Start diagnostics once HTTP server is listening
+	rpcServer.Diagnostics().Start()
+	defer rpcServer.Diagnostics().Stop()
+
+	// Stop background OIDC discovery on shutdown
+	defer rpcServer.OIDC().Stop()
+
+	// Start telemetry loop with one-minute initial delay
+	heartbeat := rpcServer.Telemetry()
+	heartbeat.Start()
+	switch {
+	case heartbeat.ConfigDisabled():
+		log.Info("Telemetry disabled by configuration, release checks use GitHub")
+	case !heartbeat.Enabled():
+		log.Info("Telemetry turned off in settings, release checks use GitHub")
+	}
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
 
 	log.Info("Shutting down server...")
 	close(stopSessionCleanup)
+	close(stopMonitor)
+	heartbeat.Stop()
 
-	// Graceful shutdown with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Shutdown timeout exceeds 60s world save window
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	// Stop managed containers if auto-stop is enabled
+	// Stop managed servers in parallel
 	log.Info("Checking for managed containers...")
 	managedServers, lsErr := store.ListServers(ctx)
 	if lsErr != nil {
 		log.Error("Unable to list managed containers prior to shutdown: %v", lsErr)
 	}
 
+	var stopWG sync.WaitGroup
 	for _, server := range managedServers {
 		if server.Detached {
 			log.Info("Skipping shutdown of detached server: %s", server.Name)
-		} else if server.Status == storage.StatusRunning {
-			log.Info("Stopping managed container for server: %s", server.Name)
-			if _, err := dockerClient.StopContainer(ctx, server.ContainerID); err != nil {
-				log.Error("Failed to stop container %s: %v", server.ContainerID, err)
-			}
+			continue
 		}
+		// Stop live containers even if DB status drifted
+		if server.ContainerId == "" {
+			continue
+		}
+		switch server.Status {
+		case v1.ServerStatus_SERVER_STATUS_STOPPED, v1.ServerStatus_SERVER_STATUS_ERROR:
+			continue
+		}
+		stopWG.Go(func() {
+			log.Info("Stopping managed server: %s", server.Name)
+			stopCtx, stopCancel := context.WithTimeout(metrics.WithTrace(metrics.WithSource(ctx, "system")), 90*time.Second)
+			defer stopCancel()
+			if err := lifecycleManager.Stop(stopCtx, server.Id); err != nil {
+				log.Error("Failed to stop server %s: %v", server.Name, err)
+			}
+		})
 	}
+	stopWG.Wait()
 
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("Server forced to shutdown: %v", err)

@@ -7,15 +7,15 @@ import {
 } from '@connectrpc/connect';
 import { createConnectTransport } from '@connectrpc/connect-web';
 import { authStore } from '$lib/stores/auth';
-import { toast } from 'svelte-sonner';
+import { notify } from '$lib/stores/activity.svelte';
 import { loadingStore } from '$lib/stores/loading.svelte';
+import { networkStore } from '$lib/stores/network';
+import { isStandalonePwa } from '$lib/pwa';
 
-// Rpc state
 let loggingOut = false;
 
-// SERVICES
 import { AuthService } from '$lib/proto/discopanel/v1/auth_pb';
-import { ConfigService } from '$lib/proto/discopanel/v1/config_pb';
+import { PropertiesService } from '$lib/proto/discopanel/v1/properties_pb';
 import { FileService } from '$lib/proto/discopanel/v1/file_pb';
 import { MinecraftService } from '$lib/proto/discopanel/v1/minecraft_pb';
 import { ModService } from '$lib/proto/discopanel/v1/mod_pb';
@@ -29,26 +29,39 @@ import { UserService } from '$lib/proto/discopanel/v1/user_pb';
 import { RoleService } from '$lib/proto/discopanel/v1/role_pb';
 import { ModuleService } from '$lib/proto/discopanel/v1/module_pb';
 
-// Header to mark requests as silent / no loader
+// Extracts the raw backend error message
+export function rpcErrorMessage(error: unknown, fallback: string): string {
+	if (error instanceof ConnectError) return error.rawMessage || fallback;
+	return error instanceof Error ? error.message : fallback;
+}
+
+// Marks requests to skip the loading indicator
 const SILENT_HEADER = 'X-Silent-Request';
 
 export const silentCallOptions = { headers: new Headers({ [SILENT_HEADER]: 'true' }) };
 
-// Login auth interception
+// Transport error codes indicating an unreachable server
+const TRANSPORT_CODES = new Set([Code.Unavailable, Code.DeadlineExceeded]);
+
+function isTransportFailure(error: unknown): boolean {
+	// Ignore caller-aborted requests
+	if (error instanceof DOMException && error.name === 'AbortError') return false;
+	if (error instanceof ConnectError) return TRANSPORT_CODES.has(error.code);
+
+	// Network failures throw TypeError in fetch
+	return error instanceof TypeError;
+}
+
 const authInterceptor: Interceptor = (next) => async (req) => {
-	// Auth headers
 	const authHeaders = authStore.getHeaders();
 	Object.entries(authHeaders).forEach(([key, value]) => {
 		req.header.set(key, value as string);
 	});
 
-	// Check for silence
 	const isSilent = req.header.get(SILENT_HEADER) === 'true';
 
-	// Operation ID for loading tracking
 	const operationId = `rpc-${req.service.typeName}-${req.method.name}-${Date.now()}`;
 
-	// Show loading indicator
 	const showLoading = !isSilent && !req.method.name.toLowerCase().includes('status');
 	if (showLoading) {
 		loadingStore.start(operationId);
@@ -56,11 +69,12 @@ const authInterceptor: Interceptor = (next) => async (req) => {
 
 	try {
 		const res = await next(req);
+		if (isStandalonePwa()) networkStore.reportSuccess();
 		return res;
 	} catch (error) {
 		const onLoginPage = typeof window !== 'undefined' && window.location.pathname === '/login';
 
-		// Log out on expired/invalid session
+		// Log out on expired or invalid session
 		if (error instanceof ConnectError && error.code === Code.Unauthenticated) {
 			if (!onLoginPage && !loggingOut) {
 				loggingOut = true;
@@ -68,13 +82,19 @@ const authInterceptor: Interceptor = (next) => async (req) => {
 					loggingOut = false;
 				});
 			}
-			// Never toast auth errors — the auto-logout redirect handles them
+			// Skip notifying auth errors since logout redirects
 			throw error;
 		}
 
-		if (!isSilent && !onLoginPage) {
+		const standalone = isStandalonePwa();
+		if (standalone && isTransportFailure(error)) {
+			networkStore.reportFailure();
+		}
+
+		// Skip error notifications while offline overlay is visible
+		if (!isSilent && !onLoginPage && (!standalone || networkStore.isOnline())) {
 			const message = error instanceof Error ? error.message : 'An error occurred';
-			toast.error(message);
+			notify.error(message);
 		}
 		throw error;
 	} finally {
@@ -84,16 +104,14 @@ const authInterceptor: Interceptor = (next) => async (req) => {
 	}
 };
 
-// Transport w/ auth
 const transport = createConnectTransport({
 	baseUrl: '',
 	interceptors: [authInterceptor]
 });
 
-// Clients for each service
 export class RpcClient {
 	public readonly auth: Client<typeof AuthService>;
-	public readonly config: Client<typeof ConfigService>;
+	public readonly properties: Client<typeof PropertiesService>;
 	public readonly file: Client<typeof FileService>;
 	public readonly minecraft: Client<typeof MinecraftService>;
 	public readonly mod: Client<typeof ModService>;
@@ -109,7 +127,7 @@ export class RpcClient {
 
 	constructor() {
 		this.auth = createClient(AuthService, transport);
-		this.config = createClient(ConfigService, transport);
+		this.properties = createClient(PropertiesService, transport);
 		this.file = createClient(FileService, transport);
 		this.minecraft = createClient(MinecraftService, transport);
 		this.mod = createClient(ModService, transport);
@@ -125,5 +143,4 @@ export class RpcClient {
 	}
 }
 
-// singleton
 export const rpcClient = new RpcClient();

@@ -1,8 +1,12 @@
 services:
   discopanel:
-    image: nickheyer/discopanel:latest
+    image: ghcr.io/discohaus/discopanel:latest
     container_name: discopanel
     restart: unless-stopped
+
+    # SELinux hosts (Fedora/RHEL/CentOS/Rocky): uncomment so the panel can use the Docker socket
+    # security_opt:
+    #   - label=disable
 
     # Option 1 (RECOMENDED FOR SIMPLICITY): Use host network mode
     network_mode: host
@@ -13,7 +17,7 @@ services:
     #       (discopanel-network) at startup so it can reach the minecraft server containers it creates.
     #
     # NOTE: Only specify minecraft server ports (25565 ... etc) for proxied minecraft servers using a hostname. 
-    #       Discopanel will automatically expose ports needed on the managed minecraft server instances. In other
+    #       DiscoPanel will automatically expose ports needed on the managed minecraft server instances. In other
     #       words, only the discopanel web port is needed + proxy port(s).
     # ports:
     #   - "8080:8080"         # DiscoPanel web interface
@@ -23,7 +27,9 @@ services:
 
     volumes:
       # Docker socket for managing containers
-      # NOTE FOR FEDORA/RHEL/CENTOS/ETC.: SE Linux requires :z to be added as a suffix to volume mounts. EX: - /var/run/docker.sock:/var/run/docker.sock:z
+      # NOTE FOR FEDORA/RHEL/CENTOS/ROCKY (SELinux enforcing): add :z to the data volume mounts below,
+      # and uncomment `security_opt` at the top of this service. Relabelling the socket with :z is not enough,
+      # SELinux still blocks the container from talking to the daemon ("permission denied").
       - /var/run/docker.sock:/var/run/docker.sock
   
       # IMPORTANT: This is where your server(s) data will be stored on the host.
@@ -45,7 +51,7 @@ services:
       - DISCOPANEL_HOST_DATA_PATH=/opt/discopanel/data
       - TZ=UTC
 
-      # ── Authentication ──────────────────────────
+      # -- Authentication --------------------------
       # Local auth (username/password) is on by default.
       # You create your first admin account on first login.
       #

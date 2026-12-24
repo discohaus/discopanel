@@ -2,6 +2,7 @@ package logger
 
 import (
 	"fmt"
+	"github.com/discohaus/discopanel/pkg/config"
 	"io"
 	"log"
 	"os"
@@ -19,15 +20,7 @@ type Logger struct {
 	maxBuffer  int
 }
 
-type Config struct {
-	Enabled    bool
-	FilePath   string
-	MaxSize    int
-	MaxBackups int
-	MaxAge     int
-	Compress   bool
-}
-
+// Creates a stdout-only logger
 func New() *Logger {
 	return &Logger{
 		Logger:    log.New(os.Stdout, "", 0),
@@ -36,7 +29,7 @@ func New() *Logger {
 	}
 }
 
-func NewWithConfig(cfg *Config) *Logger {
+func NewWithConfig(cfg *config.LoggingConfig) *Logger {
 	writers := []io.Writer{os.Stdout}
 
 	var fileLogger *lumberjack.Logger
@@ -66,11 +59,10 @@ func (l *Logger) log(level, format string, args ...any) {
 	message := fmt.Sprintf(format, args...)
 	logLine := fmt.Sprintf("[%s] %s: %s", timestamp, level, message)
 
-	// Store in buffer for support bundle generation
+	// Keep recent log lines for support bundles
 	l.mu.Lock()
 	l.buffer = append(l.buffer, logLine)
 	if len(l.buffer) > l.maxBuffer {
-		// Keep only the last maxBuffer entries
 		l.buffer = l.buffer[len(l.buffer)-l.maxBuffer:]
 	}
 	l.mu.Unlock()
@@ -103,13 +95,11 @@ func (l *Logger) GetRecentLogs() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Copy buffer
 	logs := make([]string, len(l.buffer))
 	copy(logs, l.buffer)
 	return logs
 }
 
-// Close file logger
 func (l *Logger) Close() error {
 	if l.fileLogger != nil {
 		return l.fileLogger.Close()
@@ -117,7 +107,6 @@ func (l *Logger) Close() error {
 	return nil
 }
 
-// Get current log file path
 func (l *Logger) GetLogFilePath() string {
 	if l.fileLogger != nil {
 		return l.fileLogger.Filename

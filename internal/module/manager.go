@@ -2,20 +2,30 @@ package module
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
-	"github.com/nickheyer/discopanel/internal/command"
-	"github.com/nickheyer/discopanel/internal/config"
-	storage "github.com/nickheyer/discopanel/internal/db"
-	"github.com/nickheyer/discopanel/internal/docker"
-	"github.com/nickheyer/discopanel/internal/proxy"
-	"github.com/nickheyer/discopanel/pkg/logger"
+	"github.com/discohaus/discopanel/internal/alias"
+	"github.com/discohaus/discopanel/internal/command"
+	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/docker"
+	"github.com/discohaus/discopanel/internal/proxy"
+	"github.com/discohaus/discopanel/pkg/config"
+	"github.com/discohaus/discopanel/pkg/logger"
+	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Manager handles the lifecycle of modules
+// Handles the lifecycle of modules
 type Manager struct {
 	store        *storage.Store
 	docker       *docker.Client
@@ -24,11 +34,17 @@ type Manager struct {
 	proxyManager *proxy.Manager
 	logger       *logger.Logger
 	logStreamer  *logger.LogStreamer
+	tokenMinter  TokenMinter
 	mu           sync.Mutex
 	running      bool
 }
 
-// NewManager creates a new module manager
+// Mints scoped API tokens for module containers
+type TokenMinter interface {
+	GenerateModuleToken(ctx context.Context, userID, moduleName, moduleID, role string) (string, *v1.ApiToken, error)
+}
+
+// Creates a new module manager
 func NewManager(store *storage.Store, docker *docker.Client, sender *command.Sender, cfg *config.Config, proxyManager *proxy.Manager, log *logger.Logger) *Manager {
 	return &Manager{
 		store:        store,
@@ -40,12 +56,17 @@ func NewManager(store *storage.Store, docker *docker.Client, sender *command.Sen
 	}
 }
 
-// SetLogStreamer sets the log streamer for module containers
+// Sets the module token minter
+func (m *Manager) SetTokenMinter(minter TokenMinter) {
+	m.tokenMinter = minter
+}
+
+// Sets log streamer for module containers
 func (m *Manager) SetLogStreamer(streamer *logger.LogStreamer) {
 	m.logStreamer = streamer
 }
 
-// Start initializes the module manager
+// Starts module manager and seeds built-in templates
 func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -59,17 +80,76 @@ func (m *Manager) Start() error {
 		return nil
 	}
 
-	// Initialize built-in templates
 	if err := InitBuiltinTemplates(m.store); err != nil {
 		m.logger.Error("Failed to initialize built-in module templates: %v", err)
 	}
 
 	m.running = true
 	m.logger.Info("Module manager started")
+
+	// Seed and start panel-level global modules
+	go m.seedGlobalModules()
 	return nil
 }
 
-// Stop gracefully stops all managed modules
+// Seeds all built-in global module instances
+func (m *Manager) seedGlobalModules() {
+	if m.config.Module.DoctorEnabled {
+		m.seedGlobalModule(doctorInstance(m.config))
+	}
+	m.seedGlobalModule(botInstance())
+}
+
+// Creates a global module if missing and starts it
+func (m *Manager) seedGlobalModule(seed *v1.Module) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	modules, err := m.store.ListModules(ctx)
+	if err != nil {
+		m.logger.Error("%s seed: failed to list modules: %v", seed.Name, err)
+		return
+	}
+	var module *v1.Module
+	for _, mod := range modules {
+		if mod.TemplateId == seed.TemplateId {
+			module = mod
+			break
+		}
+	}
+
+	if module == nil {
+		// Reassign default port if it is already taken
+		if m.proxyManager != nil && len(seed.Ports) > 0 {
+			owner := proxy.NetOwner{Kind: proxy.OwnerModule, ID: seed.Id}
+			probe := &v1.Module{Id: owner.ID, Ports: seed.Ports}
+			if err := m.proxyManager.ValidateNetwork(ctx, owner, m.proxyManager.ModuleNetRequests(ctx, probe, nil)); err != nil {
+				free, ferr := m.AllocateModulePortExcluding(ctx, seed.Ports[0].Protocol, nil)
+				if ferr != nil {
+					m.logger.Error("%s seed: no free port: %v", seed.Name, ferr)
+					return
+				}
+				seed.Ports[0].HostPort = int32(free)
+			}
+		}
+		if err := m.store.CreateModule(ctx, seed); err != nil {
+			m.logger.Error("%s seed: failed to create module: %v", seed.Name, err)
+			return
+		}
+		m.logger.Info("Seeded the global %s module", seed.Name)
+		module = seed
+	}
+
+	// Respect user disabling auto-start for this module
+	if !module.AutoStart {
+		return
+	}
+	if err := m.StartModule(ctx, module.Id); err != nil {
+		m.logger.Error("%s seed: failed to start module: %v", seed.Name, err)
+	}
+}
+
+// Gracefully stops all managed modules
 func (m *Manager) Stop() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -89,9 +169,9 @@ func (m *Manager) Stop() error {
 				continue
 			}
 
-			if module.Status == storage.ModuleStatusRunning {
+			if module.Status == v1.ModuleStatus_MODULE_STATUS_RUNNING {
 				m.logger.Info("Stopping module: %s", module.Name)
-				if err := m.StopModule(ctx, module.ID); err != nil {
+				if err := m.StopModule(ctx, module.Id); err != nil {
 					m.logger.Error("Failed to stop module %s: %v", module.Name, err)
 				}
 			}
@@ -103,54 +183,62 @@ func (m *Manager) Stop() error {
 	return nil
 }
 
-// CreateAndStartModule creates a container and optionally starts the module
+// Creates a container and optionally starts the module
 func (m *Manager) CreateAndStartModule(ctx context.Context, moduleID string, startImmediately bool) error {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
 		return fmt.Errorf("failed to get module: %w", err)
 	}
 
-	template, err := m.store.GetModuleTemplate(ctx, module.TemplateID)
+	template, err := m.store.GetModuleTemplate(ctx, module.TemplateId)
 	if err != nil {
 		return fmt.Errorf("failed to get module template: %w", err)
 	}
 
-	server, err := m.store.GetServer(ctx, module.ServerID)
-	if err != nil {
-		return fmt.Errorf("failed to get server: %w", err)
+	// Global modules have no parent server
+	var server *v1.Server
+	if module.ServerId != "" {
+		server, err = m.loadServer(ctx, module.ServerId)
+		if err != nil {
+			return fmt.Errorf("failed to get server: %w", err)
+		}
 	}
 
-	// Update status to creating
-	module.Status = storage.ModuleStatusCreating
+	// Mint a fresh API token for container env
+	if m.tokenMinter == nil {
+		return fmt.Errorf("module %s requires an api token but minter is not ready", module.Name)
+	}
+	if module.TokenId != "" {
+		if err := m.store.DeleteApiToken(ctx, module.TokenId); err != nil {
+			m.logger.Warn("Failed to delete stale module token: %v", err)
+		}
+	}
+	plaintext, token, err := m.tokenMinter.GenerateModuleToken(ctx, module.CreatedByUserId, module.Name, module.Id, moduleTokenRole(template))
+	if err != nil {
+		return fmt.Errorf("failed to mint module token: %w", err)
+	}
+	module.TokenId = token.Id
+	module.TokenPlaintext = plaintext
+
+	module.Status = v1.ModuleStatus_MODULE_STATUS_CREATING
 	if err := m.store.UpdateModule(ctx, module); err != nil {
 		return fmt.Errorf("failed to update module status: %w", err)
 	}
 
-	// Fetch server config for alias resolution
-	serverConfig, _ := m.store.GetServerConfig(ctx, server.ID)
-
-	// Fetch sibling modules for inter-module alias resolution
-	siblingModules := make(map[string]*storage.Module)
-	serverModules, err := m.store.ListServerModules(ctx, module.ServerID)
-	if err == nil {
-		for _, sibling := range serverModules {
-			if sibling.ID != module.ID {
-				siblingModules[sibling.Name] = sibling
-			}
-		}
+	var serverConfig *v1.ServerProperties
+	if server != nil {
+		serverConfig, _ = m.store.GetServerProperties(ctx, server.Id)
 	}
 
-	// Create the container
-	containerID, err := m.docker.CreateModuleContainer(ctx, module, template, server, serverConfig, m.config, siblingModules)
+	containerID, err := m.docker.CreateModuleContainer(ctx, module, template, server, serverConfig, m.config, m.siblingModules(ctx, module))
 	if err != nil {
-		module.Status = storage.ModuleStatusError
+		module.Status = v1.ModuleStatus_MODULE_STATUS_ERROR
 		m.store.UpdateModule(ctx, module)
 		return fmt.Errorf("failed to create module container: %w", err)
 	}
 
-	// Update module with container ID
-	module.ContainerID = containerID
-	module.Status = storage.ModuleStatusStopped
+	module.ContainerId = containerID
+	module.Status = v1.ModuleStatus_MODULE_STATUS_STOPPED
 	if err := m.store.UpdateModule(ctx, module); err != nil {
 		return fmt.Errorf("failed to update module with container ID: %w", err)
 	}
@@ -164,83 +252,239 @@ func (m *Manager) CreateAndStartModule(ctx context.Context, moduleID string, sta
 	return nil
 }
 
-// StartModule starts an existing module container
+// Returns token role from template metadata or default
+func moduleTokenRole(template *v1.ModuleTemplate) string {
+	if role := template.Metadata["module_role"]; role != "" {
+		return role
+	}
+	return "module"
+}
+
+// Reports whether module is missing a valid API token
+func (m *Manager) moduleTokenMissing(ctx context.Context, module *v1.Module) bool {
+	if m.tokenMinter == nil {
+		return false
+	}
+	if module.TokenId == "" {
+		return true
+	}
+	_, err := m.store.GetApiToken(ctx, module.TokenId)
+	return err != nil
+}
+
+// Recreates all live module containers with fresh API tokens
+func (m *Manager) ReissueTokens(ctx context.Context) error {
+	modules, err := m.store.ListModules(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list modules: %w", err)
+	}
+	var errs []error
+	for _, module := range modules {
+		if module.ContainerId == "" {
+			continue
+		}
+		// Missing containers will mint a token on next start
+		if _, err := m.docker.GetContainerStatus(ctx, module.ContainerId); err != nil {
+			m.logger.Info("Module %s has no container to rebuild, token mints on next start", module.Name)
+			continue
+		}
+		if err := m.RecreateModule(ctx, module.Id); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", module.Name, err))
+			continue
+		}
+		m.logger.Info("Reissued token to module %s", module.Name)
+	}
+	return errors.Join(errs...)
+}
+
+// Loads server record with computed proxy ports
+func (m *Manager) loadServer(ctx context.Context, serverID string) (*v1.Server, error) {
+	server, err := m.store.GetServer(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.store.HydrateProxyPorts(ctx, server); err != nil {
+		return nil, err
+	}
+	return server, nil
+}
+
+// Maps sibling modules by name for alias resolution
+func (m *Manager) siblingModules(ctx context.Context, module *v1.Module) map[string]*v1.Module {
+	siblings := make(map[string]*v1.Module)
+	serverModules, err := m.store.ListServerModules(ctx, module.ServerId)
+	if err == nil {
+		for _, sibling := range serverModules {
+			if sibling.Id != module.Id {
+				siblings[sibling.Name] = sibling
+			}
+		}
+	}
+	return siblings
+}
+
+// Returns an error if deny-severity config checks fail
+func (m *Manager) GateModuleConfig(ctx context.Context, module *v1.Module, template *v1.ModuleTemplate) error {
+	if len(template.ConfigFields) == 0 {
+		return nil
+	}
+	aliasCtx := alias.NewContext()
+	aliasCtx.Config = m.config
+	aliasCtx.Module = module
+	if module.ServerId != "" {
+		if server, err := m.loadServer(ctx, module.ServerId); err == nil {
+			aliasCtx.Server = server
+			if props, err := m.store.GetServerProperties(ctx, module.ServerId); err == nil {
+				aliasCtx.ServerProperties = props
+			}
+		}
+	}
+	aliasCtx.Modules = m.siblingModules(ctx, module)
+	return DenyError(ValidateConfigFields(template.ConfigFields, module.EnvOverrides, aliasCtx))
+}
+
+// Reports whether container config hash differs from current settings
+func (m *Manager) NeedsRecreate(ctx context.Context, moduleID string) (bool, error) {
+	module, err := m.store.GetModule(ctx, moduleID)
+	if err != nil {
+		return false, err
+	}
+	if module.ContainerId == "" {
+		return false, nil
+	}
+	template, err := m.store.GetModuleTemplate(ctx, module.TemplateId)
+	if err != nil {
+		return false, err
+	}
+	var server *v1.Server
+	var serverConfig *v1.ServerProperties
+	if module.ServerId != "" {
+		server, err = m.loadServer(ctx, module.ServerId)
+		if err != nil {
+			return false, err
+		}
+		serverConfig, _ = m.store.GetServerProperties(ctx, module.ServerId)
+	}
+	current, err := m.docker.ModuleContainerConfigHash(ctx, module.ContainerId)
+	if err != nil {
+		return false, err
+	}
+	desired := m.docker.DesiredModuleConfigHash(module, template, server, serverConfig, m.config, m.siblingModules(ctx, module))
+	return current != desired, nil
+}
+
+// Validates module bind mounts using parent server context
+func (m *Manager) checkBinds(ctx context.Context, module *v1.Module) error {
+	var server *v1.Server
+	var serverConfig *v1.ServerProperties
+	if module.ServerId != "" {
+		loaded, err := m.loadServer(ctx, module.ServerId)
+		if err != nil {
+			return fmt.Errorf("failed to get server: %w", err)
+		}
+		server = loaded
+		serverConfig, _ = m.store.GetServerProperties(ctx, server.Id)
+	}
+	return m.docker.CheckModuleBinds(module, server, serverConfig, m.config, m.siblingModules(ctx, module))
+}
+
+// Starts an existing module container
 func (m *Manager) StartModule(ctx context.Context, moduleID string) error {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
 		return fmt.Errorf("failed to get module: %w", err)
 	}
 
-	if module.ContainerID == "" {
+	if module.ContainerId == "" {
 		return m.CreateAndStartModule(ctx, moduleID, true)
 	}
 
-	// Check if container still exists in Docker
-	_, err = m.docker.GetContainerStatus(ctx, module.ContainerID)
+	_, err = m.docker.GetContainerStatus(ctx, module.ContainerId)
 	if err != nil {
-		// Container doesn't exist, recreate it
 		m.logger.Info("Container for module %s no longer exists, recreating", module.Name)
-		module.ContainerID = ""
+		module.ContainerId = ""
 		if err := m.store.UpdateModule(ctx, module); err != nil {
 			return fmt.Errorf("failed to clear module container ID: %w", err)
 		}
 		return m.CreateAndStartModule(ctx, moduleID, true)
 	}
 
-	// Start dependencies first
+	// Recreate container if config hash drifted
+	stale, err := m.NeedsRecreate(ctx, moduleID)
+	if err != nil {
+		m.logger.Warn("Failed to check config drift for module %s: %v", module.Name, err)
+	}
+	if stale {
+		m.logger.Info("Container for module %s has stale config, recreating", module.Name)
+	}
+
+	// Recreate container if its API token is missing
+	if !stale && m.moduleTokenMissing(ctx, module) {
+		m.logger.Info("Container for module %s has no api token, recreating", module.Name)
+		stale = true
+	}
+	if stale {
+		if err := m.docker.RemoveContainer(ctx, module.ContainerId); err != nil {
+			m.logger.Error("Failed to remove stale module container: %v", err)
+		}
+		module.ContainerId = ""
+		if err := m.store.UpdateModule(ctx, module); err != nil {
+			return fmt.Errorf("failed to clear module container ID: %w", err)
+		}
+		return m.CreateAndStartModule(ctx, moduleID, true)
+	}
+
 	if err := m.startDependencies(ctx, module); err != nil {
 		return fmt.Errorf("failed to start dependencies: %w", err)
 	}
 
-	// Update status
-	module.Status = storage.ModuleStatusStarting
+	module.Status = v1.ModuleStatus_MODULE_STATUS_STARTING
 	if err := m.store.UpdateModule(ctx, module); err != nil {
 		return fmt.Errorf("failed to update module status: %w", err)
 	}
 
-	// Start the container
-	if err := m.docker.StartContainer(ctx, module.ContainerID); err != nil {
-		module.Status = storage.ModuleStatusError
+	// Revalidate bind mounts before starting reused container
+	if err := m.checkBinds(ctx, module); err != nil {
+		module.Status = v1.ModuleStatus_MODULE_STATUS_ERROR
+		m.store.UpdateModule(ctx, module)
+		return err
+	}
+
+	if err := m.docker.StartContainer(ctx, module.ContainerId); err != nil {
+		module.Status = v1.ModuleStatus_MODULE_STATUS_ERROR
 		m.store.UpdateModule(ctx, module)
 		return fmt.Errorf("failed to start module container: %w", err)
 	}
 
-	// Start log streaming
 	if m.logStreamer != nil {
-		if err := m.logStreamer.StartStreaming(module.ContainerID); err != nil {
+		if err := m.logStreamer.StartStreaming(module.Id, module.ContainerId); err != nil {
 			m.logger.Warn("Failed to start log streaming for module %s: %v", module.Name, err)
 		}
 	}
 
-	// Update status and timestamps
-	now := time.Now()
-	module.Status = storage.ModuleStatusRunning
-	module.LastStarted = &now
+	module.Status = v1.ModuleStatus_MODULE_STATUS_RUNNING
+	module.LastStarted = timestamppb.Now()
 	if err := m.store.UpdateModule(ctx, module); err != nil {
 		return fmt.Errorf("failed to update module status: %w", err)
 	}
 
-	// Update proxy route if enabled (handles primary and additional ports)
+	// Sync proxy routes for the started module
 	if m.proxyManager != nil {
-		server, err := m.store.GetServer(ctx, module.ServerID)
-		if err == nil && server.ProxyHostname != "" {
-			if err := m.proxyManager.AddModuleRoute(module, server); err != nil {
-				m.logger.Error("Failed to add proxy route for module %s: %v", module.Name, err)
-			}
+		if err := m.proxyManager.SyncListeners(ctx); err != nil {
+			m.logger.Error("Failed to sync routes after starting %s: %v", module.Name, err)
 		}
 	}
 
 	m.logger.Info("Started module: %s", module.Name)
 
-	// Run init command in background if configured
 	if module.InitCommand != "" {
-		go m.runInitCommand(module.ID)
+		go m.runInitCommand(module.Id)
 	}
 
 	return nil
 }
 
-// runInitCommand executes the module's init command after an optional delay
+// Executes the module's init command after an optional delay
 func (m *Manager) runInitCommand(moduleID string) {
 	ctx := context.Background()
 
@@ -255,33 +499,40 @@ func (m *Manager) runInitCommand(moduleID string) {
 		time.Sleep(time.Duration(module.InitCommandDelay) * time.Second)
 	}
 
-	// Verify container is still running
 	status, err := m.GetModuleStatus(ctx, moduleID)
-	if err != nil || status != storage.ModuleStatusRunning {
+	if err != nil || status != v1.ModuleStatus_MODULE_STATUS_RUNNING {
 		m.logger.Warn("Init command: module %s is no longer running, skipping", module.Name)
 		return
 	}
 
 	m.logger.Info("Init command: executing for module %s: %s", module.Name, module.InitCommand)
-	output, err := m.docker.Exec(ctx, module.ContainerID, []string{"sh", "-c", module.InitCommand})
+	stdout, stderr, err := m.docker.Exec(ctx, module.ContainerId, []string{"sh", "-c", module.InitCommand})
 	if err != nil {
 		m.logger.Error("Init command: failed for module %s: %v", module.Name, err)
 		return
 	}
-	if output != "" {
-		m.logger.Info("Init command: output for module %s: %s", module.Name, output)
+	if stdout != "" {
+		m.logger.Info("Init command: output for module %s: %s", module.Name, stdout)
+	}
+	if stderr != "" {
+		m.logger.Warn("Init command: stderr for module %s: %s", module.Name, stderr)
 	}
 
 	if module.RestartAfterInit {
 		m.logger.Info("Init command: restarting module %s after init", module.Name)
-		if err := m.docker.RestartContainer(ctx, module.ContainerID, 5*time.Second); err != nil {
+		// Revalidate bind mounts before restarting container
+		if err := m.checkBinds(ctx, module); err != nil {
+			m.logger.Error("Init command: not restarting module %s: %v", module.Name, err)
+			return
+		}
+		if err := m.docker.RestartContainer(ctx, module.ContainerId, 5*time.Second); err != nil {
 			m.logger.Error("Init command: failed to restart module %s: %v", module.Name, err)
 		}
 	}
 }
 
-// startDependencies starts and waits for module dependencies
-func (m *Manager) startDependencies(ctx context.Context, module *storage.Module) error {
+// Starts and waits for module dependencies
+func (m *Manager) startDependencies(ctx context.Context, module *v1.Module) error {
 	if len(module.Dependencies) == 0 {
 		return nil
 	}
@@ -296,12 +547,10 @@ func (m *Manager) startDependencies(ctx context.Context, module *storage.Module)
 			return fmt.Errorf("dependency module %s not found: %w", dep.ModuleId, err)
 		}
 
-		// Start dependency if not running
-		if depModule.Status != storage.ModuleStatusRunning {
+		if depModule.Status != v1.ModuleStatus_MODULE_STATUS_RUNNING {
 			m.logger.Info("Starting dependency %s for module %s", depModule.Name, module.Name)
 
-			// Create container if needed
-			if depModule.ContainerID == "" {
+			if depModule.ContainerId == "" {
 				if err := m.CreateAndStartModule(ctx, dep.ModuleId, true); err != nil {
 					return fmt.Errorf("failed to create and start dependency %s: %w", depModule.Name, err)
 				}
@@ -312,11 +561,10 @@ func (m *Manager) startDependencies(ctx context.Context, module *storage.Module)
 			}
 		}
 
-		// Wait for dependency to be healthy if configured
 		if dep.WaitForHealthy {
 			timeout := int(dep.TimeoutSeconds)
 			if timeout == 0 {
-				timeout = 60 // Default 60 seconds
+				timeout = 60
 			}
 			if err := m.waitForHealthy(ctx, dep.ModuleId, timeout); err != nil {
 				return fmt.Errorf("dependency %s not healthy: %w", depModule.Name, err)
@@ -327,35 +575,38 @@ func (m *Manager) startDependencies(ctx context.Context, module *storage.Module)
 	return nil
 }
 
-// waitForHealthy waits for a module to pass its health check
+// Waits for a module to pass its health check
 func (m *Manager) waitForHealthy(ctx context.Context, moduleID string, timeoutSeconds int) error {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
 		return err
 	}
 
-	template, err := m.store.GetModuleTemplate(ctx, module.TemplateID)
+	template, err := m.store.GetModuleTemplate(ctx, module.TemplateId)
 	if err != nil {
 		return err
 	}
 
-	// If no health check configured, just wait for container to be running
+	// Wait for container running when no health check configured
 	if template.HealthCheckPath == "" && template.HealthCheckPort == 0 {
 		m.logger.Debug("No health check configured for %s, checking container status", module.Name)
 		return m.waitForRunning(ctx, moduleID, timeoutSeconds)
 	}
-
-	// Perform HTTP health check
-	ticker := time.NewTicker(time.Duration(module.HealthCheckInterval) * time.Second)
-	if module.HealthCheckInterval == 0 {
-		ticker = time.NewTicker(5 * time.Second) // Default 5 second interval
+	if err := ValidateHTTPPath(template.HealthCheckPath); err != nil {
+		return fmt.Errorf("invalid health check path: %w", err)
 	}
+
+	interval := time.Duration(module.HealthCheckInterval) * time.Second
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	timeout := time.After(time.Duration(timeoutSeconds) * time.Second)
 	retries := module.HealthCheckRetries
 	if retries == 0 {
-		retries = 3 // Default 3 retries
+		retries = 3
 	}
 
 	failCount := 0
@@ -366,30 +617,32 @@ func (m *Manager) waitForHealthy(ctx context.Context, moduleID string, timeoutSe
 		case <-timeout:
 			return fmt.Errorf("health check timed out after %d seconds", timeoutSeconds)
 		case <-ticker.C:
-			// Get container IP
-			containerIP, err := m.docker.GetModuleContainerIP(ctx, module.ContainerID)
+			containerIP, err := m.docker.ContainerIP(ctx, module.ContainerId)
 			if err != nil {
 				failCount++
-				if failCount >= retries {
+				if failCount >= int(retries) {
 					return fmt.Errorf("failed to get container IP after %d retries", retries)
 				}
 				continue
 			}
 
-			// Perform health check
-			healthURL := fmt.Sprintf("http://%s:%d%s", containerIP, template.HealthCheckPort, template.HealthCheckPath)
-			if m.checkHealth(healthURL, module.HealthCheckTimeout) {
+			host := net.JoinHostPort(containerIP, strconv.Itoa(int(template.HealthCheckPort)))
+			healthURL := "http://" + host + template.HealthCheckPath
+			if m.checkHealth(healthURL, int(module.HealthCheckTimeout)) {
 				m.logger.Info("Module %s is healthy", module.Name)
 				return nil
 			}
 
 			failCount++
 			m.logger.Debug("Health check failed for %s (attempt %d/%d)", module.Name, failCount, retries)
+			if failCount >= int(retries) {
+				return fmt.Errorf("health check failed after %d attempts", retries)
+			}
 		}
 	}
 }
 
-// waitForRunning waits for a module container to be in running state
+// Waits for a module container to reach running state
 func (m *Manager) waitForRunning(ctx context.Context, moduleID string, timeoutSeconds int) error {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -407,24 +660,69 @@ func (m *Manager) waitForRunning(ctx context.Context, moduleID string, timeoutSe
 			if err != nil {
 				continue
 			}
-			if status == storage.ModuleStatusRunning {
+			if status == v1.ModuleStatus_MODULE_STATUS_RUNNING {
 				return nil
 			}
 		}
 	}
 }
 
-// checkHealth performs an HTTP health check
-func (m *Manager) checkHealth(url string, timeoutSeconds int) bool {
+// Validates a relative HTTP path for module probes
+func ValidateHTTPPath(p string) error {
+	if p == "" {
+		return nil
+	}
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return errors.New("path must start with a single slash")
+	}
+	for _, r := range p {
+		if r == '@' || r == '\\' || r == '#' || r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errors.New("path contains invalid characters")
+		}
+	}
+	pathPart, _, _ := strings.Cut(p, "?")
+	for _, seg := range strings.Split(pathPart, "/") {
+		if seg == ".." {
+			return errors.New("path cannot contain parent traversal segments")
+		}
+	}
+	unescaped, err := url.PathUnescape(pathPart)
+	if err != nil {
+		return errors.New("path contains invalid percent encoding")
+	}
+	if strings.ContainsAny(unescaped, "@\\\r\n") {
+		return errors.New("path contains invalid encoded characters")
+	}
+	for _, seg := range strings.Split(unescaped, "/") {
+		if seg == ".." {
+			return errors.New("path cannot contain parent traversal segments")
+		}
+	}
+	parsed, err := url.Parse("http://127.0.0.1:80" + p)
+	if err != nil || parsed.Scheme != "http" || parsed.Host != "127.0.0.1:80" || parsed.User != nil {
+		return errors.New("path failed URL validation")
+	}
+	return nil
+}
+
+// Performs an HTTP health check without following redirects
+func (m *Manager) checkHealth(rawURL string, timeoutSeconds int) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
 	if timeoutSeconds == 0 {
 		timeoutSeconds = 5
 	}
 
 	client := &http.Client{
 		Timeout: time.Duration(timeoutSeconds) * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
-	resp, err := client.Get(url)
+	resp, err := client.Get(rawURL)
 	if err != nil {
 		return false
 	}
@@ -433,55 +731,49 @@ func (m *Manager) checkHealth(url string, timeoutSeconds int) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 400
 }
 
-// StopModule stops a running module
+// Stops a running module
 func (m *Manager) StopModule(ctx context.Context, moduleID string) error {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
 		return fmt.Errorf("failed to get module: %w", err)
 	}
 
-	if module.ContainerID == "" {
+	if module.ContainerId == "" {
 		return fmt.Errorf("module has no container")
 	}
 
-	// Update status
-	module.Status = storage.ModuleStatusStopping
+	module.Status = v1.ModuleStatus_MODULE_STATUS_STOPPING
 	if err := m.store.UpdateModule(ctx, module); err != nil {
 		return fmt.Errorf("failed to update module status: %w", err)
 	}
 
-	// Remove proxy routes if any ports have proxy enabled
-	if m.proxyManager != nil {
-		hasProxyPort := false
-		for _, port := range module.Ports {
-			if port != nil && port.ProxyEnabled {
-				hasProxyPort = true
-				break
-			}
-		}
-		if hasProxyPort {
-			if err := m.proxyManager.RemoveModuleRoute(moduleID); err != nil {
-				m.logger.Error("Failed to remove proxy route for module %s: %v", module.Name, err)
-			}
-		}
-	}
-
-	// Stop the container
-	if _, err := m.docker.StopContainer(ctx, module.ContainerID); err != nil {
+	// Mark error if stop fails so status stays accurate
+	if _, err := m.docker.StopContainer(ctx, module.ContainerId, 30); err != nil {
 		m.logger.Error("Failed to stop module container: %v", err)
+		module.Status = v1.ModuleStatus_MODULE_STATUS_ERROR
+		if uerr := m.store.UpdateModule(ctx, module); uerr != nil {
+			m.logger.Error("Failed to update module status: %v", uerr)
+		}
+		return fmt.Errorf("failed to stop module container: %w", err)
 	}
 
-	// Update status
-	module.Status = storage.ModuleStatusStopped
+	module.Status = v1.ModuleStatus_MODULE_STATUS_STOPPED
 	if err := m.store.UpdateModule(ctx, module); err != nil {
 		return fmt.Errorf("failed to update module status: %w", err)
+	}
+
+	// Remove proxy routes for the stopped module
+	if m.proxyManager != nil {
+		if err := m.proxyManager.SyncListeners(ctx); err != nil {
+			m.logger.Error("Failed to sync routes after stopping %s: %v", module.Name, err)
+		}
 	}
 
 	m.logger.Info("Stopped module: %s", module.Name)
 	return nil
 }
 
-// RestartModule restarts a module
+// Restarts a module
 func (m *Manager) RestartModule(ctx context.Context, moduleID string) error {
 	if err := m.StopModule(ctx, moduleID); err != nil {
 		return fmt.Errorf("failed to stop module: %w", err)
@@ -492,32 +784,29 @@ func (m *Manager) RestartModule(ctx context.Context, moduleID string) error {
 	return m.StartModule(ctx, moduleID)
 }
 
-// RecreateModule recreates a module container
+// Recreates a module container
 func (m *Manager) RecreateModule(ctx context.Context, moduleID string) error {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
 		return fmt.Errorf("failed to get module: %w", err)
 	}
 
-	wasRunning := module.Status == storage.ModuleStatusRunning
+	wasRunning := module.Status == v1.ModuleStatus_MODULE_STATUS_RUNNING
 
-	// Stop if running
 	if wasRunning {
 		if err := m.StopModule(ctx, moduleID); err != nil {
 			m.logger.Error("Failed to stop module for recreation: %v", err)
 		}
 	}
 
-	// Remove old container
-	if module.ContainerID != "" {
-		if err := m.docker.RemoveContainer(ctx, module.ContainerID); err != nil {
+	if module.ContainerId != "" {
+		if err := m.docker.RemoveContainer(ctx, module.ContainerId); err != nil {
 			m.logger.Error("Failed to remove old module container: %v", err)
 		}
-		module.ContainerID = ""
+		module.ContainerId = ""
 		m.store.UpdateModule(ctx, module)
 	}
 
-	// Create new container
 	if err := m.CreateAndStartModule(ctx, moduleID, wasRunning); err != nil {
 		return fmt.Errorf("failed to recreate module: %w", err)
 	}
@@ -525,132 +814,109 @@ func (m *Manager) RecreateModule(ctx context.Context, moduleID string) error {
 	return nil
 }
 
-// DeleteModule stops and removes a module and its container
+// Stops and removes a module and its container
 func (m *Manager) DeleteModule(ctx context.Context, moduleID string) error {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
 		return fmt.Errorf("failed to get module: %w", err)
 	}
 
-	// Stop if running
-	if module.Status == storage.ModuleStatusRunning {
+	// Built-in global modules can only be disabled
+	if template, terr := m.store.GetModuleTemplate(ctx, module.TemplateId); terr == nil &&
+		template.Type == v1.ModuleTemplateType_MODULE_TEMPLATE_TYPE_BUILTIN && module.ServerId == "" {
+		return fmt.Errorf("system module %s can only be disabled", module.Name)
+	}
+
+	if module.Status == v1.ModuleStatus_MODULE_STATUS_RUNNING {
 		if err := m.StopModule(ctx, moduleID); err != nil {
 			m.logger.Error("Failed to stop module for deletion: %v", err)
 		}
 	}
 
-	// Remove container
-	if module.ContainerID != "" {
-		if err := m.docker.RemoveContainer(ctx, module.ContainerID); err != nil {
+	if module.ContainerId != "" {
+		if err := m.docker.RemoveContainer(ctx, module.ContainerId); err != nil {
 			m.logger.Error("Failed to remove module container: %v", err)
 		}
 	}
 
-	// Clean up associated API token
-	if module.TokenID != "" {
-		if err := m.store.DeleteAPITokenByID(ctx, module.TokenID); err != nil {
+	if module.TokenId != "" {
+		if err := m.store.DeleteApiToken(ctx, module.TokenId); err != nil {
 			m.logger.Error("Failed to delete module API token: %v", err)
 		}
 	}
 
-	// Delete from database
 	if err := m.store.DeleteModule(ctx, moduleID); err != nil {
 		return fmt.Errorf("failed to delete module from database: %w", err)
+	}
+
+	// Remove proxy routes after deleting module
+	if m.proxyManager != nil {
+		if err := m.proxyManager.SyncListeners(ctx); err != nil {
+			m.logger.Error("Failed to sync routes after deleting %s: %v", module.Name, err)
+		}
+	}
+
+	// Remove module data directory on delete
+	if err := os.RemoveAll(storage.ModuleDataDir(m.config.Storage.DataDir, moduleID)); err != nil {
+		m.logger.Error("Failed to remove module data dir: %v", err)
 	}
 
 	m.logger.Info("Deleted module: %s", module.Name)
 	return nil
 }
 
-// GetModuleStatus returns current status from Docker
-func (m *Manager) GetModuleStatus(ctx context.Context, moduleID string) (storage.ModuleStatus, error) {
+// Returns current status from Docker
+func (m *Manager) GetModuleStatus(ctx context.Context, moduleID string) (v1.ModuleStatus, error) {
 	module, err := m.store.GetModule(ctx, moduleID)
 	if err != nil {
-		return storage.ModuleStatusError, err
+		return v1.ModuleStatus_MODULE_STATUS_ERROR, err
+	}
+	return m.StatusForModule(ctx, module)
+}
+
+// Maps Docker container state to module status
+func (m *Manager) StatusForModule(ctx context.Context, module *v1.Module) (v1.ModuleStatus, error) {
+	if module.ContainerId == "" {
+		return v1.ModuleStatus_MODULE_STATUS_STOPPED, nil
 	}
 
-	if module.ContainerID == "" {
-		return storage.ModuleStatusStopped, nil
-	}
-
-	status, err := m.docker.GetContainerStatus(ctx, module.ContainerID)
+	status, err := m.docker.GetContainerStatus(ctx, module.ContainerId)
 	if err != nil {
-		return storage.ModuleStatusError, err
+		return v1.ModuleStatus_MODULE_STATUS_ERROR, err
 	}
 
-	// Map ServerStatus to ModuleStatus
 	switch status {
-	case storage.StatusRunning:
-		return storage.ModuleStatusRunning, nil
-	case storage.StatusStarting:
-		return storage.ModuleStatusStarting, nil
-	case storage.StatusStopping:
-		return storage.ModuleStatusStopping, nil
-	case storage.StatusStopped:
-		return storage.ModuleStatusStopped, nil
-	case storage.StatusCreating:
-		return storage.ModuleStatusCreating, nil
+	case v1.ServerStatus_SERVER_STATUS_RUNNING:
+		return v1.ModuleStatus_MODULE_STATUS_RUNNING, nil
+	case v1.ServerStatus_SERVER_STATUS_STARTING:
+		return v1.ModuleStatus_MODULE_STATUS_STARTING, nil
+	case v1.ServerStatus_SERVER_STATUS_STOPPING:
+		return v1.ModuleStatus_MODULE_STATUS_STOPPING, nil
+	case v1.ServerStatus_SERVER_STATUS_STOPPED:
+		return v1.ModuleStatus_MODULE_STATUS_STOPPED, nil
+	case v1.ServerStatus_SERVER_STATUS_CREATING:
+		return v1.ModuleStatus_MODULE_STATUS_CREATING, nil
 	default:
-		return storage.ModuleStatusError, nil
+		return v1.ModuleStatus_MODULE_STATUS_ERROR, nil
 	}
 }
 
-// AllocateModulePort finds an available port for a module
+// Finds an available port for a module
 func (m *Manager) AllocateModulePort(ctx context.Context) (int, error) {
-	return m.AllocateModulePortExcluding(ctx, nil)
+	return m.AllocateModulePortExcluding(ctx, v1.ModuleProtocol_MODULE_PROTOCOL_TCP, nil)
 }
 
-// AllocateModulePortExcluding finds an available port, excluding any ports in the exclude map
-func (m *Manager) AllocateModulePortExcluding(ctx context.Context, exclude map[int]bool) (int, error) {
-	modules, err := m.store.ListModules(ctx)
-	if err != nil {
-		return 0, err
-	}
-
-	usedPorts := make(map[int]bool)
-	for _, module := range modules {
-		for _, port := range module.Ports {
-			if port != nil && port.HostPort > 0 {
-				usedPorts[int(port.HostPort)] = true
-			}
-		}
-	}
-
-	// Also exclude ports passed in (allocated in same request)
-	for port := range exclude {
-		usedPorts[port] = true
-	}
-
-	// Find an available port in the configured range
-	for port := m.config.Module.PortRangeMin; port <= m.config.Module.PortRangeMax; port++ {
-		if !usedPorts[port] {
-			return port, nil
-		}
-	}
-
-	return 0, fmt.Errorf("no available module ports in range %d-%d", m.config.Module.PortRangeMin, m.config.Module.PortRangeMax)
+// Finds a free port within the module port range
+func (m *Manager) AllocateModulePortExcluding(ctx context.Context, protocol v1.ModuleProtocol, exclude map[int]bool) (int, error) {
+	return m.proxyManager.FindFreePort(ctx, proxy.FreePortOpts{
+		Protocol: protocol,
+		Start:    m.config.Module.PortRangeMin,
+		End:      m.config.Module.PortRangeMax,
+		Exclude:  exclude,
+	})
 }
 
-// GetUsedModulePorts returns all ports currently in use by modules
-func (m *Manager) GetUsedModulePorts(ctx context.Context) ([]int, error) {
-	modules, err := m.store.ListModules(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	ports := make([]int, 0)
-	for _, module := range modules {
-		for _, port := range module.Ports {
-			if port != nil && port.HostPort > 0 {
-				ports = append(ports, int(port.HostPort))
-			}
-		}
-	}
-
-	return ports, nil
-}
-
-// IsRunning returns whether the manager is running
+// Reports whether manager is running
 func (m *Manager) IsRunning() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

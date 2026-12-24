@@ -7,9 +7,14 @@
 	import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
 	import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 
-	// Configure the Monaco worker environment
-	if (!(self as any).MonacoEnvironment) {
-		(self as any).MonacoEnvironment = {
+	const globalScope = self as typeof self & {
+		MonacoEnvironment?: monaco.Environment;
+		__jsonTemplateLang?: boolean;
+	};
+
+	// Register global Monaco workers once
+	if (!globalScope.MonacoEnvironment) {
+		globalScope.MonacoEnvironment = {
 			getWorker(_: unknown, label: string) {
 				if (label === 'json') return new jsonWorker();
 				if (label === 'css' || label === 'scss' || label === 'less') return new cssWorker();
@@ -21,9 +26,9 @@
 		};
 	}
 
-	// MONACO PSEUDO JSON-LIKE TEMPLATE AND LINTER, NEEDED FOR GO TEMPLATING
-	if (!(self as any).__jsonTemplateLang) {
-		(self as any).__jsonTemplateLang = true;
+	// Register custom JSON language supporting Go template syntax
+	if (!globalScope.__jsonTemplateLang) {
+		globalScope.__jsonTemplateLang = true;
 		monaco.languages.register({ id: 'json-template' });
 		monaco.languages.setLanguageConfiguration('json-template', {
 			brackets: [
@@ -48,7 +53,7 @@
 					[/\{\{/, { token: 'variable.template', next: '@template' }],
 					[/"(?:[^"\\]|\\.)*"(?=\s*:)/, 'type'],
 					[/"/, { token: 'string', next: '@string' }],
-					[/-?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?/, 'number'],
+					[/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/, 'number'],
 					[/\b(?:true|false|null)\b/, 'keyword'],
 					[/[{}[\]]/, 'delimiter.bracket'],
 					[/[,:]/, 'delimiter']
@@ -94,10 +99,9 @@
 	let editor: monaco.editor.IStandaloneCodeEditor | null = null;
 	let resizeObserver: ResizeObserver | null = null;
 
-	// Guards onChange from firing while we push an external value into the editor
+	// Suppress onChange callback while applying external value updates
 	let applyingExternal = false;
 
-	// Create the editor when the container mounts
 	$effect(() => {
 		if (!container) return;
 
@@ -133,7 +137,7 @@
 		};
 	});
 
-	// Push external value changes into the editor
+	// Sync external value updates into editor
 	$effect(() => {
 		const next = value;
 		if (editor && editor.getValue() !== next) {
@@ -143,7 +147,7 @@
 		}
 	});
 
-	// Reflect read-only and language changes without recreating
+	// Update read-only and language options without recreating editor
 	$effect(() => {
 		editor?.updateOptions({ readOnly });
 	});

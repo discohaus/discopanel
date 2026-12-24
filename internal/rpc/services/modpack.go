@@ -1,48 +1,60 @@
 package services
 
 import (
-	"archive/zip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"connectrpc.com/connect"
+	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/docker"
+	"github.com/discohaus/discopanel/internal/provisioner"
+	"github.com/discohaus/discopanel/pkg/config"
+	"github.com/discohaus/discopanel/pkg/files"
+	"github.com/discohaus/discopanel/pkg/indexers"
+	_ "github.com/discohaus/discopanel/pkg/indexers/all"
+	"github.com/discohaus/discopanel/pkg/logger"
+	"github.com/discohaus/discopanel/pkg/minecraft"
+	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
+	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+	"github.com/discohaus/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
+	"github.com/discohaus/discopanel/pkg/protometa"
+	"github.com/discohaus/discopanel/pkg/transfer"
 	"github.com/google/uuid"
-	"github.com/nickheyer/discopanel/internal/config"
-	storage "github.com/nickheyer/discopanel/internal/db"
-	"github.com/nickheyer/discopanel/internal/docker"
-	"github.com/nickheyer/discopanel/internal/indexers"
-	_ "github.com/nickheyer/discopanel/internal/indexers/fuego"
-	_ "github.com/nickheyer/discopanel/internal/indexers/modrinth"
-	"github.com/nickheyer/discopanel/internal/minecraft"
-	"github.com/nickheyer/discopanel/pkg/files"
-	"github.com/nickheyer/discopanel/pkg/logger"
-	v1 "github.com/nickheyer/discopanel/pkg/proto/discopanel/v1"
-	"github.com/nickheyer/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
-	"github.com/nickheyer/discopanel/pkg/upload"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Compile-time check that ModpackService implements the interface
+// Resolves the platform mod loader for an indexed modpack
+func modpackPlatformLoader(ctx context.Context, store *storage.Store, modpack *v1.IndexedModpack) (v1.ModLoader, bool) {
+	if modpack.Indexer == indexers.ManualIndexer {
+		// Detect CurseForge vs Modrinth format for uploaded archives
+		source := optionsv1.PackSource_PACK_SOURCE_CURSEFORGE
+		if packFiles, err := store.GetIndexedModpackFiles(ctx, modpack.Id); err == nil && len(packFiles) > 0 {
+			if insp, err := provisioner.InspectPackArchive(packFiles[0].DownloadUrl); err == nil && insp.Format == provisioner.PackFormatModrinth {
+				source = optionsv1.PackSource_PACK_SOURCE_MODRINTH
+			}
+		}
+		return minecraft.LoaderForPackSource(source)
+	}
+	return minecraft.LoaderForPackSource(indexers.PackSourceFor(modpack.Indexer))
+}
+
 var _ discopanelv1connect.ModpackServiceHandler = (*ModpackService)(nil)
 
-// ModpackService implements the Modpack service
+// Manages indexed and manually uploaded modpacks
 type ModpackService struct {
 	store         *storage.Store
 	config        *config.Config
 	log           *logger.Logger
-	uploadManager *upload.Manager
+	uploadManager *transfer.UploadManager
 }
 
-// NewModpackService creates a new modpack service
-func NewModpackService(store *storage.Store, cfg *config.Config, uploadManager *upload.Manager, log *logger.Logger) *ModpackService {
+// Creates a new modpack service
+func NewModpackService(store *storage.Store, cfg *config.Config, uploadManager *transfer.UploadManager, log *logger.Logger) *ModpackService {
 	return &ModpackService{
 		store:         store,
 		config:        cfg,
@@ -51,29 +63,28 @@ func NewModpackService(store *storage.Store, cfg *config.Config, uploadManager *
 	}
 }
 
-// getIndexer creates an indexer by name, looking up the fuego API key from settings when needed.
+// Instantiates a modpack indexer with its configured credential
 func (s *ModpackService) getIndexer(ctx context.Context, name string) (indexers.ModpackIndexer, error) {
 	apiKey := ""
-	if name == "fuego" {
-		globalSettings, _, err := s.store.GetGlobalSettings(ctx)
-		if err != nil || globalSettings == nil {
+	if info, ok := indexers.LookupIndexer(name); ok && info.CredentialProperty != "" {
+		key, err := s.store.IndexerCredential(ctx, info.CredentialProperty)
+		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get global settings"))
 		}
-		if globalSettings.CFAPIKey != nil {
-			apiKey = *globalSettings.CFAPIKey
-		}
-		if apiKey == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("CurseForge API key not configured"))
+		apiKey = key
+		if apiKey == "" && indexers.CredentialRequired(info) {
+			return nil, connect.NewError(connect.CodeInvalidArgument,
+				fmt.Errorf("indexer %q requires the %s setting while the index is off", name, info.CredentialProperty))
 		}
 	}
-	idx, err := indexers.NewIndexer(name, apiKey, s.config)
+	idx, err := indexers.NewIndexer(name, apiKey, s.config.Server.UserAgent)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	return idx, nil
 }
 
-// mapIndexerError maps IndexerError kinds to appropriate connect error codes.
+// Maps IndexerError kinds to connect error codes
 func mapIndexerError(err error, msg string) *connect.Error {
 	var ie *indexers.IndexerError
 	if errors.As(err, &ie) {
@@ -91,11 +102,10 @@ func mapIndexerError(err error, msg string) *connect.Error {
 	return connect.NewError(connect.CodeInternal, fmt.Errorf("%s: %w", msg, err))
 }
 
-// SearchModpacks searches for modpacks
+// Searches indexed modpacks with pagination and filters
 func (s *ModpackService) SearchModpacks(ctx context.Context, req *connect.Request[v1.SearchModpacksRequest]) (*connect.Response[v1.SearchModpacksResponse], error) {
 	msg := req.Msg
 
-	// Default pagination
 	page := int(msg.Page)
 	if page < 1 {
 		page = 1
@@ -106,140 +116,40 @@ func (s *ModpackService) SearchModpacks(ctx context.Context, req *connect.Reques
 	}
 	offset := (page - 1) * pageSize
 
-	// Search in local database
 	modpacks, total, err := s.store.SearchIndexedModpacks(ctx, msg.Query, msg.GameVersion, msg.ModLoader, msg.Indexer, offset, pageSize)
 	if err != nil {
 		s.log.Error("Failed to search modpacks: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to search modpacks: %w", err))
 	}
 
-	// Convert to proto format and check if modpacks are favorited
-	protoModpacks := make([]*v1.IndexedModpack, len(modpacks))
-	for i, modpack := range modpacks {
-		isFavorited, _ := s.store.IsModpackFavorited(ctx, modpack.ID)
-
-		javaVersionInt, _ := strconv.Atoi(modpack.JavaVersion)
-
-		protoModpacks[i] = &v1.IndexedModpack{
-			Id:             modpack.ID,
-			IndexerId:      modpack.IndexerID,
-			Indexer:        modpack.Indexer,
-			Name:           modpack.Name,
-			Slug:           modpack.Slug,
-			Summary:        modpack.Summary,
-			Description:    modpack.Description,
-			LogoUrl:        modpack.LogoURL,
-			WebsiteUrl:     modpack.WebsiteURL,
-			DownloadCount:  int32(modpack.DownloadCount),
-			Categories:     modpack.Categories,
-			GameVersions:   modpack.GameVersions,
-			ModLoaders:     modpack.ModLoaders,
-			LatestFileId:   modpack.LatestFileID,
-			DateCreated:    timestamppb.New(modpack.DateCreated),
-			DateModified:   timestamppb.New(modpack.DateModified),
-			DateReleased:   timestamppb.New(modpack.DateReleased),
-			McVersion:      modpack.MCVersion,
-			JavaVersion:    int32(javaVersionInt),
-			DockerImage:    modpack.DockerImage,
-			RecommendedRam: int32(modpack.RecommendedRAM),
-			IsFavorited:    isFavorited,
-		}
+	favorites, _ := s.store.FavoriteModpackIDs(ctx)
+	for _, modpack := range modpacks {
+		modpack.IsFavorited = favorites[modpack.Id]
 	}
 
 	return connect.NewResponse(&v1.SearchModpacksResponse{
-		Modpacks: protoModpacks,
+		Modpacks: modpacks,
 		Total:    int32(total),
 		Page:     int32(page),
 		PageSize: int32(pageSize),
 	}), nil
 }
 
-// GetModpack gets a specific modpack
+// Gets a specific modpack
 func (s *ModpackService) GetModpack(ctx context.Context, req *connect.Request[v1.GetModpackRequest]) (*connect.Response[v1.GetModpackResponse], error) {
 	modpack, err := s.store.GetIndexedModpack(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("modpack not found"))
 	}
 
-	// Check if favorited
-	isFavorited, _ := s.store.IsModpackFavorited(ctx, req.Msg.Id)
-
-	javaVersionInt, _ := strconv.Atoi(modpack.JavaVersion)
-
-	protoModpack := &v1.IndexedModpack{
-		Id:             modpack.ID,
-		IndexerId:      modpack.IndexerID,
-		Indexer:        modpack.Indexer,
-		Name:           modpack.Name,
-		Slug:           modpack.Slug,
-		Summary:        modpack.Summary,
-		Description:    modpack.Description,
-		LogoUrl:        modpack.LogoURL,
-		WebsiteUrl:     modpack.WebsiteURL,
-		DownloadCount:  int32(modpack.DownloadCount),
-		Categories:     modpack.Categories,
-		GameVersions:   modpack.GameVersions,
-		ModLoaders:     modpack.ModLoaders,
-		LatestFileId:   modpack.LatestFileID,
-		DateCreated:    timestamppb.New(modpack.DateCreated),
-		DateModified:   timestamppb.New(modpack.DateModified),
-		DateReleased:   timestamppb.New(modpack.DateReleased),
-		McVersion:      modpack.MCVersion,
-		JavaVersion:    int32(javaVersionInt),
-		DockerImage:    modpack.DockerImage,
-		RecommendedRam: int32(modpack.RecommendedRAM),
-		IsFavorited:    isFavorited,
-	}
+	modpack.IsFavorited, _ = s.store.IsModpackFavorited(ctx, req.Msg.Id)
 
 	return connect.NewResponse(&v1.GetModpackResponse{
-		Modpack: protoModpack,
+		Modpack: modpack,
 	}), nil
 }
 
-// GetModpackBySlug gets a modpack by its slug
-func (s *ModpackService) GetModpackBySlug(ctx context.Context, req *connect.Request[v1.GetModpackBySlugRequest]) (*connect.Response[v1.GetModpackBySlugResponse], error) {
-	modpack, err := s.store.GetModpackBySlug(ctx, req.Msg.Slug)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to lookup modpack"))
-	}
-
-	// Not found is okay - return empty response
-	if modpack == nil {
-		return connect.NewResponse(&v1.GetModpackBySlugResponse{}), nil
-	}
-
-	javaVersionInt, _ := strconv.Atoi(modpack.JavaVersion)
-
-	protoModpack := &v1.IndexedModpack{
-		Id:             modpack.ID,
-		IndexerId:      modpack.IndexerID,
-		Indexer:        modpack.Indexer,
-		Name:           modpack.Name,
-		Slug:           modpack.Slug,
-		Summary:        modpack.Summary,
-		Description:    modpack.Description,
-		LogoUrl:        modpack.LogoURL,
-		WebsiteUrl:     modpack.WebsiteURL,
-		DownloadCount:  int32(modpack.DownloadCount),
-		Categories:     modpack.Categories,
-		GameVersions:   modpack.GameVersions,
-		ModLoaders:     modpack.ModLoaders,
-		LatestFileId:   modpack.LatestFileID,
-		DateCreated:    timestamppb.New(modpack.DateCreated),
-		DateModified:   timestamppb.New(modpack.DateModified),
-		DateReleased:   timestamppb.New(modpack.DateReleased),
-		McVersion:      modpack.MCVersion,
-		JavaVersion:    int32(javaVersionInt),
-		DockerImage:    modpack.DockerImage,
-		RecommendedRam: int32(modpack.RecommendedRAM),
-	}
-
-	return connect.NewResponse(&v1.GetModpackBySlugResponse{
-		Modpack: protoModpack,
-	}), nil
-}
-
-// GetModpackByURL gets a modpack by its website URL
+// Gets a modpack by its website URL
 func (s *ModpackService) GetModpackByURL(ctx context.Context, req *connect.Request[v1.GetModpackByURLRequest]) (*connect.Response[v1.GetModpackByURLResponse], error) {
 	modpack, err := s.store.GetModpackByWebsiteURL(ctx, req.Msg.Url)
 	if err != nil {
@@ -250,65 +160,31 @@ func (s *ModpackService) GetModpackByURL(ctx context.Context, req *connect.Reque
 		return connect.NewResponse(&v1.GetModpackByURLResponse{}), nil
 	}
 
-	javaVersionInt, _ := strconv.Atoi(modpack.JavaVersion)
-
-	protoModpack := &v1.IndexedModpack{
-		Id:             modpack.ID,
-		IndexerId:      modpack.IndexerID,
-		Indexer:        modpack.Indexer,
-		Name:           modpack.Name,
-		Slug:           modpack.Slug,
-		Summary:        modpack.Summary,
-		Description:    modpack.Description,
-		LogoUrl:        modpack.LogoURL,
-		WebsiteUrl:     modpack.WebsiteURL,
-		DownloadCount:  int32(modpack.DownloadCount),
-		Categories:     modpack.Categories,
-		GameVersions:   modpack.GameVersions,
-		ModLoaders:     modpack.ModLoaders,
-		LatestFileId:   modpack.LatestFileID,
-		DateCreated:    timestamppb.New(modpack.DateCreated),
-		DateModified:   timestamppb.New(modpack.DateModified),
-		DateReleased:   timestamppb.New(modpack.DateReleased),
-		McVersion:      modpack.MCVersion,
-		JavaVersion:    int32(javaVersionInt),
-		DockerImage:    modpack.DockerImage,
-		RecommendedRam: int32(modpack.RecommendedRAM),
-	}
-
 	return connect.NewResponse(&v1.GetModpackByURLResponse{
-		Modpack: protoModpack,
+		Modpack: modpack,
 	}), nil
 }
 
-// GetModpackConfig gets modpack configuration
+// Gets modpack configuration
 func (s *ModpackService) GetModpackConfig(ctx context.Context, req *connect.Request[v1.GetModpackConfigRequest]) (*connect.Response[v1.GetModpackConfigResponse], error) {
 	modpack, err := s.store.GetIndexedModpack(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("modpack not found"))
 	}
 
-	modLoader := modpack.Indexer
-	switch modpack.Indexer {
-	case "manual":
-		// For manual uploads, use the actual mod loader from the modpack
-		var modLoaders []string
-		if err := json.Unmarshal([]byte(modpack.ModLoaders), &modLoaders); err == nil && len(modLoaders) > 0 {
-			// Use first mod loader from the list
-			modLoader = modLoaders[0]
-		}
-	case "fuego":
-		modLoader = "auto_curseforge"
+	modLoader := ""
+	if loader, ok := modpackPlatformLoader(ctx, s.store, modpack); ok {
+		modLoader = protometa.Name(loader)
 	}
 
 	config := map[string]string{
 		"name":         modpack.Name,
 		"description":  modpack.Summary,
 		"mod_loader":   modLoader,
-		"mc_version":   modpack.MCVersion,
-		"memory":       strconv.Itoa(modpack.RecommendedRAM),
+		"mc_version":   modpack.McVersion,
+		"memory":       strconv.Itoa(int(modpack.RecommendedRam)),
 		"docker_image": modpack.DockerImage,
-		"modpack_file": modpack.LatestFileID, // For manual modpacks, this is the file ID
+		"modpack_file": modpack.LatestFileId, // File ID for manual modpacks
 	}
 
 	return connect.NewResponse(&v1.GetModpackConfigResponse{
@@ -316,51 +192,15 @@ func (s *ModpackService) GetModpackConfig(ctx context.Context, req *connect.Requ
 	}), nil
 }
 
-// GetModpackFiles gets modpack files
-func (s *ModpackService) GetModpackFiles(ctx context.Context, req *connect.Request[v1.GetModpackFilesRequest]) (*connect.Response[v1.GetModpackFilesResponse], error) {
-	files, err := s.store.GetIndexedModpackFiles(ctx, req.Msg.Id)
-	if err != nil {
-		s.log.Error("Failed to get modpack files: %v", err)
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get modpack files"))
-	}
-
-	protoFiles := make([]*v1.ModpackFile, len(files))
-	for i, file := range files {
-		// Parse game versions from JSON
-		var gameVersions []string
-		if file.GameVersions != "" {
-			json.Unmarshal([]byte(file.GameVersions), &gameVersions)
-		}
-
-		protoFiles[i] = &v1.ModpackFile{
-			Id:           file.ID,
-			ModpackId:    file.ModpackID,
-			DisplayName:  file.DisplayName,
-			FileName:     file.FileName,
-			FileDate:     timestamppb.New(file.FileDate),
-			FileLength:   file.FileLength,
-			ReleaseType:  file.ReleaseType,
-			DownloadUrl:  file.DownloadURL,
-			GameVersions: gameVersions,
-			SortIndex:    int32(i),
-		}
-	}
-
-	return connect.NewResponse(&v1.GetModpackFilesResponse{
-		Files: protoFiles,
-	}), nil
-}
-
-// GetModpackVersions gets modpack versions
+// Lists available versions for a modpack
 func (s *ModpackService) GetModpackVersions(ctx context.Context, req *connect.Request[v1.GetModpackVersionsRequest]) (*connect.Response[v1.GetModpackVersionsResponse], error) {
-	// Get the modpack to determine its type
 	modpack, err := s.store.GetIndexedModpack(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("modpack not found"))
 	}
 
 	// Manual modpacks have no remote versions
-	if modpack.Indexer == "manual" {
+	if modpack.Indexer == indexers.ManualIndexer {
 		return connect.NewResponse(&v1.GetModpackVersionsResponse{
 			Versions: []*v1.Version{},
 		}), nil
@@ -371,104 +211,90 @@ func (s *ModpackService) GetModpackVersions(ctx context.Context, req *connect.Re
 		return nil, err
 	}
 
-	// Get files from the indexer
-	files, err := indexerClient.GetModpackFiles(ctx, modpack.IndexerID)
+	files, err := indexerClient.GetModpackFiles(ctx, modpack.IndexerId, req.Msg.GameVersion, req.Msg.ModLoader)
 	if err != nil {
 		s.log.Error("Failed to get modpack files from %s: %v", modpack.Indexer, err)
 		return nil, mapIndexerError(err, "failed to get modpack versions")
 	}
 
-	// Convert files to versions
+	// Indexer returns files ordered newest first
 	versions := make([]*v1.Version, 0, len(files))
-	for _, file := range files {
+	for i, file := range files {
 		versions = append(versions, &v1.Version{
-			Id:            file.ID,
-			DisplayName:   file.DisplayName,
-			ReleaseType:   file.ReleaseType,
-			FileDate:      timestamppb.New(file.FileDate),
-			SortIndex:     int32(file.SortIndex),
-			VersionNumber: file.VersionNumber,
+			Id:          file.Id,
+			DisplayName: file.DisplayName,
+			ReleaseType: file.ReleaseType,
+			FileDate:    file.FileDate,
+			SortIndex:   int32(i),
 		})
 	}
-
-	// Sort by SortIndex to maintain API order (lower index = newer version)
-	sort.Slice(versions, func(i, j int) bool {
-		return versions[i].SortIndex < versions[j].SortIndex
-	})
 
 	return connect.NewResponse(&v1.GetModpackVersionsResponse{
 		Versions: versions,
 	}), nil
 }
 
-// SyncModpacks syncs modpacks
+// Syncs modpacks
 func (s *ModpackService) SyncModpacks(ctx context.Context, req *connect.Request[v1.SyncModpacksRequest]) (*connect.Response[v1.SyncModpacksResponse], error) {
 	msg := req.Msg
 
-	// Default to fuego if no indexer specified
 	indexer := msg.Indexer
-	if indexer == "" {
-		indexer = "fuego"
+	var indexerClient indexers.ModpackIndexer
+	if indexer != "" {
+		var err error
+		indexerClient, err = s.getIndexer(ctx, indexer)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Fall back to first available registered indexer
+		var lastErr error
+		for _, info := range indexers.Indexers() {
+			client, err := s.getIndexer(ctx, info.Name)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			indexer, indexerClient = info.Name, client
+			break
+		}
+		if indexerClient == nil {
+			if lastErr == nil {
+				lastErr = connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("no modpack indexers registered"))
+			}
+			return nil, lastErr
+		}
 	}
 
-	indexerClient, err := s.getIndexer(ctx, indexer)
-	if err != nil {
-		return nil, err
-	}
-
-	// Search modpacks using the indexer
 	searchResp, err := indexerClient.SearchModpacks(ctx, msg.Query, msg.GameVersion, msg.ModLoader, 0, 50)
 	if err != nil {
 		s.log.Error("Failed to search %s: %v", indexer, err)
 		return nil, mapIndexerError(err, fmt.Sprintf("failed to search %s", indexer))
 	}
 
-	// Store modpacks in database
 	synced := 0
 	for _, modpack := range searchResp.Modpacks {
-		// Convert to JSON strings for storage
-		categoriesJSON, _ := json.Marshal(modpack.Categories)
-		gameVersionsJSON, _ := json.Marshal(modpack.GameVersions)
-		modLoadersJSON, _ := json.Marshal(modpack.ModLoaders)
-
-		// Find the most recent Minecraft version from the game versions list
 		mcVersion := minecraft.FindMostRecentMinecraftVersion(modpack.GameVersions)
 
-		modLoader := storage.ModLoaderVanilla
-		if len(modpack.ModLoaders) > 0 {
-			modLoader = storage.ModLoader(modpack.ModLoaders[0])
+		modpack.McVersion = mcVersion
+		modpack.JavaVersion = 0
+		modpack.DockerImage = ""
+		modpack.RecommendedRam = 6144
+		if mcVersion != "" {
+			major, err := docker.RequiredJavaMajor(mcVersion)
+			switch {
+			case err == nil:
+				modpack.JavaVersion = int32(major)
+				modpack.DockerImage = docker.RuntimeImageTag(major)
+			case errors.Is(err, minecraft.ErrVersionUnknown):
+				// Leave Java unset for unrecognized Minecraft versions
+			default:
+				return nil, connect.NewError(connect.CodeUnavailable, err)
+			}
 		}
 
-		javaVersion := docker.GetRequiredJavaVersion(mcVersion, modLoader)
-		dockerImage := docker.GetOptimalDockerTag(mcVersion, modLoader, false)
-
-		dbModpack := &storage.IndexedModpack{
-			ID:            modpack.ID,
-			IndexerID:     modpack.IndexerID,
-			Indexer:       modpack.Indexer,
-			Name:          modpack.Name,
-			Slug:          modpack.Slug,
-			Summary:       modpack.Summary,
-			Description:   modpack.Description,
-			LogoURL:       modpack.LogoURL,
-			WebsiteURL:    modpack.WebsiteURL,
-			DownloadCount: modpack.DownloadCount,
-			Categories:    string(categoriesJSON),
-			GameVersions:  string(gameVersionsJSON),
-			ModLoaders:    string(modLoadersJSON),
-			LatestFileID:  modpack.LatestFileID,
-			DateCreated:   modpack.DateCreated,
-			DateModified:  modpack.DateModified,
-			DateReleased:  modpack.DateReleased,
-			// Computed fields
-			MCVersion:      mcVersion,
-			JavaVersion:    javaVersion,
-			DockerImage:    dockerImage,
-			RecommendedRAM: 6144, // 6GB for modpacks
-		}
-
-		if err := s.store.UpsertIndexedModpack(ctx, dbModpack); err != nil {
-			s.log.Error("Failed to store modpack %s: %v", modpack.ID, err)
+		if err := s.store.UpsertIndexedModpack(ctx, modpack); err != nil {
+			s.log.Error("Failed to store modpack %s: %v", modpack.Id, err)
 			continue
 		}
 		synced++
@@ -476,23 +302,21 @@ func (s *ModpackService) SyncModpacks(ctx context.Context, req *connect.Request[
 
 	return connect.NewResponse(&v1.SyncModpacksResponse{
 		SyncedCount: int32(synced),
-		Message:     fmt.Sprintf("Synced %d of %d modpacks", synced, searchResp.TotalCount),
+		Message:     fmt.Sprintf("Synced %d of %d modpacks", synced, searchResp.Total),
 	}), nil
 }
 
-// ImportUploadedModpack imports a modpack from a completed chunked upload session
+// Imports a modpack from a completed chunked upload session
 func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect.Request[v1.ImportUploadedModpackRequest]) (*connect.Response[v1.ImportUploadedModpackResponse], error) {
 	msg := req.Msg
 
 	s.log.Info("Starting modpack upload import with sessionId: %s", msg.UploadSessionId)
 
-	// Validate upload session
 	if msg.UploadSessionId == "" {
 		s.log.Error("Error during modpack upload import: upload_session_id is empty")
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("upload_session_id is required"))
 	}
 
-	// Get temp file path and original filename from upload manager
 	tempPath, originalFilename, err := s.uploadManager.GetTempPath(msg.UploadSessionId)
 	if err != nil {
 		s.log.Error("Failed to get upload session %s: %v", msg.UploadSessionId, err)
@@ -502,7 +326,7 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 	var modpackID string
 
 	cleanupOnError := func() {
-		if tempPath != "" { // Remove tmp file just in case session wiped by goroutine
+		if tempPath != "" { // Clean up temp file if session already expired
 			if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
 				s.log.Error("Failed to remove temp file %s: %v", tempPath, err)
 			}
@@ -515,111 +339,92 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		}
 	}
 
-	// Validate file extension
-	if !strings.HasSuffix(strings.ToLower(originalFilename), ".zip") {
+	ext := strings.ToLower(filepath.Ext(originalFilename))
+	if ext != ".zip" && ext != ".mrpack" {
 		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("modpack must be a ZIP file"))
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("modpack must be a .zip or .mrpack archive"))
 	}
 
-	// Open zip file for reading
-	zipReader, err := zip.OpenReader(tempPath)
+	// Inspect archive contents to detect modpack format and metadata
+	inspection, err := provisioner.InspectPackArchive(tempPath)
 	if err != nil {
 		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid ZIP file"))
-	}
-	defer zipReader.Close()
-
-	// Look for manifest.json to determine modpack type
-	var manifestFile *zip.File
-	for _, f := range zipReader.File {
-		if f.Name == "manifest.json" || strings.HasSuffix(f.Name, "/manifest.json") {
-			manifestFile = f
-			break
-		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid modpack archive: %w", err))
 	}
 
-	if manifestFile == nil {
-		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("no manifest.json found in modpack"))
-	}
-
-	// Read manifest
-	manifestReader, err := manifestFile.Open()
-	if err != nil {
-		s.log.Error("Failed to open manifest: %v", err)
-		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to read manifest"))
-	}
-	defer manifestReader.Close()
-
-	var manifest struct {
-		Name        string `json:"name"`
-		Version     string `json:"version"`
-		Author      string `json:"author"`
-		Description string `json:"description,omitempty"`
-		Minecraft   struct {
-			Version    string `json:"version"`
-			ModLoaders []struct {
-				ID      string `json:"id"`
-				Primary bool   `json:"primary"`
-			} `json:"modLoaders"`
-		} `json:"minecraft"`
-	}
-
-	if err := json.NewDecoder(manifestReader).Decode(&manifest); err != nil {
-		s.log.Error("Failed to parse manifest: %v", err)
-		cleanupOnError()
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid manifest.json"))
-	}
-
-	// Generate ID for the uploaded modpack
 	modpackID = uuid.New().String()
 
-	// Determine mod loader from manifest
-	var modLoader storage.ModLoader
-	loaderID := ""
-	for _, ml := range manifest.Minecraft.ModLoaders {
-		if loaderID == "" || ml.Primary {
-			loaderID = ml.ID
+	// Prefer caller-provided name and description over archive metadata
+	name := strings.TrimSpace(msg.Name)
+	if name == "" {
+		name = inspection.Name
+	}
+	if name == "" {
+		name = strings.TrimSuffix(originalFilename, filepath.Ext(originalFilename))
+	}
+	description := strings.TrimSpace(msg.Description)
+	if description == "" {
+		description = inspection.Summary
+	}
+
+	loaderName := inspection.LoaderID
+	if inspection.Loader != v1.ModLoader_MOD_LOADER_UNSPECIFIED {
+		loaderName = protometa.Name(inspection.Loader)
+	}
+	var modLoaders []string
+	if loaderName != "" {
+		modLoaders = []string{loaderName}
+	}
+	var gameVersions []string
+	if inspection.McVersion != "" {
+		gameVersions = []string{inspection.McVersion}
+	}
+
+	summary := fmt.Sprintf("Uploaded %s archive", inspection.Format)
+	switch {
+	case inspection.Version != "" && inspection.Author != "":
+		summary = fmt.Sprintf("Version %s by %s", inspection.Version, inspection.Author)
+	case inspection.Version != "":
+		summary = fmt.Sprintf("Version %s", inspection.Version)
+	}
+
+	javaVersion := 0
+	dockerImage := ""
+	if inspection.McVersion != "" {
+		major, err := docker.RequiredJavaMajor(inspection.McVersion)
+		switch {
+		case err == nil:
+			javaVersion = major
+			dockerImage = docker.RuntimeImageTag(major)
+		case errors.Is(err, minecraft.ErrVersionUnknown):
+			// Leave Java unset for unrecognized Minecraft versions
+		default:
+			cleanupOnError()
+			return nil, connect.NewError(connect.CodeUnavailable, err)
 		}
 	}
-	if matched, ok := minecraft.MatchModLoader(loaderID); ok {
-		modLoader = matched
-	}
 
-	if modLoader == "" {
-		modLoader = storage.ModLoaderCustom
-	}
-
-	javaVersion := docker.GetRequiredJavaVersion(manifest.Minecraft.Version, modLoader)
-	dockerImage := docker.GetOptimalDockerTag(manifest.Minecraft.Version, modLoader, false)
-
-	// Create database entry
-	gameVersionsJSON, _ := json.Marshal([]string{manifest.Minecraft.Version})
-	modLoadersJSON, _ := json.Marshal([]string{string(modLoader)})
-
-	dbModpack := &storage.IndexedModpack{
-		ID:             modpackID,
-		IndexerID:      modpackID,
-		Indexer:        "manual",
-		Name:           manifest.Name,
-		Slug:           strings.ToLower(strings.ReplaceAll(manifest.Name, " ", "-")),
-		Summary:        fmt.Sprintf("Version %s by %s", manifest.Version, manifest.Author),
-		Description:    manifest.Description,
-		LogoURL:        "", // No logo for manual uploads
-		WebsiteURL:     "",
+	dbModpack := &v1.IndexedModpack{
+		Id:             modpackID,
+		IndexerId:      modpackID,
+		Indexer:        indexers.ManualIndexer,
+		Name:           name,
+		Slug:           strings.ToLower(strings.ReplaceAll(name, " ", "-")),
+		Summary:        summary,
+		Description:    description,
+		LogoUrl:        "",
+		WebsiteUrl:     "",
 		DownloadCount:  0,
-		Categories:     "[]",
-		GameVersions:   string(gameVersionsJSON),
-		ModLoaders:     string(modLoadersJSON),
-		LatestFileID:   modpackID,
-		DateCreated:    time.Now(),
-		DateModified:   time.Now(),
-		DateReleased:   time.Now(),
-		MCVersion:      manifest.Minecraft.Version,
-		JavaVersion:    javaVersion,
+		GameVersions:   gameVersions,
+		ModLoaders:     modLoaders,
+		LatestFileId:   modpackID,
+		DateCreated:    timestamppb.Now(),
+		DateModified:   timestamppb.Now(),
+		DateReleased:   timestamppb.Now(),
+		McVersion:      inspection.McVersion,
+		JavaVersion:    int32(javaVersion),
 		DockerImage:    dockerImage,
-		RecommendedRAM: 6144, // 6GB for modpacks
+		RecommendedRam: 6144,
 	}
 
 	if err := s.store.UpsertIndexedModpack(ctx, dbModpack); err != nil {
@@ -628,7 +433,6 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to store modpack"))
 	}
 
-	// Store zip and create directory for manual modpacks if it doesn't exist
 	manualDir := filepath.Join(s.config.Storage.DataDir, "modpacks", "manual")
 	if err := os.MkdirAll(manualDir, 0755); err != nil {
 		s.log.Error("Failed to create manual modpacks directory: %v", err)
@@ -636,7 +440,6 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to store modpack file"))
 	}
 
-	// Get file size before moving
 	fileInfo, err := os.Stat(tempPath)
 	if err != nil {
 		s.log.Error("Failed to stat temp file: %v", err)
@@ -645,10 +448,9 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 	}
 	fileSize := fileInfo.Size()
 
-	// Move file from temp location to storage
-	destPath := filepath.Join(manualDir, modpackID+".zip")
+	destPath := filepath.Join(manualDir, modpackID+ext)
 	if err := os.Rename(tempPath, destPath); err != nil {
-		// If rename fails (cross-device), fall back to copy
+		// Fall back to copy across filesystems
 		if err := files.CopyFile(tempPath, destPath); err != nil {
 			s.log.Error("Failed to move modpack file: %v", err)
 			cleanupOnError()
@@ -657,82 +459,54 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 		os.Remove(tempPath)
 	}
 
-	// Cleanup the upload session
 	s.uploadManager.CleanupSession(msg.UploadSessionId)
 
-	// Create a file entry for the uploaded modpack
-	dbFile := &storage.IndexedModpackFile{
-		ID:               modpackID,
-		ModpackID:        modpackID,
+	dbFile := &v1.IndexedModpackFile{
+		Id:               modpackID,
+		ModpackId:        modpackID,
 		DisplayName:      originalFilename,
 		FileName:         originalFilename,
-		FileDate:         time.Now(),
+		FileDate:         timestamppb.Now(),
 		FileLength:       fileSize,
-		ReleaseType:      "1",      // Release
-		DownloadURL:      destPath, // Store local path
-		GameVersions:     string(gameVersionsJSON),
-		ModLoader:        string(modLoader),
-		ServerPackFileID: nil,
+		ReleaseType:      v1.ReleaseType_RELEASE_TYPE_RELEASE,
+		DownloadUrl:      destPath,
+		GameVersions:     gameVersions,
+		ModLoader:        loaderName,
+		ServerPackFileId: nil,
 	}
 
+	// Roll back import if saving the file record fails
 	if err := s.store.UpsertIndexedModpackFile(ctx, dbFile); err != nil {
 		s.log.Error("Failed to store modpack file entry: %v", err)
-		// Don't fail the upload, just log the error
+		if rerr := os.Remove(destPath); rerr != nil && !os.IsNotExist(rerr) {
+			s.log.Error("Failed to remove stored modpack file %s: %v", destPath, rerr)
+		}
+		cleanupOnError()
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to store modpack file entry"))
 	}
 
-	s.log.Info("Successfully imported uploaded modpack '%s' (id: %s) from session %s", manifest.Name, modpackID, msg.UploadSessionId)
-
-	// Convert to proto format for response
-	javaVersionInt, _ := strconv.Atoi(dbModpack.JavaVersion)
-
-	protoModpack := &v1.IndexedModpack{
-		Id:             dbModpack.ID,
-		IndexerId:      dbModpack.IndexerID,
-		Indexer:        dbModpack.Indexer,
-		Name:           dbModpack.Name,
-		Slug:           dbModpack.Slug,
-		Summary:        dbModpack.Summary,
-		Description:    dbModpack.Description,
-		LogoUrl:        dbModpack.LogoURL,
-		WebsiteUrl:     dbModpack.WebsiteURL,
-		DownloadCount:  int32(dbModpack.DownloadCount),
-		Categories:     dbModpack.Categories,
-		GameVersions:   dbModpack.GameVersions,
-		ModLoaders:     dbModpack.ModLoaders,
-		LatestFileId:   dbModpack.LatestFileID,
-		DateCreated:    timestamppb.New(dbModpack.DateCreated),
-		DateModified:   timestamppb.New(dbModpack.DateModified),
-		DateReleased:   timestamppb.New(dbModpack.DateReleased),
-		McVersion:      dbModpack.MCVersion,
-		JavaVersion:    int32(javaVersionInt),
-		DockerImage:    dbModpack.DockerImage,
-		RecommendedRam: int32(dbModpack.RecommendedRAM),
-		IsFavorited:    false,
-	}
+	s.log.Info("Successfully imported uploaded %s modpack '%s' (id: %s) from session %s", inspection.Format, name, modpackID, msg.UploadSessionId)
 
 	return connect.NewResponse(&v1.ImportUploadedModpackResponse{
-		Modpack: protoModpack,
-		Message: fmt.Sprintf("Modpack '%s' v%s by %s uploaded successfully", manifest.Name, manifest.Version, manifest.Author),
+		Modpack: dbModpack,
+		Message: fmt.Sprintf("Modpack '%s' uploaded successfully (%s)", name, summary),
 	}), nil
 }
 
-// DeleteModpack deletes a modpack
+// Deletes a manually uploaded modpack and its archive
 func (s *ModpackService) DeleteModpack(ctx context.Context, req *connect.Request[v1.DeleteModpackRequest]) (*connect.Response[v1.DeleteModpackResponse], error) {
 	modpackID := req.Msg.Id
 
-	// Get the modpack to verify it exists and is a manual modpack
 	modpack, err := s.store.GetIndexedModpack(ctx, modpackID)
 	if err != nil {
 		s.log.Error("Failed to get modpack: %v", err)
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("modpack not found"))
 	}
 
-	// Only allow deletion of manual modpacks
-	if modpack.Indexer != "manual" {
+	if modpack.Indexer != indexers.ManualIndexer {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("only custom uploaded modpacks can be deleted"))
 	}
 
-	// Check if any servers are using this modpack
 	serversInUse, err := s.store.CheckModpackInUse(ctx, modpackID)
 	if err != nil {
 		s.log.Error("Failed to check modpack usage: %v", err)
@@ -748,24 +522,24 @@ func (s *ModpackService) DeleteModpack(ctx context.Context, req *connect.Request
 			fmt.Errorf("cannot delete modpack: currently in use by servers: %s", strings.Join(serverNames, ", ")))
 	}
 
-	// Get modpack files
 	files, err := s.store.GetIndexedModpackFiles(ctx, modpackID)
 	if err != nil {
 		s.log.Error("Failed to get modpack files: %v", err)
 	}
 
-	// Delete the physical ZIP file
-	if len(files) > 0 && files[0].DownloadURL != "" {
-		filePath := files[0].DownloadURL
-		if err := os.Remove(filePath); err != nil {
+	if len(files) > 0 && files[0].DownloadUrl != "" {
+		filePath := files[0].DownloadUrl
+		// Only delete archives stored inside panel modpack storage
+		if !s.insideModpackStorage(filePath) {
+			s.log.Debug("Not deleting modpack file outside panel storage: %s", filePath)
+		} else if err := os.Remove(filePath); err != nil {
 			s.log.Error("Failed to delete modpack file %s: %v", filePath, err)
-			// Continue with database deletion even if file deletion fails
+			// Proceed with database delete even if file removal fails
 		} else {
 			s.log.Info("Deleted modpack file: %s", filePath)
 		}
 	}
 
-	// Delete from database
 	if err := s.store.DeleteIndexedModpack(ctx, modpackID); err != nil {
 		s.log.Error("Failed to delete modpack from database: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to delete modpack"))
@@ -777,24 +551,21 @@ func (s *ModpackService) DeleteModpack(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-// ToggleFavorite toggles modpack favorite status
+// Toggles modpack favorite status
 func (s *ModpackService) ToggleFavorite(ctx context.Context, req *connect.Request[v1.ToggleFavoriteRequest]) (*connect.Response[v1.ToggleFavoriteResponse], error) {
 	modpackID := req.Msg.Id
 
-	// Check if already favorited
 	isFavorited, err := s.store.IsModpackFavorited(ctx, modpackID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to check favorite status"))
 	}
 
 	if isFavorited {
-		// Remove favorite
 		if err := s.store.RemoveModpackFavorite(ctx, modpackID); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to remove favorite"))
 		}
 	} else {
-		// Add favorite
-		if err := s.store.AddModpackFavorite(ctx, modpackID); err != nil {
+		if err := s.store.CreateModpackFavorite(ctx, &v1.ModpackFavorite{ModpackId: modpackID}); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to add favorite"))
 		}
 	}
@@ -805,85 +576,55 @@ func (s *ModpackService) ToggleFavorite(ctx context.Context, req *connect.Reques
 	}), nil
 }
 
-// ListFavorites lists favorite modpacks
+// Lists favorite modpacks
 func (s *ModpackService) ListFavorites(ctx context.Context, req *connect.Request[v1.ListFavoritesRequest]) (*connect.Response[v1.ListFavoritesResponse], error) {
-	modpacks, err := s.store.ListFavoriteModpacks(ctx)
+	favorites, err := s.store.ListFavoriteModpacks(ctx)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to list favorites"))
 	}
 
-	// Convert to proto format
-	protoModpacks := make([]*v1.IndexedModpack, len(modpacks))
-	for i, modpack := range modpacks {
-		javaVersionInt, _ := strconv.Atoi(modpack.JavaVersion)
-
-		protoModpacks[i] = &v1.IndexedModpack{
-			Id:             modpack.ID,
-			IndexerId:      modpack.IndexerID,
-			Indexer:        modpack.Indexer,
-			Name:           modpack.Name,
-			Slug:           modpack.Slug,
-			Summary:        modpack.Summary,
-			Description:    modpack.Description,
-			LogoUrl:        modpack.LogoURL,
-			WebsiteUrl:     modpack.WebsiteURL,
-			DownloadCount:  int32(modpack.DownloadCount),
-			Categories:     modpack.Categories,
-			GameVersions:   modpack.GameVersions,
-			ModLoaders:     modpack.ModLoaders,
-			LatestFileId:   modpack.LatestFileID,
-			DateCreated:    timestamppb.New(modpack.DateCreated),
-			DateModified:   timestamppb.New(modpack.DateModified),
-			DateReleased:   timestamppb.New(modpack.DateReleased),
-			McVersion:      modpack.MCVersion,
-			JavaVersion:    int32(javaVersionInt),
-			DockerImage:    modpack.DockerImage,
-			RecommendedRam: int32(modpack.RecommendedRAM),
-			IsFavorited:    true, // All returned modpacks are favorited
+	// Skip orphaned favorites missing a modpack record
+	modpacks := make([]*v1.IndexedModpack, 0, len(favorites))
+	for _, fav := range favorites {
+		if fav.Modpack == nil {
+			continue
 		}
+		fav.Modpack.IsFavorited = true
+		modpacks = append(modpacks, fav.Modpack)
 	}
 
 	return connect.NewResponse(&v1.ListFavoritesResponse{
-		Modpacks: protoModpacks,
+		Modpacks: modpacks,
 	}), nil
 }
 
-// GetIndexerStatus gets indexer status
+// Returns indexer availability and indexed modpack counts
 func (s *ModpackService) GetIndexerStatus(ctx context.Context, req *connect.Request[v1.GetIndexerStatusRequest]) (*connect.Response[v1.GetIndexerStatusResponse], error) {
-	// Get global settings to check API key
 	globalSettings, _, err := s.store.GetGlobalSettings(ctx)
 	if err != nil {
 		s.log.Error("Failed to get global settings: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get global settings"))
 	}
 
-	apiKeyConfigured := false
-	if globalSettings.CFAPIKey != nil && *globalSettings.CFAPIKey != "" {
-		apiKeyConfigured = true
-	}
-
-	// Get all modpacks and count
 	modpacksByIndexer := make(map[string]int32)
 	totalModpacks := int32(0)
-
-	// Get all modpacks from database to count by indexer
-	allModpacks, totalCount, err := s.store.ListIndexedModpacks(ctx, 0, 10000)
-	if err == nil {
-		totalModpacks = int32(totalCount)
-
-		// Count by indexer
-		for _, modpack := range allModpacks {
-			if _, exists := modpacksByIndexer[modpack.Indexer]; !exists {
-				modpacksByIndexer[modpack.Indexer] = 0
-			}
-			modpacksByIndexer[modpack.Indexer]++
+	if counts, err := s.store.CountIndexedModpacksByIndexer(ctx); err == nil {
+		for indexer, count := range counts {
+			modpacksByIndexer[indexer] = int32(count)
+			totalModpacks += int32(count)
 		}
 	}
 
+	// Check indexer credentials unless using the central index
 	indexersAvailable := map[string]bool{
-		"fuego":    apiKeyConfigured,
-		"modrinth": true, // Modrinth doesn't require API key
-		"manual":   true, // Manual uploads always available
+		indexers.ManualIndexer: true,
+	}
+	for _, info := range indexers.Indexers() {
+		available := true
+		if indexers.CredentialRequired(info) {
+			available = propertyValueByKey(globalSettings, info.CredentialProperty) != ""
+		}
+		indexersAvailable[info.Name] = available
 	}
 
 	return connect.NewResponse(&v1.GetIndexerStatusResponse{
@@ -893,11 +634,10 @@ func (s *ModpackService) GetIndexerStatus(ctx context.Context, req *connect.Requ
 	}), nil
 }
 
-// SyncModpackFiles syncs modpack files
+// Syncs available file versions for an indexed modpack
 func (s *ModpackService) SyncModpackFiles(ctx context.Context, req *connect.Request[v1.SyncModpackFilesRequest]) (*connect.Response[v1.SyncModpackFilesResponse], error) {
 	modpackID := req.Msg.Id
 
-	// Get the modpack to determine its indexer
 	modpack, err := s.store.GetIndexedModpack(ctx, modpackID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("modpack not found"))
@@ -908,35 +648,16 @@ func (s *ModpackService) SyncModpackFiles(ctx context.Context, req *connect.Requ
 		return nil, err
 	}
 
-	// Get files from the indexer
-	files, err := indexerClient.GetModpackFiles(ctx, modpack.IndexerID)
+	files, err := indexerClient.GetModpackFiles(ctx, modpack.IndexerId, "", "")
 	if err != nil {
 		s.log.Error("Failed to get modpack files: %v", err)
 		return nil, mapIndexerError(err, "failed to get modpack files")
 	}
 
-	// Store files in database
 	synced := 0
 	for _, file := range files {
-		// Convert to JSON strings for storage
-		gameVersionsJSON, _ := json.Marshal(file.GameVersions)
-
-		dbFile := &storage.IndexedModpackFile{
-			ID:               file.ID,
-			ModpackID:        modpackID,
-			DisplayName:      file.DisplayName,
-			FileName:         file.FileName,
-			FileDate:         file.FileDate,
-			FileLength:       file.FileLength,
-			ReleaseType:      file.ReleaseType,
-			DownloadURL:      file.DownloadURL,
-			GameVersions:     string(gameVersionsJSON),
-			ModLoader:        file.ModLoader,
-			ServerPackFileID: file.ServerPackFileID,
-		}
-
-		if err := s.store.UpsertIndexedModpackFile(ctx, dbFile); err != nil {
-			s.log.Error("Failed to store modpack file %s: %v", file.ID, err)
+		if err := s.store.UpsertIndexedModpackFile(ctx, file); err != nil {
+			s.log.Error("Failed to store modpack file %s: %v", file.Id, err)
 			continue
 		}
 		synced++
@@ -946,4 +667,20 @@ func (s *ModpackService) SyncModpackFiles(ctx context.Context, req *connect.Requ
 		SyncedCount: int32(synced),
 		Message:     fmt.Sprintf("Synced %d of %d files", synced, len(files)),
 	}), nil
+}
+
+// Reports whether path is a local file inside {DataDir}/modpacks
+func (s *ModpackService) insideModpackStorage(path string) bool {
+	if s.config == nil || strings.Contains(path, "://") {
+		return false
+	}
+	root, err := filepath.Abs(filepath.Join(s.config.Storage.DataDir, "modpacks"))
+	if err != nil {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil || abs == root {
+		return false
+	}
+	return files.Within(root, abs)
 }
