@@ -99,7 +99,9 @@ func NewServer(store *storage.Store, docker *docker.Client, sender *command.Send
 
 	downloadManager := transfer.NewDownloadManager(cfg.Storage.TempDir, uploadTTL, log)
 
-	completion := command.NewCompletion(log, store, sender, metricsCollector, bus)
+	// Initialize command completion service backed by the JVM agent
+	completion := command.NewCompletion(log)
+	completion.SetAgent(agentHub)
 
 	wsHub := ws.NewHub(logStreamer, authManager, enforcer, store, docker, sender, metricsCollector, rec, log, completion)
 	go wsHub.Run()

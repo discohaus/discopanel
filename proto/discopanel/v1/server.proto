@@ -580,24 +580,29 @@ message GetServerMetricsHistoryResponse {
   int32 resolution = 2; // bucket seconds actually served
 }
 
-// A token parsed from a command string
+// One selectable completion suggestion
 message CommandToken {
   string text = 1;
   bool is_optional = 2;
   bool is_argument = 3;
   bool is_static = 4;
   bool is_player = 5;
+  string tooltip = 6;
 }
 
 // Request for command completions
 message GetCommandCompletionsRequest {
   string id = 1;
   string command = 2;
+  optional int32 cursor = 3;
 }
 
 // Response for command completions
 message GetCommandCompletionsResponse {
   repeated CommandToken tokens = 1;
+  int32 replace_start = 2;
+  int32 replace_end = 3;
+  repeated string usage_hints = 4;
 }
 
 // Request to check if command completion is available

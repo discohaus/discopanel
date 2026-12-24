@@ -3,8 +3,9 @@ package command
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
+
+	"github.com/discohaus/discopanel/pkg/logger"
 )
 
 func TestSenderRejectsControlCharacters(t *testing.T) {
@@ -22,27 +23,16 @@ func TestSenderRejectsControlCharacters(t *testing.T) {
 	}
 }
 
-func TestEngineCacheLockAndRemoveRaceFree(t *testing.T) {
-	cache := NewEngineCache()
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			unlock := cache.Lock("srv-1")
-			cache.SetEngine("srv-1", nil)
-			unlock()
-		}()
-		go func() {
-			defer wg.Done()
-			cache.RemoveEngine("srv-1")
-		}()
+func TestCompletionRejectsControlCharacters(t *testing.T) {
+	comp := NewCompletion(logger.New())
+	agent := &completionAgentStub{connected: true}
+	comp.SetAgent(agent)
+	for _, bad := range []string{"help\nop attacker", "help\rop attacker", "help\x00op"} {
+		if _, err := comp.GetCompletion(context.Background(), "srv-1", bad, nil); !errors.Is(err, ErrInvalidCommand) {
+			t.Fatalf("GetCompletion(%q) err = %v, want ErrInvalidCommand", bad, err)
+		}
 	}
-	wg.Wait()
-
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if len(cache.locks) != 0 {
-		t.Fatalf("leaked locks: %d", len(cache.locks))
+	if agent.calls != 0 {
+		t.Fatalf("expected invalid commands to be rejected before calling agent, got %d calls", agent.calls)
 	}
 }
