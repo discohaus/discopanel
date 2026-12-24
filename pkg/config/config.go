@@ -177,8 +177,9 @@ type DatabaseConfig struct {
 }
 
 type MinecraftConfig struct {
-	ResetGlobal  bool           `mapstructure:"reset_global" json:"reset_global"`
-	GlobalConfig map[string]any `mapstructure:"global_config" json:"global_config"`
+	AsyncCommands []string       `mapstructure:"async_commands" json:"async_commands"`
+	ResetGlobal   bool           `mapstructure:"reset_global" json:"reset_global"`
+	GlobalConfig  map[string]any `mapstructure:"global_config" json:"global_config"`
 }
 
 type LoggingConfig struct {
@@ -305,6 +306,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("module.port_range_max", 8199)
 	v.SetDefault("module.doctor_enabled", true)
 
+	v.SetDefault("minecraft.async_commands", []string{"spark", "spark:spark"})
 	v.SetDefault("minecraft.reset_global", false)
 
 	v.SetDefault("logging.enabled", true)

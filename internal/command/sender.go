@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,7 +38,7 @@ func validateCommand(cmd string) error {
 	return nil
 }
 
-// Agent console interface used when RCON is unavailable
+// Runtime agent hub's console path for commands and chat
 type ConsoleAgent interface {
 	Connected(serverID string) bool
 	SendConsole(ctx context.Context, serverID, command string) error
@@ -45,20 +46,23 @@ type ConsoleAgent interface {
 }
 
 type Sender struct {
-	store    *storage.Store
-	docker   *docker.Client
-	config   *config.Config
-	agent    ConsoleAgent
-	rec      *metrics.Recorder
-	streamer *logger.LogStreamer
+	store         *storage.Store
+	docker        *docker.Client
+	asyncCommands [][]string
+	agent         ConsoleAgent
+	rec           *metrics.Recorder
+	streamer      *logger.LogStreamer
 }
 
 func NewSender(store *storage.Store, dockerClient *docker.Client, cfg *config.Config) *Sender {
-	return &Sender{
-		store:  store,
-		docker: dockerClient,
-		config: cfg,
+	s := &Sender{store: store, docker: dockerClient}
+	for _, entry := range cfg.Minecraft.AsyncCommands {
+		words := strings.Fields(strings.TrimPrefix(strings.TrimSpace(entry), "/"))
+		if len(words) > 0 {
+			s.asyncCommands = append(s.asyncCommands, words)
+		}
 	}
+	return s
 }
 
 // Sets agent hub after construction
@@ -202,6 +206,22 @@ func (s *Sender) sendViaAgent(ctx context.Context, serverID, command string) (st
 	return "", nil
 }
 
+// RCON can return before asynchronous replies arrive. Match whole words
+// but preserve the original arguments when forwarding to the console.
+func (s *Sender) asyncConsoleCommand(command string) (string, bool) {
+	if strings.ContainsAny(command, "\r\n") {
+		return "", false
+	}
+	line := strings.TrimPrefix(strings.TrimSpace(command), "/")
+	words := strings.Fields(line)
+	for _, prefix := range s.asyncCommands {
+		if len(words) >= len(prefix) && slices.EqualFunc(words[:len(prefix)], prefix, strings.EqualFold) {
+			return line, true
+		}
+	}
+	return "", false
+}
+
 func (s *Sender) SendCommand(ctx context.Context, serverID string, command string) (string, error) {
 	if err := validateCommand(command); err != nil {
 		return "", err
@@ -221,6 +241,12 @@ func (s *Sender) SendCommand(ctx context.Context, serverID string, command strin
 	}
 
 	agentAvailable := s.agent != nil && s.agent.Connected(serverID)
+
+	if agentAvailable {
+		if line, ok := s.asyncConsoleCommand(command); ok {
+			return s.sendViaAgent(ctx, serverID, line)
+		}
+	}
 
 	if serverCfg.EnableRcon != nil && !*serverCfg.EnableRcon {
 		if agentAvailable {

@@ -130,6 +130,14 @@ proxy:
 
 # Minecraft server global configuration defaults
 minecraft:
+  # Send matching commands through the runtime console when connected.
+  # Replies appear in the server log. Without an agent, normal RCON rules apply.
+  # Match whole words, ignoring case. "plugin report" also matches "plugin report full".
+  # This list replaces the defaults. Use [] to disable or set the comma-separated
+  # DISCOPANEL_MINECRAFT_ASYNC_COMMANDS environment variable. Restart the panel to apply.
+  async_commands:
+    - spark
+    - spark:spark
   reset_global: false
   # Default values match built-in server settings
   global_config: # Specifying any of these settings will override the global config default when it is first made, or existing if `reset_global` is `true`
