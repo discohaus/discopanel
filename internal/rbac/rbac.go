@@ -3,6 +3,7 @@ package rbac
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/casbin/casbin/v3"
 	"github.com/casbin/casbin/v3/model"
@@ -41,9 +42,14 @@ func permission(p []string) *v1.Permission {
 	return perm
 }
 
-// Wraps Casbin enforcer for role-based access control
+// Wraps Casbin SyncedEnforcer for role-based access control.
+// mu guards compound multi-step mutations (SetPermissionsForRole, RenameRole,
+// SeedDefaultPolicies, LoadPolicy) so readers never observe partial or
+// transient zero-permission states, and protects iteration over GetPolicy()'s
+// returned slice from concurrent policy mutations.
 type Enforcer struct {
-	enforcer *casbin.Enforcer
+	mu       sync.RWMutex
+	enforcer *casbin.SyncedEnforcer
 }
 
 // Creates GORM-backed Casbin enforcer without running Casbin auto-migrate
@@ -76,7 +82,7 @@ m = g(r.sub, p.sub) && (p.res == "*" || r.res == p.res) && (p.act == "*" || r.ac
 		return nil, fmt.Errorf("failed to create casbin model: %w", err)
 	}
 
-	e, err := casbin.NewEnforcer(m, adapter)
+	e, err := casbin.NewSyncedEnforcer(m, adapter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create casbin enforcer: %w", err)
 	}
@@ -86,6 +92,13 @@ m = g(r.sub, p.sub) && (p.res == "*" || r.res == p.res) && (p.act == "*" || r.ac
 	}
 
 	return &Enforcer{enforcer: e}, nil
+}
+
+// Reloads policies from the database
+func (e *Enforcer) LoadPolicy() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.enforcer.LoadPolicy()
 }
 
 // Default permission pair seeded for a role
@@ -105,6 +118,9 @@ func readGrants(resources ...optionsv1.ResourceType) []grant {
 
 // Seeds default permissions for built-in roles
 func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	browse := []optionsv1.ResourceType{
 		optionsv1.ResourceType_RESOURCE_TYPE_SERVERS,
 		optionsv1.ResourceType_RESOURCE_TYPE_SERVER_PROPERTIES,
@@ -186,6 +202,9 @@ func (e *Enforcer) SeedDefaultPolicies(anonymousEnabled bool) error {
 
 // Checks if any role permits action on target object
 func (e *Enforcer) Enforce(roles []string, resource optionsv1.ResourceType, action optionsv1.ActionType, objectID string) (bool, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
 	for _, role := range roles {
 		allowed, err := e.enforcer.Enforce(role, resourceName(resource), actionName(action), objectID)
 		if err != nil {
@@ -200,6 +219,9 @@ func (e *Enforcer) Enforce(roles []string, resource optionsv1.ResourceType, acti
 
 // Checks if any role permits action on any object
 func (e *Enforcer) EnforceAny(roles []string, resource optionsv1.ResourceType, action optionsv1.ActionType) (bool, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
 	res, act := resourceName(resource), actionName(action)
 	for _, role := range roles {
 		policies, err := e.enforcer.GetFilteredPolicy(0, role)
@@ -220,6 +242,9 @@ func (e *Enforcer) EnforceAny(roles []string, resource optionsv1.ResourceType, a
 
 // Returns all permissions assigned to a role
 func (e *Enforcer) GetPermissionsForRole(role string) []*v1.Permission {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
 	policies, err := e.enforcer.GetFilteredPolicy(0, role)
 	if err != nil {
 		return nil
@@ -235,15 +260,21 @@ func (e *Enforcer) GetPermissionsForRole(role string) []*v1.Permission {
 
 // Replaces permissions for a non-admin role
 func (e *Enforcer) SetPermissionsForRole(role string, perms []*v1.Permission) error {
-	if strings.ToLower(role) == "admin" {
+	if strings.EqualFold(role, "admin") {
 		return fmt.Errorf("cannot modify admin role permissions")
 	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	if _, err := e.enforcer.RemoveFilteredPolicy(0, role); err != nil {
 		return err
 	}
 
 	for _, p := range perms {
+		if p == nil {
+			continue
+		}
 		objectID := p.ObjectId
 		if objectID == "" {
 			objectID = "*"
@@ -262,6 +293,13 @@ func (e *Enforcer) RenameRole(oldName, newName string) error {
 	if strings.EqualFold(oldName, "admin") || strings.EqualFold(newName, "admin") {
 		return fmt.Errorf("cannot modify admin role permissions")
 	}
+	if oldName == newName {
+		return nil
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	policies, err := e.enforcer.GetFilteredPolicy(0, oldName)
 	if err != nil {
 		return err
@@ -282,6 +320,9 @@ func (e *Enforcer) RenameRole(oldName, newName string) error {
 
 // Returns all permissions grouped by role name
 func (e *Enforcer) GetPermissionMatrix() map[string][]*v1.Permission {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
 	policies, err := e.enforcer.GetPolicy()
 	if err != nil {
 		return nil
