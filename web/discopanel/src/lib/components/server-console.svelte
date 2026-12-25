@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
+	import { getAbortSignal, onDestroy, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { rpcClient, silentCallOptions } from '$lib/api/rpc-client';
 	import { create } from '@bufbuild/protobuf';
@@ -35,18 +35,25 @@
 	} from '@lucide/svelte';
 	import * as Tooltip from '$lib/components/ui/tooltip/index.js';
 	import { mode } from 'mode-watcher';
-	import { parseMinecraftColors, themedAnsiConverter } from '$lib/ansi-console';
+	import { renderConsoleLineHtml, themedAnsiConverter } from '$lib/ansi-console';
 	import { statusMeta, isUp, TONE_BG } from '$lib/server-status';
 	import { wsClient } from '$lib/stores/websocket.svelte';
 	import { registerRefresh } from '$lib/stores/refresh';
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { ConfirmDialog } from '$lib/components/app';
 
+	interface RenderedLogEntry {
+		uid: number;
+		entry: LogEntry;
+		html: string;
+	}
+
 	let ansiConverter = $derived(themedAnsiConverter(mode.current));
 
 	let { server, active = false }: { server: Server; active?: boolean } = $props();
 
-	let logEntries = $state<LogEntry[]>([]);
+	let nextLogUid = 0;
+	let logEntries = $state.raw<RenderedLogEntry[]>([]);
 	let command = $state('');
 	let loading = $state(false);
 	let commandInFlight = $state(false);
@@ -200,6 +207,32 @@
 	onDestroy(() => {
 		untrack(() => cleanupWebSocket());
 		if (commandTimeout) clearTimeout(commandTimeout);
+		clearCompletionTimers();
+	});
+
+	function renderLogs(logs: LogEntry[]): RenderedLogEntry[] {
+		const capped = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
+		const converter = ansiConverter;
+		return capped.map((entry) => ({
+			uid: nextLogUid++,
+			entry,
+			html: renderConsoleLineHtml(converter, entry.message)
+		}));
+	}
+
+	// Re-render cached log HTML only when the theme changes
+	let lastAnsiConverter = untrack(() => ansiConverter);
+	$effect(() => {
+		const converter = ansiConverter;
+		if (converter === lastAnsiConverter) return;
+		lastAnsiConverter = converter;
+		untrack(() => {
+			if (logEntries.length === 0) return;
+			logEntries = logEntries.map((item) => ({
+				...item,
+				html: renderConsoleLineHtml(converter, item.entry.message)
+			}));
+		});
 	});
 
 	// Subscribe to WebSocket while console tab is active
@@ -258,15 +291,18 @@
 
 		const unsubLogs = wsClient.onLogs((serverId, logs) => {
 			if (serverId === server.id) {
-				logEntries = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
+				logEntries = renderLogs(logs);
 			}
 		});
 
 		const unsubLogEntry = wsClient.onLogEntry((serverId, logs) => {
 			if (serverId === server.id && logs.length > 0) {
-				const combined = [...logEntries, ...logs];
+				const appended = renderLogs(logs);
+				const overflow = logEntries.length + appended.length - MAX_LOG_ENTRIES;
 				logEntries =
-					combined.length > MAX_LOG_ENTRIES ? combined.slice(-MAX_LOG_ENTRIES) : combined;
+					overflow > 0
+						? [...logEntries.slice(overflow), ...appended]
+						: [...logEntries, ...appended];
 				if (!autoScroll) unseenLines += logs.length;
 			}
 		});
@@ -352,7 +388,7 @@
 			// Ignore stale responses after server switch or reconnect
 			if (requestedId !== server.id || (background && streamLive)) return;
 			const logs = response.logs || [];
-			logEntries = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
+			logEntries = renderLogs(logs);
 		} catch (error) {
 			if (!background) console.error('Failed to fetch logs:', error);
 		} finally {
@@ -400,13 +436,16 @@
 			completionSupported = false;
 			return;
 		}
+		const signal = getAbortSignal();
 		const req = create(IsCommandCompletionAvailableRequestSchema, { id: serverId });
 		rpcClient.server
-			.isCommandCompletionAvailable(req, silentCallOptions)
+			.isCommandCompletionAvailable(req, { ...silentCallOptions, signal })
 			.then((res) => {
+				if (signal.aborted || server.id !== serverId) return;
 				completionSupported = res.available;
 			})
 			.catch(() => {
+				if (signal.aborted || server.id !== serverId) return;
 				completionSupported = false;
 			});
 	});
@@ -422,6 +461,20 @@
 	// Input string matching the pending completion request
 	let pendingCompletionCmd = '';
 	let completionAnswered = false;
+	const COMPLETION_DEBOUNCE_MS = 120;
+	let completionTimer: ReturnType<typeof setTimeout> | null = null;
+	let completionFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function clearCompletionTimers() {
+		if (completionTimer) {
+			clearTimeout(completionTimer);
+			completionTimer = null;
+		}
+		if (completionFallbackTimer) {
+			clearTimeout(completionFallbackTimer);
+			completionFallbackTimer = null;
+		}
+	}
 
 	function toggleCompletion() {
 		completionEnabled = !completionEnabled;
@@ -431,6 +484,7 @@
 	}
 
 	function clearCompletions() {
+		clearCompletionTimers();
 		pendingCompletionCmd = '';
 		completionTokens = [];
 		showCompletions = false;
@@ -438,6 +492,7 @@
 
 	$effect(() => {
 		const currentCmd = command;
+		const serverId = server.id;
 		if (
 			!completionSupported ||
 			!completionEnabled ||
@@ -448,38 +503,65 @@
 			clearCompletions();
 			return;
 		}
-		untrack(() => fetchCompletions(currentCmd));
+		const signal = getAbortSignal();
+		clearCompletionTimers();
+		completionTimer = setTimeout(() => {
+			completionTimer = null;
+			if (signal.aborted || server.id !== serverId || command !== currentCmd) return;
+			untrack(() => fetchCompletions(serverId, currentCmd, signal));
+		}, COMPLETION_DEBOUNCE_MS);
+		return () => {
+			clearCompletionTimers();
+		};
 	});
 
 	// Ignore completion results for outdated input
 	function handleCompletionResult(cmd: string, tokens: CommandToken[]) {
 		if (!cmd || cmd !== pendingCompletionCmd) return;
+		if (completionFallbackTimer) {
+			clearTimeout(completionFallbackTimer);
+			completionFallbackTimer = null;
+		}
 		completionAnswered = true;
 		completionTokens = tokens;
 		selectedTokenIndex = 0;
 		showCompletions = tokens.length > 0;
 	}
 
-	function fetchCompletions(cmd: string) {
+	function fetchCompletions(serverId: string, cmd: string, signal: AbortSignal) {
 		pendingCompletionCmd = cmd;
 		completionAnswered = false;
-		if (!wsClient.sendCommandCompletions(server.id, cmd)) {
-			fetchCompletionsViaRpc(cmd);
+		if (!wsClient.sendCommandCompletions(serverId, cmd)) {
+			fetchCompletionsViaRpc(serverId, cmd, signal);
 			return;
 		}
 		// Fall back to RPC if WebSocket times out
-		setTimeout(() => {
-			if (pendingCompletionCmd === cmd && !completionAnswered) fetchCompletionsViaRpc(cmd);
+		completionFallbackTimer = setTimeout(() => {
+			completionFallbackTimer = null;
+			if (
+				!signal.aborted &&
+				server.id === serverId &&
+				pendingCompletionCmd === cmd &&
+				!completionAnswered
+			) {
+				fetchCompletionsViaRpc(serverId, cmd, signal);
+			}
 		}, 500);
 	}
 
-	async function fetchCompletionsViaRpc(cmd: string) {
+	async function fetchCompletionsViaRpc(serverId: string, cmd: string, signal: AbortSignal) {
 		try {
-			const req = create(GetCommandCompletionsRequestSchema, { id: server.id, command: cmd });
-			const res = await rpcClient.server.getCommandCompletions(req, silentCallOptions);
+			const req = create(GetCommandCompletionsRequestSchema, { id: serverId, command: cmd });
+			const res = await rpcClient.server.getCommandCompletions(req, {
+				...silentCallOptions,
+				signal
+			});
+			if (signal.aborted || server.id !== serverId || command !== cmd) return;
 			handleCompletionResult(cmd, res.tokens);
 		} catch {
-			if (pendingCompletionCmd === cmd) clearCompletions();
+			if (!signal.aborted && server.id === serverId && pendingCompletionCmd === cmd) {
+				clearCompletions();
+			}
 		}
 	}
 
@@ -629,7 +711,7 @@
 	}
 
 	function downloadLogs() {
-		const logText = logEntries.map((entry) => entry.message).join('\n');
+		const logText = logEntries.map(({ entry }) => entry.message).join('\n');
 		const blob = new Blob([logText], { type: 'text/plain' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
@@ -927,7 +1009,7 @@
 				</div>
 			{:else}
 				<div class="font-mono text-xs leading-relaxed text-terminal-foreground">
-					{#each logEntries as entry, i (i)}
+					{#each logEntries as { uid, entry, html } (uid)}
 						<div
 							class="log-line break-all whitespace-pre-wrap"
 							data-type={entry.source === 'command' || entry.source === 'command_output'
@@ -935,7 +1017,7 @@
 								: entry.level}
 						>
 							<!-- eslint-disable-next-line svelte/no-at-html-tags -->
-							{@html ansiConverter.toHtml(parseMinecraftColors(entry.message))}
+							{@html html}
 						</div>
 					{/each}
 				</div>
