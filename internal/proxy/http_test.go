@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -136,6 +137,68 @@ func waitForActiveConns(t *testing.T, st *RouteStats, want int64) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("ActiveConns = %d, want %d", st.ActiveConns.Load(), want)
+}
+
+func TestHTTPKeepAliveAfterUpgradeResponse(t *testing.T) {
+	for _, owner := range []string{OwnerPanel, OwnerModule} {
+		for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+			t.Run(fmt.Sprintf("%s/%d", owner, status), func(t *testing.T) {
+				const host = "panel.example.com"
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/ws" {
+						if !isWebSocketRequest(r) {
+							t.Error("backend did not receive upgrade request")
+						}
+						w.WriteHeader(status)
+						return
+					}
+					if r.Header.Get("Upgrade") != "" || r.Header.Get("X-Forwarded-Proto") != "http" {
+						t.Errorf("unexpected follow-up headers: %v", r.Header)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				})
+				sock := startRouteProxyTest(t, &Config{}, owner, host, handler)
+				// Use one socket so the client cannot silently reconnect between requests.
+				conn, err := net.DialTimeout("tcp", sock.listener.Addr().String(), 5*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				reader := bufio.NewReader(conn)
+				for _, path := range []string{"/ws", "/health"} {
+					req, err := http.NewRequest(http.MethodGet, "http://"+sock.listener.Addr().String()+path, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Host = host
+					want := http.StatusNoContent
+					if path == "/ws" {
+						req.Header.Set("Connection", "Upgrade")
+						req.Header.Set("Upgrade", "websocket")
+						want = status
+					}
+					if err := req.Write(conn); err != nil {
+						t.Fatal(err)
+					}
+					resp, err := http.ReadResponse(reader, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if resp.StatusCode != want {
+						t.Fatalf("%s: got %d, want %d", path, resp.StatusCode, want)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestWebSocketUpgradeSuccessAndStats(t *testing.T) {
