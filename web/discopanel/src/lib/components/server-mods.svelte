@@ -7,7 +7,7 @@
 	import { EmptyState, ConfirmDialog } from '$lib/components/app';
 	import { Loader2, Upload, Download, Trash2, Package, Search, X } from '@lucide/svelte';
 	import { rpcClient } from '$lib/api/rpc-client';
-	import { modsDirectoryFor } from '$lib/stores/loaders';
+	import { onMount } from 'svelte';
 	import { notify } from '$lib/stores/activity.svelte';
 	import type { Server, Mod } from '$lib/proto/discopanel/v1/storage_pb';
 	import { formatBytes } from '$lib/utils';
@@ -16,10 +16,10 @@
 
 	interface Props {
 		server: Server;
-		active?: boolean;
+		modsDirectory: string;
 	}
 
-	let { server, active = false }: Props = $props();
+	let { server, modsDirectory }: Props = $props();
 
 	let mods = $state<Mod[]>([]);
 	let loading = $state(true);
@@ -33,35 +33,12 @@
 	let filterText = $state('');
 	let dragActive = $state(false);
 
-	let hasLoaded = false;
-	let previousServerId = $state(server.id);
-
-	// Resolve mods or plugins directory from backend registry
-	let modsDirectory = $state('mods');
-	$effect(() => {
-		modsDirectoryFor(server.modLoader).then((dir) => (modsDirectory = dir));
-	});
-
-	// Reset state when server changes
-	$effect(() => {
-		if (server.id !== previousServerId) {
-			previousServerId = server.id;
-			mods = [];
-			loading = true;
-			uploading = false;
-			filterText = '';
-			hasLoaded = false;
-		}
-	});
-
-	$effect(() => {
-		if (active && !hasLoaded) {
-			hasLoaded = true;
-			loadMods();
-		}
+	onMount(() => {
+		void loadMods();
 	});
 
 	async function loadMods() {
+		if (!canHaveMods()) return;
 		try {
 			loading = true;
 			const response = await rpcClient.mod.listMods({ serverId: server.id });
@@ -321,7 +298,7 @@
 				<EmptyState
 					icon={Package}
 					title="No mod support"
-					description="Vanilla servers run without mods. Switch the server to a modded loader to install some."
+					description="Switch to a loader that supports mods or plugins to install them."
 				/>
 			</div>
 		{:else if loading}
