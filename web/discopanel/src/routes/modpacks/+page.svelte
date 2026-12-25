@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { Button } from '$lib/components/ui/button';
@@ -36,7 +36,7 @@
 	import { SearchModpacksRequestSchema } from '$lib/proto/discopanel/v1/modpack_pb';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { loadModLoaders } from '$lib/stores/loaders';
-	import { debounce } from 'lodash-es';
+	import { debounce } from '$lib/utils/debounce';
 	import { uploadFile, cancelUpload, type UploadProgress } from '$lib/utils/chunked-upload';
 	import { formatBytes } from '$lib/utils';
 
@@ -86,6 +86,11 @@
 	onMount(() => {
 		initialLoad();
 		return registerRefresh(refreshView);
+	});
+
+	onDestroy(() => {
+		autoSearch.cancel();
+		syncModpacks.cancel();
 	});
 
 	async function initialLoad() {
