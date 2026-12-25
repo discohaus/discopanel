@@ -28,6 +28,7 @@ type Session struct {
 	closed   chan struct{}
 	cancel   context.CancelFunc
 	once     sync.Once
+	dispatch sync.Mutex
 }
 
 // Returns outbound message channel for the stream handler
@@ -47,6 +48,9 @@ func (s *Session) close() {
 			s.cancel()
 		}
 		close(s.closed)
+		// Drain any dispatch already in progress before resetting metrics.
+		s.dispatch.Lock()
+		s.dispatch.Unlock()
 	})
 }
 
@@ -57,9 +61,10 @@ type Hub struct {
 	rec       *Recorder
 	log       *logger.Logger
 
-	mu       sync.Mutex
-	sessions map[string]*Session
-	sink     ConsoleSink
+	transitions sync.Mutex
+	mu          sync.Mutex
+	sessions    map[string]*Session
+	sink        ConsoleSink
 }
 
 func NewHub(collector *Collector, bus *events.Bus, rec *Recorder, log *logger.Logger) *Hub {
@@ -97,12 +102,15 @@ func (h *Hub) Attach(serverID, dataPath string, hello *agentv1.Hello, cancel con
 		closed:   make(chan struct{}),
 		cancel:   cancel,
 	}
+	h.transitions.Lock()
+	defer h.transitions.Unlock()
 	h.mu.Lock()
 	old := h.sessions[serverID]
-	h.sessions[serverID] = sess
+	delete(h.sessions, serverID)
 	h.mu.Unlock()
 	if old != nil {
 		old.close()
+		h.collector.SetAgentConnected(serverID, false)
 	}
 	// Load saved exit timestamp to ignore replayed exits
 	if stamp := readExitAck(dataPath); !stamp.IsZero() {
@@ -110,24 +118,34 @@ func (h *Hub) Attach(serverID, dataPath string, hello *agentv1.Hello, cancel con
 	}
 	h.collector.SetAgentConnected(serverID, true)
 	h.collector.ApplyAgentHello(serverID, hello)
+	h.mu.Lock()
+	h.sessions[serverID] = sess
+	h.mu.Unlock()
 	h.log.Info("agent: session attached for server %s (runtime %s, %s MC %s)",
 		serverID, hello.GetVersion(), hello.GetLoader(), hello.GetMcVersion())
 	return sess
 }
 
-// Unregisters session unless already replaced by a newer one
+// Disconnect invalidates the current session on token revocation or rotation.
+func (h *Hub) Disconnect(serverID string) {
+	h.Detach(serverID, nil)
+}
+
+// Detach only removes the named session, unless nil means disconnect any session.
 func (h *Hub) Detach(serverID string, sess *Session) {
+	h.transitions.Lock()
+	defer h.transitions.Unlock()
 	h.mu.Lock()
-	current := h.sessions[serverID] == sess
-	if current {
-		delete(h.sessions, serverID)
+	current := h.sessions[serverID]
+	if current == nil || (sess != nil && current != sess) {
+		h.mu.Unlock()
+		return
 	}
+	delete(h.sessions, serverID)
 	h.mu.Unlock()
-	sess.close()
-	if current {
-		h.collector.SetAgentConnected(serverID, false)
-		h.log.Info("agent: session detached for server %s", serverID)
-	}
+	current.close()
+	h.collector.SetAgentConnected(serverID, false)
+	h.log.Info("agent: session detached for server %s", serverID)
 }
 
 // Reports whether an agent session is connected
@@ -144,11 +162,21 @@ func (h *Hub) sendToAgent(ctx context.Context, serverID string, msg *agentv1.Pan
 	if sess == nil {
 		return fmt.Errorf("no agent session for server %s", serverID)
 	}
+	return sess.send(ctx, msg)
+}
+
+func (sess *Session) send(ctx context.Context, msg *agentv1.PanelMessage) error {
+	serverID := sess.ServerID
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
 	case sess.sendCh <- msg:
-		return nil
+		select {
+		case <-sess.closed:
+			return fmt.Errorf("agent session for server %s is closing", serverID)
+		default:
+			return nil
+		}
 	case <-sess.closed:
 		return fmt.Errorf("agent session for server %s is closing", serverID)
 	case <-ctx.Done():
@@ -156,16 +184,6 @@ func (h *Hub) sendToAgent(ctx context.Context, serverID string, msg *agentv1.Pan
 	case <-timer.C:
 		return fmt.Errorf("agent session for server %s is not draining", serverID)
 	}
-}
-
-// Returns data path for connected session or empty string
-func (h *Hub) sessionDataPath(serverID string) string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if sess := h.sessions[serverID]; sess != nil {
-		return sess.DataPath
-	}
-	return ""
 }
 
 // Sends a console command to server stdin via agent
@@ -183,17 +201,25 @@ func (h *Hub) SendChat(ctx context.Context, serverID, sender, message string) er
 }
 
 // Acknowledges exit report so runtime stops replaying it
-func (h *Hub) ackExit(ctx context.Context, serverID string, exitedAtUnixMs int64) {
-	err := h.sendToAgent(ctx, serverID, &agentv1.PanelMessage{Payload: &agentv1.PanelMessage_ExitAck{
+func (h *Hub) ackExit(ctx context.Context, sess *Session, exitedAtUnixMs int64) {
+	err := sess.send(ctx, &agentv1.PanelMessage{Payload: &agentv1.PanelMessage_ExitAck{
 		ExitAck: &agentv1.ExitAck{ExitedAtUnixMs: exitedAtUnixMs},
 	}})
 	if err != nil {
-		h.log.Debug("agent: exit ack for server %s not sent: %v", serverID, err)
+		h.log.Debug("agent: exit ack for server %s not sent: %v", sess.ServerID, err)
 	}
 }
 
 // Dispatches one agent message to collector and event bus
-func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.AgentMessage) {
+func (h *Hub) HandleMessage(ctx context.Context, sess *Session, msg *agentv1.AgentMessage) {
+	sess.dispatch.Lock()
+	defer sess.dispatch.Unlock()
+	select {
+	case <-sess.closed:
+		return
+	default:
+	}
+	serverID := sess.ServerID
 	switch p := msg.GetPayload().(type) {
 	case *agentv1.AgentMessage_Hello:
 		// JVM hello indicates the javaagent has attached
@@ -244,13 +270,13 @@ func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.A
 		if fresh {
 			// Save ack timestamp before sending ack to avoid duplicates
 			if ms := p.Exited.GetExitedAtUnixMs(); ms > 0 {
-				if err := writeExitAck(h.sessionDataPath(serverID), time.UnixMilli(ms)); err != nil {
+				if err := writeExitAck(sess.DataPath, time.UnixMilli(ms)); err != nil {
 					h.log.Debug("agent: exit ack stamp for server %s not written: %v", serverID, err)
 				}
 			}
 		}
 		// Send ack asynchronously so receive loop never blocks
-		go h.ackExit(ctx, serverID, p.Exited.GetExitedAtUnixMs())
+		go h.ackExit(ctx, sess, p.Exited.GetExitedAtUnixMs())
 
 	case *agentv1.AgentMessage_ProcSample:
 		h.collector.ApplyAgentProc(serverID, p.ProcSample)

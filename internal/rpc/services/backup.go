@@ -148,7 +148,7 @@ func (s *ServerService) RestoreBackup(ctx context.Context, req *connect.Request[
 	if req.Msg.FileName == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid backup name"))
 	}
-	archivePath, err := files.ResolveUnder(dir, req.Msg.FileName)
+	archivePath, err := files.ResolveUserPath(dir, req.Msg.FileName)
 	if err != nil || archivePath == filepath.Clean(dir) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid backup name"))
 	}
@@ -229,6 +229,10 @@ func restoreBackupArchive(ctx context.Context, archivePath, dataPath string) err
 
 	for _, entry := range entries {
 		name := entry.Name()
+		if files.IsStatePath(name) {
+			rollback()
+			return fs.ErrPermission
+		}
 		if name == stagingName || name == rollbackName {
 			continue
 		}
