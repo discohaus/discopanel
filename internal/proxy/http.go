@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/discohaus/discopanel/pkg/logger"
+	"golang.org/x/net/http/httpguts"
 )
 
 // Context key for TLS terminated connections
@@ -86,20 +88,78 @@ func newHTTPLane(log *logger.Logger, trustedEdge bool, stats func(string) *Route
 	}
 }
 
-// Tracks response bytes written to the client
+// Tracks response bytes written to the client and hijacked upgrade traffic
 type countingWriter struct {
 	http.ResponseWriter
-	n *atomic.Int64
+	st *RouteStats
 }
 
 func (w *countingWriter) Write(b []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(b)
-	w.n.Add(int64(n))
+	if n > 0 {
+		w.st.BytesToClient.Add(int64(n))
+	}
 	return n, err
 }
 
 // Exposes underlying ResponseWriter for ResponseController flushing
 func (w *countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Wraps hijacked connections so upgraded protocol traffic is counted in RouteStats
+func (w *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	var pending []byte
+	if brw != nil && brw.Reader != nil {
+		if n := brw.Reader.Buffered(); n > 0 {
+			pending = make([]byte, n)
+			_, _ = io.ReadFull(brw.Reader, pending)
+		}
+	}
+	return &countingConn{
+		Conn:      conn,
+		pending:   pending,
+		toBackend: &w.st.BytesToBackend,
+		toClient:  &w.st.BytesToClient,
+	}, brw, nil
+}
+
+// Tracks bytes read from and written to a hijacked client connection
+type countingConn struct {
+	net.Conn
+	pending   []byte
+	toBackend *atomic.Int64
+	toClient  *atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	if len(c.pending) > 0 {
+		n := copy(p, c.pending)
+		c.pending = c.pending[n:]
+		c.toBackend.Add(int64(n))
+		return n, nil
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.toBackend.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.toClient.Add(int64(n))
+	}
+	return n, err
+}
+
+// Propagates TCP half-close through the wrapped connection
+func (c *countingConn) CloseWrite() error {
+	return closeConnWrite(c.Conn)
+}
 
 // Tracks request body bytes sent to the backend
 type countingReader struct {
@@ -152,9 +212,10 @@ func (p *httpLane) stop() {
 	}
 }
 
-// Reports whether the request is a WebSocket upgrade
+// Reports whether the request is an HTTP/1.1 WebSocket upgrade
 func isWebSocketRequest(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	return httpguts.HeaderValuesContainsToken(r.Header["Connection"], "Upgrade") &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
 
 // Routes incoming HTTP requests to matching backends
@@ -183,22 +244,15 @@ func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	st.ActiveConns.Add(1)
 	defer st.ActiveConns.Add(-1)
 
-	if isWebSocketRequest(r) {
-		p.handleWebSocket(w, r, route, st)
-		return
-	}
-
 	r.Body = &countingReader{ReadCloser: r.Body, n: &st.BytesToBackend}
-	p.proxyFor(route).ServeHTTP(&countingWriter{ResponseWriter: w, n: &st.BytesToClient}, r)
-}
-
-func routeProxyKey(route *Route) proxyKey {
-	return proxyKey{addr: route.BackendAddr(), h2c: route.OwnerKind == OwnerPanel}
+	// HTTP/2 cleartext cannot negotiate HTTP/1.1 101 Switching Protocols upgrades
+	useH2C := route.OwnerKind == OwnerPanel && !isWebSocketRequest(r)
+	p.proxyFor(route, useH2C).ServeHTTP(&countingWriter{ResponseWriter: w, st: st}, r)
 }
 
 // Returns the cached reverse proxy for a backend
-func (p *httpLane) proxyFor(route *Route) *httputil.ReverseProxy {
-	key := routeProxyKey(route)
+func (p *httpLane) proxyFor(route *Route, h2c bool) *httputil.ReverseProxy {
+	key := proxyKey{addr: route.BackendAddr(), h2c: h2c}
 
 	p.proxiesMutex.Lock()
 	defer p.proxiesMutex.Unlock()
@@ -233,9 +287,13 @@ func (p *httpLane) proxyFor(route *Route) *httputil.ReverseProxy {
 // Evicts cached reverse proxies unused by active routes
 func (p *httpLane) pruneProxies() {
 	p.routesMutex.RLock()
-	live := make(map[proxyKey]bool, len(p.routesMap))
+	live := make(map[proxyKey]bool, len(p.routesMap)*2)
 	for _, route := range p.routesMap {
-		live[routeProxyKey(route)] = true
+		addr := route.BackendAddr()
+		live[proxyKey{addr: addr, h2c: false}] = true
+		if route.OwnerKind == OwnerPanel {
+			live[proxyKey{addr: addr, h2c: true}] = true
+		}
 	}
 	p.routesMutex.RUnlock()
 
@@ -251,54 +309,6 @@ func (p *httpLane) pruneProxies() {
 			t.CloseIdleConnections()
 		}
 	}
-}
-
-// Proxies WebSocket upgrade connections over raw TCP
-func (p *httpLane) handleWebSocket(w http.ResponseWriter, r *http.Request, route *Route, st *RouteStats) {
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		p.logger.Error("WebSocket: ResponseWriter doesn't support hijacking")
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	clientConn, clientRW, err := hijacker.Hijack()
-	if err != nil {
-		p.logger.Error("WebSocket: Failed to hijack connection: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	defer clientConn.Close()
-
-	backendAddr := route.BackendAddr()
-	backendConn, err := net.DialTimeout("tcp", backendAddr, 5*time.Second)
-	if err != nil {
-		p.logger.Error("WebSocket: Failed to connect to backend %s: %v", backendAddr, err)
-		clientConn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
-		return
-	}
-	defer backendConn.Close()
-
-	// Write forwarding headers and replay upgrade request
-	p.stampForwarded(r, r.Header)
-	if err := r.Write(backendConn); err != nil {
-		p.logger.Error("WebSocket: Failed to forward upgrade request: %v", err)
-		return
-	}
-
-	// Flush buffered client bytes before starting raw relay
-	if buffered := clientRW.Reader.Buffered(); buffered > 0 {
-		pending, _ := clientRW.Reader.Peek(buffered)
-		if _, err := backendConn.Write(pending); err != nil {
-			p.logger.Error("WebSocket: Failed to flush buffered client data: %v", err)
-			return
-		}
-		clientRW.Reader.Discard(buffered)
-		st.BytesToBackend.Add(int64(buffered))
-	}
-
-	p.logger.Debug("WebSocket connection established: %s -> %s", r.RemoteAddr, backendAddr)
-	st.countRelay(clientConn, backendConn)
 }
 
 // Replaces the HTTP route table
