@@ -50,6 +50,14 @@ var downloadClient = &http.Client{
 	Timeout: 0,
 	// Attach hub headers while guarding outgoing dials
 	Transport: hub.Transport(netguard.NewTransport(true)),
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		// net/http copies the initial context, including its hub permission.
+		*req = *req.WithContext(netguard.WithLoopback(req.Context(), hub.IsHubURL(req.URL)))
+		return nil
+	},
 }
 
 // Throttles download progress callbacks to every three seconds
