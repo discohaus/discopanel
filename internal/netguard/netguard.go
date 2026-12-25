@@ -22,12 +22,26 @@ type loopbackKey struct{}
 type privateKey struct{}
 
 // Returned when dialing a blocked address
-var ErrBlockedAddress = errors.New("target address is blocked (loopback, private, link-local or metadata)")
+var ErrBlockedAddress = errors.New("target address is blocked (loopback, private, special-use or metadata)")
 
 // Cloud metadata IPs outside standard link-local ranges
 var metadataAddrs = []netip.Addr{
 	netip.MustParseAddr("fd00:ec2::254"),
 	netip.MustParseAddr("100.100.100.200"),
+}
+
+// Shared space is also used by private networks such as Tailscale.
+var sharedSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// Never permit translation prefixes that could reach a blocked IPv4 destination.
+var blockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // This network
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // Benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved, including limited broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64
+	netip.MustParsePrefix("64:ff9b:1::/48"), // Local-use NAT64
+	netip.MustParsePrefix("100::/64"),       // Discard-only
 }
 
 // Hostname suffixes reserved for local or internal networks
@@ -58,6 +72,17 @@ func WithAllowPrivate(ctx context.Context) context.Context {
 	return WithPrivate(ctx, true)
 }
 
+type permissions struct {
+	loopback bool
+	private  bool
+}
+
+func permissionsFrom(ctx context.Context) permissions {
+	loopback, _ := ctx.Value(loopbackKey{}).(bool)
+	private, _ := ctx.Value(privateKey{}).(bool)
+	return permissions{loopback, private}
+}
+
 // Checks resolved IP addresses before opening outgoing sockets
 func DialControl(ctx context.Context, _, address string, _ syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
@@ -68,9 +93,8 @@ func DialControl(ctx context.Context, _, address string, _ syscall.RawConn) erro
 	if err != nil {
 		return fmt.Errorf("guarded dial: %w", err)
 	}
-	allowLoopback, _ := ctx.Value(loopbackKey{}).(bool)
-	allowPrivate, _ := ctx.Value(privateKey{}).(bool)
-	if BlockedWith(addr, allowLoopback, allowPrivate) {
+	p := permissionsFrom(ctx)
+	if BlockedWith(addr, p.loopback, p.private) {
 		return ErrBlockedAddress
 	}
 	return nil
@@ -96,10 +120,15 @@ func BlockedWith(a netip.Addr, allowLoopback, allowPrivate bool) bool {
 			return true
 		}
 	}
+	for _, prefix := range blockedPrefixes {
+		if prefix.Contains(a) {
+			return true
+		}
+	}
 	if a.IsLoopback() {
 		return !allowLoopback
 	}
-	if a.IsPrivate() {
+	if a.IsPrivate() || sharedSpace.Contains(a) {
 		return !allowPrivate
 	}
 	return false
@@ -140,13 +169,8 @@ func TargetsPrivate(raw string) bool {
 		return false
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap().WithZone("")
-		for _, m := range metadataAddrs {
-			if addr == m {
-				return false
-			}
-		}
-		return addr.IsPrivate()
+		// Only targets that become reachable with private permission qualify.
+		return Blocked(addr, false) && !BlockedWith(addr, false, true)
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return false
@@ -168,16 +192,34 @@ func TargetsPrivateOrLoopback(raw string) bool {
 	return TargetsLoopback(raw) || TargetsPrivate(raw)
 }
 
-// Uses default transport when an HTTP proxy is configured
+// A reused connection skips DialControl. Keep direct pools separate so a
+// request can never borrow a connection opened with broader permissions.
 type transport struct {
-	guarded http.RoundTripper
+	direct  map[permissions]*http.Transport
+	proxied *http.Transport
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if proxy, err := http.ProxyFromEnvironment(req); err == nil && proxy != nil {
-		return http.DefaultTransport.RoundTrip(req)
+	p := permissionsFrom(req.Context())
+	proxy, err := t.proxied.Proxy(req)
+	if err == nil && proxy == nil {
+		return t.direct[p].RoundTrip(req)
 	}
-	return t.guarded.RoundTrip(req)
+	// The configured proxy resolves hostnames and enforces its own DNS policy.
+	// Check literal destinations here, since the socket connects to the proxy.
+	if err == nil {
+		host := strings.TrimSuffix(req.URL.Hostname(), ".")
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil && BlockedWith(addr, p.loopback, p.private) {
+			err = ErrBlockedAddress
+		}
+	}
+	if err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+	return t.proxied.RoundTrip(req)
 }
 
 // Returns an HTTP transport that validates dialed IP addresses
@@ -192,12 +234,22 @@ func NewTransport(keepAlives bool) http.RoundTripper {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		guarded = base.Clone()
 	}
+	guarded.DisableKeepAlives = !keepAlives
+	proxied := guarded.Clone()
+	proxied.Proxy = http.ProxyFromEnvironment
 	guarded.Proxy = nil
 	guarded.DialContext = (&net.Dialer{
 		Timeout:        30 * time.Second,
 		KeepAlive:      30 * time.Second,
 		ControlContext: DialControl,
 	}).DialContext
-	guarded.DisableKeepAlives = !keepAlives
-	return &transport{guarded: guarded}
+	return &transport{
+		proxied: proxied,
+		direct: map[permissions]*http.Transport{
+			{}:                              guarded,
+			{loopback: true}:                guarded.Clone(),
+			{private: true}:                 guarded.Clone(),
+			{loopback: true, private: true}: guarded.Clone(),
+		},
+	}
 }
