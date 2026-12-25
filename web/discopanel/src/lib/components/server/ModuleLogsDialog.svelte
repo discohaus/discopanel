@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Dialog, DialogContent, DialogHeader, DialogTitle } from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip/index.js';
@@ -31,28 +31,58 @@
 	let pollingInterval: ReturnType<typeof setInterval> | null = null;
 	let tailLines = $state(500);
 	let fetching = $state(false);
+	let fetchGeneration = 0;
+	let lastModuleId: string | null = null;
 
 	let statusMeta = $derived(moduleStatusMeta(module.status));
 
 	// Load logs on open and poll while visible
 	$effect(() => {
-		if (open) {
-			fetchLogs();
-			startPolling();
-		} else {
-			stopPolling();
-			logEntries = [];
-			autoScroll = true;
+		const isOpen = open;
+		const moduleId = module.id;
+		const tail = tailLines;
+
+		if (!isOpen) {
+			untrack(() => {
+				fetchGeneration++;
+				fetching = false;
+				stopPolling();
+				logEntries = [];
+				autoScroll = true;
+				lastModuleId = null;
+			});
+			return;
 		}
+
+		untrack(() => {
+			if (lastModuleId !== null && lastModuleId !== moduleId) {
+				logEntries = [];
+				autoScroll = true;
+			}
+			lastModuleId = moduleId;
+			fetchLogs(moduleId, tail);
+			startPolling(moduleId, tail);
+		});
+
+		return () => {
+			fetchGeneration++;
+			fetching = false;
+			stopPolling();
+		};
 	});
 
 	onDestroy(() => {
 		stopPolling();
 	});
 
-	function startPolling() {
+	function startPolling(targetModuleId: string, targetTail: number) {
 		if (!pollingInterval) {
-			pollingInterval = setInterval(fetchLogs, 3000);
+			pollingInterval = setInterval(() => {
+				if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+					return;
+				}
+				fetchLogs(targetModuleId, targetTail);
+			}, 3000);
 		}
 	}
 
@@ -66,11 +96,16 @@
 	// Scroll to bottom when auto-scroll is enabled
 	$effect(() => {
 		if (logEntries.length > 0 && autoScroll && scrollAreaRef) {
+			let cancelled = false;
+			const el = scrollAreaRef;
 			queueMicrotask(() => {
-				if (scrollAreaRef) {
-					scrollAreaRef.scrollTop = scrollAreaRef.scrollHeight;
+				if (!cancelled && el) {
+					el.scrollTop = el.scrollHeight;
 				}
 			});
+			return () => {
+				cancelled = true;
+			};
 		}
 	});
 
@@ -94,7 +129,7 @@
 		autoScroll = true;
 	}
 
-	async function fetchLogs() {
+	async function fetchLogs(targetModuleId = module.id, targetTail = tailLines) {
 		if (fetching) return;
 
 		// Skip log fetch while module container is creating
@@ -102,20 +137,25 @@
 			return;
 		}
 
+		const generation = ++fetchGeneration;
 		fetching = true;
 		try {
 			const response = await rpcClient.module.getModuleLogs(
 				{
-					id: module.id,
-					tail: tailLines
+					id: targetModuleId,
+					tail: targetTail
 				},
 				silentCallOptions
 			);
+			if (generation !== fetchGeneration) return;
 			logEntries = response.logs || [];
 		} catch (error) {
+			if (generation !== fetchGeneration) return;
 			console.error('Failed to fetch module logs:', error);
 		} finally {
-			fetching = false;
+			if (generation === fetchGeneration) {
+				fetching = false;
+			}
 		}
 	}
 
@@ -176,7 +216,6 @@
 					</span>
 					<select
 						bind:value={tailLines}
-						onchange={fetchLogs}
 						title="Lines of history to keep"
 						class="h-6 rounded border border-terminal-foreground/10 bg-transparent px-1.5 font-mono text-[11px] text-terminal-foreground/60 focus:outline-none"
 					>
@@ -190,7 +229,7 @@
 								<Button
 									size="icon"
 									variant="ghost"
-									onclick={fetchLogs}
+									onclick={() => fetchLogs()}
 									disabled={fetching}
 									class="size-6.5 text-terminal-foreground/45 hover:bg-terminal-foreground/10 hover:text-terminal-foreground"
 								>
