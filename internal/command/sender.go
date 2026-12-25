@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	storage "github.com/discohaus/discopanel/internal/db"
@@ -22,13 +23,46 @@ import (
 )
 
 var (
-	ErrEmptyCommand   = errors.New("command is required")
-	ErrInvalidCommand = errors.New("command contains invalid control characters")
-	ErrEmptyMessage   = errors.New("message is required")
-	ErrServerNotFound = errors.New("server not found")
-	ErrNoContainer    = errors.New("server has no container")
-	ErrNotRunning     = errors.New("server is not running")
+	ErrEmptyCommand          = errors.New("command is required")
+	ErrInvalidCommand        = errors.New("command contains invalid control characters")
+	ErrEmptyMessage          = errors.New("message is required")
+	ErrServerNotFound        = errors.New("server not found")
+	ErrNoContainer           = errors.New("server has no container")
+	ErrNotRunning            = errors.New("server is not running")
+	ErrRCONResponseUncertain = errors.New("command was sent via rcon, but no response was received; command may have been executed")
 )
+
+const defaultRCONTimeout = 5 * time.Second
+
+// rconPreTransmitError marks an RCON failure guaranteed to have occurred before
+// any command bytes were written to the socket, making agent fallback safe.
+type rconPreTransmitError struct {
+	err error
+}
+
+func (e *rconPreTransmitError) Error() string { return e.err.Error() }
+func (e *rconPreTransmitError) Unwrap() error { return e.err }
+
+func isRCONPreTransmitError(err error) bool {
+	var pre *rconPreTransmitError
+	return errors.As(err, &pre)
+}
+
+// rconTrackingConn tracks whether any command bytes have been written after
+// RCON authentication completes.
+type rconTrackingConn struct {
+	net.Conn
+	inCommandPhase atomic.Bool
+	commandWritten atomic.Bool
+}
+
+func (c *rconTrackingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if c.inCommandPhase.Load() && n > 0 {
+		c.commandWritten.Store(true)
+	}
+	return n, err
+}
 
 // Rejects commands with newline or null bytes
 func validateCommand(cmd string) error {
@@ -52,6 +86,8 @@ type Sender struct {
 	agent         ConsoleAgent
 	rec           *metrics.Recorder
 	streamer      *logger.LogStreamer
+	resolveIP     func(ctx context.Context, containerID string) (string, error)
+	rconTimeout   time.Duration
 }
 
 func NewSender(store *storage.Store, dockerClient *docker.Client, cfg *config.Config) *Sender {
@@ -84,7 +120,7 @@ func SendCommand(ctx context.Context, RCONHost string, RCONPort int, RCONPasswor
 	var dialer net.Dialer
 	sock, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(RCONHost, strconv.Itoa(RCONPort)))
 	if err != nil {
-		return "", fmt.Errorf("failed to establish connection: %w", err)
+		return "", &rconPreTransmitError{err: fmt.Errorf("failed to establish connection: %w", err)}
 	}
 	// Enforce context deadline on socket I/O
 	if deadline, ok := ctx.Deadline(); ok {
@@ -101,20 +137,37 @@ func SendCommand(ctx context.Context, RCONHost string, RCONPort int, RCONPasswor
 		}
 	}()
 
-	// NewConn closes the socket on auth failure
-	conn, err := rcon.NewConn(sock, RCONPassword, rcon.CharSetLatin1)
+	tracked := &rconTrackingConn{Conn: sock}
+
+	// NewConn closes the socket on auth failure; no command bytes are sent during auth
+	conn, err := rcon.NewConn(tracked, RCONPassword, rcon.CharSetLatin1)
 	if err != nil {
-		return "", ctxOrErr(ctx, err)
+		return "", &rconPreTransmitError{err: ctxOrErr(ctx, err)}
 	}
 	defer conn.Close()
 
+	if err := ctx.Err(); err != nil {
+		return "", &rconPreTransmitError{err: err}
+	}
+
+	// Any bytes written from here on belong to the command transmission phase
+	tracked.inCommandPhase.Store(true)
+
 	output, err := conn.SendCommand(command)
 	if err != nil {
-		return "", ctxOrErr(ctx, err)
+		cause := ctxOrErr(ctx, err)
+		if !tracked.commandWritten.Load() {
+			return "", &rconPreTransmitError{err: cause}
+		}
+		return "", fmt.Errorf("%w: %w", ErrRCONResponseUncertain, cause)
 	}
 	// Treat closed connection before response as error
 	if conn.IsClosed() {
-		return "", ctxOrErr(ctx, errors.New("rcon connection closed before the response completed"))
+		cause := ctxOrErr(ctx, errors.New("rcon connection closed before the response completed"))
+		if !tracked.commandWritten.Load() {
+			return "", &rconPreTransmitError{err: cause}
+		}
+		return "", fmt.Errorf("%w: %w", ErrRCONResponseUncertain, cause)
 	}
 	return output, nil
 }
@@ -222,6 +275,16 @@ func (s *Sender) asyncConsoleCommand(command string) (string, bool) {
 	return "", false
 }
 
+func (s *Sender) containerIP(ctx context.Context, containerID string) (string, error) {
+	if s.resolveIP != nil {
+		return s.resolveIP(ctx, containerID)
+	}
+	if s.docker == nil {
+		return "", errors.New("docker client is not configured")
+	}
+	return s.docker.ContainerIP(ctx, containerID)
+}
+
 func (s *Sender) SendCommand(ctx context.Context, serverID string, command string) (string, error) {
 	if err := validateCommand(command); err != nil {
 		return "", err
@@ -273,21 +336,28 @@ func (s *Sender) SendCommand(ctx context.Context, serverID string, command strin
 		rconPassword = *serverCfg.RconPassword
 	}
 
-	ip, err := s.docker.ContainerIP(ctx, server.ContainerId)
+	ip, err := s.containerIP(ctx, server.ContainerId)
 	if err != nil {
-		if agentAvailable {
+		if agentAvailable && ctx.Err() == nil {
 			return s.sendViaAgent(ctx, serverID, command)
 		}
 		return "", fmt.Errorf("failed to resolve container ip: %w", err)
 	}
 
-	rconCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	timeout := s.rconTimeout
+	if timeout <= 0 {
+		timeout = defaultRCONTimeout
+	}
+	rconCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	output, err := SendCommand(rconCtx, ip, rconPort, rconPassword, command)
 	if err != nil {
-		// Fall back to agent stdin when RCON fails
-		if agentAvailable {
+		// Only fall back to agent stdin when RCON failed before transmitting the command
+		if agentAvailable && ctx.Err() == nil && isRCONPreTransmitError(err) {
 			return s.sendViaAgent(ctx, serverID, command)
+		}
+		if errors.Is(err, ErrRCONResponseUncertain) {
+			return "", err
 		}
 		return "", fmt.Errorf("rcon command failed: %w", err)
 	}
