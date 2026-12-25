@@ -79,14 +79,15 @@ func NewUploadStreamHandler(uploadManager *transfer.UploadManager, authManager *
 			switch {
 			case errors.Is(err, transfer.ErrSessionNotFound), errors.Is(err, transfer.ErrSessionExpired):
 				status = http.StatusNotFound
-			case errors.Is(err, transfer.ErrSessionCompleted):
+			case errors.Is(err, transfer.ErrSessionCompleted), errors.Is(err, transfer.ErrUploadConflict):
 				status = http.StatusConflict
 			case errors.Is(err, transfer.ErrInvalidOffset), errors.Is(err, transfer.ErrFileTooLarge):
 				status = http.StatusBadRequest
 			}
+			received, _, _, _, _, _, _ := uploadManager.GetSessionStatus(sessionID)
 			writeChunkResponse(w, status, &v1.UploadChunkResponse{
 				SessionId:     sessionID,
-				BytesReceived: offset + bytesWritten,
+				BytesReceived: received,
 			})
 			return
 		}
