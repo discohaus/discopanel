@@ -690,6 +690,10 @@ func (m *Manager) isPausedFast(serverID string) bool {
 func (m *Manager) writeAgentSpec(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties) error {
 	enabled := cfg == nil || cfg.EnableAgent == nil || *cfg.EnableAgent
 	if !enabled {
+		if err := m.store.SetAgentTokenHash(ctx, server.Id, ""); err != nil {
+			return fmt.Errorf("failed to revoke agent token: %w", err)
+		}
+		server.AgentTokenHash = ""
 		return runtimespec.WriteAgentSpec(server.DataPath, &v1.AgentSpec{Version: 1, Enabled: false})
 	}
 
@@ -708,11 +712,12 @@ func (m *Manager) writeAgentSpec(ctx context.Context, server *v1.Server, cfg *v1
 	}
 	token := "dpa_" + hex.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(token))
-	server.AgentTokenHash = hex.EncodeToString(sum[:])
-	if err := m.store.UpdateServerFields(ctx, server.Id, map[string]any{"agent_token_hash": server.AgentTokenHash}); err != nil {
+	hash := hex.EncodeToString(sum[:])
+	if err := m.store.SetAgentTokenHash(ctx, server.Id, hash); err != nil {
 		return fmt.Errorf("failed to persist agent token hash: %w", err)
 	}
 
+	server.AgentTokenHash = hash
 	return runtimespec.WriteAgentSpec(server.DataPath, &v1.AgentSpec{
 		Version:  1,
 		Enabled:  true,
