@@ -50,7 +50,7 @@
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { runtimeTagMajor, publishedJavaMajor } from '$lib/utils';
 	import type { DockerImage } from '$lib/proto/discopanel/v1/minecraft_pb';
-	import { modpackUpdatePending, modpackSettingsHref } from '$lib/stores/modpack-updates.svelte';
+	import { modpackUpdatePending, gotoModpackSettings } from '$lib/stores/modpack-updates.svelte';
 	import StatusPanel from '$lib/components/server/overview/status-panel.svelte';
 	import ConnectionPanel from '$lib/components/server/overview/connection-panel.svelte';
 	import ResourcesPanel from '$lib/components/server/overview/resources-panel.svelte';
@@ -336,7 +336,7 @@
 		if (!serverId) {
 			return;
 		}
-		goto(modpackSettingsHref(serverId), { noScroll: true, keepFocus: true });
+		gotoModpackSettings(serverId, { noScroll: true, keepFocus: true });
 	}
 
 	async function copyServerId() {

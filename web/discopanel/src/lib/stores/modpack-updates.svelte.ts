@@ -15,8 +15,8 @@ export function modpackUpdatePending(server: Server): boolean {
 }
 
 // Links directly to the server modpack settings section
-export function modpackSettingsHref(serverId: string): string {
-	return resolve(`/servers/${serverId}`) + '?tab=settings#modpack';
+export function gotoModpackSettings(serverId: string, options?: Parameters<typeof goto>[1]) {
+	return goto(resolve(`/servers/${serverId}?tab=settings#modpack`), options);
 }
 
 // Dismisses the current update until a newer version appears
@@ -44,8 +44,7 @@ export function watchModpackUpdates(): () => void {
 				actions: [
 					{
 						label: 'Open',
-						// eslint-disable-next-line svelte/no-navigation-without-resolve -- base is resolved, only query varies
-						run: () => goto(modpackSettingsHref(server.id))
+						run: () => gotoModpackSettings(server.id)
 					},
 					{
 						label: 'Ignore',
