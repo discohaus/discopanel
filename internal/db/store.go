@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
 )
@@ -96,6 +97,10 @@ type Store struct {
 	db    *gorm.DB
 	cfg   *config.Config
 	drift []string
+
+	// Order final handshake checks and session attachment with token changes.
+	agentMu         sync.Mutex
+	disconnectAgent func(string)
 }
 
 // Max bind variables allowed per SQLite statement
@@ -164,6 +169,11 @@ func NewSQLiteStore(cfg *config.Config) (*Store, error) {
 	if err := store.migrate(context.Background()); err != nil {
 		return nil, fmt.Errorf("failed to migrate database: %w", err)
 	}
+	// Revoke credentials left by older versions, before agents can reconnect.
+	disabled := db.Model(&v1.ServerProperties{}).Select("server_id").Where("enable_agent = ?", false)
+	if err := db.Model(&v1.Server{}).Where("agent_token_hash != '' AND id IN (?)", disabled).UpdateColumn("agent_token_hash", "").Error; err != nil {
+		return nil, fmt.Errorf("failed to revoke disabled agents: %w", err)
+	}
 	for _, seed := range []func() error{
 		store.SeedSystemRoles,
 		store.SeedGlobalSettings,
@@ -204,10 +214,72 @@ func (s *Store) CreateServer(ctx context.Context, server *v1.Server) error {
 
 // Saves server and syncs its properties row
 func (s *Store) UpdateServer(ctx context.Context, server *v1.Server) error {
-	if err := s.db.WithContext(ctx).Save(server).Error; err != nil {
+	if err := s.db.WithContext(ctx).Omit("AgentTokenHash").Save(server).Error; err != nil {
 		return err
 	}
 	return s.SyncServerPropertiesWithServer(ctx, server)
+}
+
+// OnAgentTokenChange registers the session invalidator used after a successful commit.
+func (s *Store) OnAgentTokenChange(disconnect func(string)) {
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
+	s.disconnectAgent = disconnect
+}
+
+// WithAgentToken rechecks credentials after the unbounded wait for the hello.
+// A concurrent revocation either runs first or disconnects the attached session.
+func (s *Store) WithAgentToken(ctx context.Context, hash string, attach func(*v1.Server)) error {
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
+	server, err := s.GetServerByAgentTokenHash(ctx, hash)
+	if err != nil {
+		return err
+	}
+	attach(server)
+	return nil
+}
+
+// SetAgentTokenHash rotates or revokes the token. A stale provisioning run
+// must never issue a fresh token after a concurrent disable.
+func (s *Store) SetAgentTokenHash(ctx context.Context, id, hash string) error {
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
+	q := s.db.WithContext(ctx).Model(&v1.Server{}).Where("id = ?", id)
+	if hash != "" {
+		q = q.Where("NOT EXISTS (SELECT 1 FROM server_properties WHERE server_id = ? AND enable_agent = false)", id)
+	}
+	res := q.UpdateColumn("agent_token_hash", hash)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return errors.New("server missing or agent disabled")
+	}
+	if s.disconnectAgent != nil {
+		s.disconnectAgent(id)
+	}
+	return nil
+}
+
+// Commit the disable and revocation together, including for stopped servers.
+func (s *Store) UpdateServerProperties(ctx context.Context, row *v1.ServerProperties) error {
+	db := s.db.WithContext(ctx)
+	if row.ServerId == GlobalSettingsID || row.EnableAgent == nil || *row.EnableAgent {
+		return db.Omit(clause.Associations).Save(row).Error
+	}
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit(clause.Associations).Save(row).Error; err != nil {
+			return err
+		}
+		return tx.Model(&v1.Server{}).Where("id = ?", row.ServerId).UpdateColumn("agent_token_hash", "").Error
+	})
+	if err == nil && s.disconnectAgent != nil {
+		s.disconnectAgent(row.ServerId)
+	}
+	return err
 }
 
 // Deletes server and all child rows in a transaction

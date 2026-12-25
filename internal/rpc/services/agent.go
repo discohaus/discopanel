@@ -26,6 +26,7 @@ type AgentService struct {
 }
 
 func NewAgentService(store *storage.Store, hub *metrics.Hub, log *logger.Logger) *AgentService {
+	store.OnAgentTokenChange(hub.Disconnect)
 	return &AgentService{store: store, hub: hub, log: log}
 }
 
@@ -52,27 +53,19 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sess := s.hub.Attach(server.Id, server.DataPath, hello, cancel)
-	defer s.hub.Detach(server.Id, sess)
-
-	// Forward outbound panel commands concurrently with incoming telemetry
-	sendErr := make(chan error, 1)
-	go func() {
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case <-sess.Closed():
-				sendErr <- nil
-				return
-			case msg := <-sess.Outbound():
-				if err := stream.Send(msg); err != nil {
-					sendErr <- err
-					return
-				}
-			}
+	var sess *metrics.Session
+	err = s.store.WithAgentToken(sessCtx, server.AgentTokenHash, func(current *v1.Server) {
+		if current.Id == server.Id {
+			sess = s.hub.Attach(current.Id, current.DataPath, hello, cancel)
 		}
-	}()
+	})
+	if err != nil {
+		return s.tokenError(err)
+	}
+	if sess == nil {
+		return connect.NewError(connect.CodeUnauthenticated, errors.New("invalid agent token"))
+	}
+	defer s.hub.Detach(server.Id, sess)
 
 	// Read in a goroutine so context cancellation unblocks
 	recvMsg := make(chan *agentv1.AgentMessage)
@@ -94,8 +87,14 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 
 	for {
 		select {
-		case err := <-sendErr:
-			return err
+		case msg := <-sess.Outbound():
+			// Keep Send on the handler goroutine so it cannot race stream teardown.
+			if sessCtx.Err() != nil {
+				return nil
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
 		case <-sessCtx.Done():
 			return nil
 		case err := <-recvErr:
@@ -104,7 +103,7 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 			}
 			return err
 		case msg := <-recvMsg:
-			s.hub.HandleMessage(sessCtx, server.Id, msg)
+			s.hub.HandleMessage(sessCtx, sess, msg)
 		}
 	}
 }
@@ -117,12 +116,15 @@ func (s *AgentService) authenticate(ctx context.Context, authHeader string) (*v1
 	sum := sha256.Sum256([]byte(token))
 	server, err := s.store.GetServerByAgentTokenHash(ctx, hex.EncodeToString(sum[:]))
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("invalid agent token"))
-		}
-		// Return unavailable on database errors instead of invalid token
-		s.log.Error("agent: token lookup failed: %v", err)
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("token lookup failed, retry"))
+		return nil, s.tokenError(err)
 	}
 	return server, nil
+}
+
+func (s *AgentService) tokenError(err error) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return connect.NewError(connect.CodeUnauthenticated, errors.New("invalid agent token"))
+	}
+	s.log.Error("agent: token lookup failed: %v", err)
+	return connect.NewError(connect.CodeUnavailable, errors.New("token lookup failed, retry"))
 }

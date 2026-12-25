@@ -369,3 +369,49 @@ func TestFindWorldDirsGuardsRootAndLinks(t *testing.T) {
 		t.Fatalf("FindWorldDirs = %v, want only overworld", dirs)
 	}
 }
+
+func TestUserPathsAndArchivesExcludeRuntimeState(t *testing.T) {
+    base := t.TempDir()
+    secret := filepath.Join(base, ".discopanel", "agent.json")
+    mustWrite(t, secret, "private")
+    mustWrite(t, filepath.Join(base, "world", ".discopanel", "nested"), "private")
+    mustWrite(t, filepath.Join(base, "world", "level.dat"), "level")
+    mustSymlink(t, ".discopanel", filepath.Join(base, "state"))
+    mustSymlink(t, "../state/agent.json", filepath.Join(base, "world", "alias"))
+    mustSymlink(t, ".discopanel/missing", filepath.Join(base, "dangling"))
+    mustSymlink(t, "world/level.dat", filepath.Join(base, "level"))
+    if err := os.Link(secret, filepath.Join(base, "hardlink")); err != nil { t.Fatal(err) }
+    for _, name := range []string{
+        ".discopanel", "/.DISCOPANEL/", "world/../.discopanel/agent.json",
+        "world/.discopanel/nested", ".discopanel/../world", "a\\.discopanel\\agent.json",
+        "world/alias", "state/new", "dangling", "hardlink", "../outside",
+    } {
+        if _, err := ResolveUserPath(base, name); err == nil { t.Errorf("accepted private path %q", name) }
+        if _, err := CreateZipToWriter([]string{name}, base, io.Discard, true); err == nil { t.Errorf("archived private path %q", name) }
+    }
+    for _, name := range []string{"/world", "level", ".discopanel-old", "world/../server.properties"} {
+        if _, err := ResolveUserPath(base, name); err != nil { t.Errorf("rejected %q: %v", name, err) }
+    }
+    dest := filepath.Join(t.TempDir(), "backup.zip")
+    if _, err := CreateZipArchive([]string{"."}, base, dest, true); err != nil { t.Fatal(err) }
+    zr, err := zip.OpenReader(dest)
+    if err != nil { t.Fatal(err) }
+    defer zr.Close()
+    var levels int
+    for _, f := range zr.File {
+        if IsStatePath(f.Name) { t.Errorf("included %s", f.Name) }
+        if f.FileInfo().IsDir() { continue }
+        rc, err := f.Open()
+        if err != nil { t.Fatal(err) }
+        body, err := io.ReadAll(rc)
+        rc.Close()
+        if err != nil || string(body) != "level" { t.Errorf("unexpected entry %s: %q, %v", f.Name, body, err) }
+        levels++
+    }
+    if levels != 2 { t.Errorf("want level.dat and its safe link, got %d files", levels) }
+    for _, name := range []string{".discopanel/agent.json", "state/agent.json", "world/.DISCOPANEL/name", "world/alias", "hardlink"} {
+        archive := writeTestZip(t, []zipEntry{{name:name, body:"overwritten"}})
+        if _, err := ExtractArchive(t.Context(), archive, base, nil); err == nil { t.Errorf("extracted %q", name) }
+    }
+    if got, err := os.ReadFile(secret); err != nil || string(got) != "private" { t.Fatalf("state changed: %q, %v", got, err) }
+}
