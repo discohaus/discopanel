@@ -375,7 +375,7 @@ enum ModLoader {
   MOD_LOADER_CRUCIBLE = 27 [
     (discopanel.options.v1.value) = {
       label: "Crucible"
-      desc: "Legacy hybrid server implementation"
+      desc: "Forge and Bukkit hybrid for Minecraft 1.7.10"
     },
     (discopanel.options.v1.loader) = {
       category: MOD_LOADER_CATEGORY_OTHER
@@ -386,7 +386,7 @@ enum ModLoader {
   MOD_LOADER_GLOWSTONE = 28 [
     (discopanel.options.v1.value) = {
       label: "Glowstone"
-      desc: "Open-source Minecraft server implementation"
+      desc: "Open-source server implementation for Minecraft 1.12.2"
     },
     (discopanel.options.v1.loader) = {
       category: MOD_LOADER_CATEGORY_OTHER
@@ -396,7 +396,7 @@ enum ModLoader {
   MOD_LOADER_FTBA = 29 [
     (discopanel.options.v1.value) = {
       label: "Feed The Beast"
-      desc: "FTB modpack platform, upload the server files yourself"
+      desc: "FTB modpack installed from its server installer script"
     },
     (discopanel.options.v1.loader) = {
       category: MOD_LOADER_CATEGORY_MODPACK

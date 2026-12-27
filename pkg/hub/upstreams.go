@@ -10,6 +10,8 @@ type Upstream struct {
 	Name   string
 	Origin string
 	Prefix string
+	// Serves a single niche loader, skipped by health probes
+	Optional bool
 }
 
 // Known upstream service origins and index proxy prefixes
@@ -31,6 +33,14 @@ var Upstreams = []Upstream{
 	{Name: "forge-maven", Origin: "https://maven.minecraftforge.net", Prefix: "/forge/maven"},
 	{Name: "neoforge", Origin: "https://maven.neoforged.net", Prefix: "/neoforge"},
 	{Name: "ftb", Origin: "https://api.feed-the-beast.com", Prefix: "/ftb"},
+	{Name: "getbukkit", Origin: "https://getbukkit.org", Optional: true},
+	{Name: "pufferfish-ci", Origin: "https://ci.pufferfish.host", Optional: true},
+	{Name: "mohist", Origin: "https://api.mohistmc.com", Optional: true},
+	{Name: "magma", Origin: "https://magmafoundation.org", Optional: true},
+	{Name: "ketting", Origin: "https://reposilite.c0d3m4513r.com", Optional: true},
+	{Name: "sponge", Origin: "https://dl-api.spongepowered.org", Optional: true},
+	{Name: "limbo-ci", Origin: "https://ci.loohpjames.com", Optional: true},
+	{Name: "github-api", Origin: "https://api.github.com", Optional: true},
 }
 
 // Finds an upstream by name or panics if unknown
@@ -70,8 +80,16 @@ func ForgeFiles() string     { return Base("forge-files") }
 func ForgeMaven() string     { return Base("forge-maven") }
 func NeoForge() string       { return Base("neoforge") }
 func FTB() string            { return Base("ftb") }
+func GetBukkit() string      { return Base("getbukkit") }
+func PufferfishCI() string   { return Base("pufferfish-ci") }
+func Mohist() string         { return Base("mohist") }
+func Magma() string          { return Base("magma") }
+func Ketting() string        { return Base("ketting") }
+func Sponge() string         { return Base("sponge") }
+func LimboCI() string        { return Base("limbo-ci") }
+func GitHubAPI() string      { return Base("github-api") }
 
-// Returns sorted distinct hostnames contacted for upstream requests
+// Returns sorted distinct hostnames every install must reach
 func UpstreamHosts() []string {
 	st := current.Load()
 	hosts := make([]string, 0, len(Upstreams)+1)
@@ -79,7 +97,7 @@ func UpstreamHosts() []string {
 		hosts = append(hosts, st.index.Host)
 	}
 	for _, u := range Upstreams {
-		if st.indexOn && u.Prefix != "" {
+		if u.Optional || (st.indexOn && u.Prefix != "") {
 			continue
 		}
 		parsed, err := url.Parse(u.Origin)

@@ -795,10 +795,8 @@
 					</Select>
 					{#if selectedModpack}
 						<p class="text-xs text-muted-foreground">Mod loader comes from the modpack</p>
-					{:else if formData.modLoader === ModLoader.VANILLA}
-						<p class="text-xs text-muted-foreground">Plain Minecraft, no mod support</p>
-					{:else if selectedLoaderInfo?.supportsMods}
-						<p class="text-xs text-muted-foreground">This loader supports mods</p>
+					{:else if selectedLoaderInfo?.description}
+						<p class="text-xs text-muted-foreground">{selectedLoaderInfo.description}</p>
 					{/if}
 				</div>
 			</SectionCard>

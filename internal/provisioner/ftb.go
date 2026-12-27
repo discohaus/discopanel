@@ -3,6 +3,7 @@ package provisioner
 import (
 	"archive/zip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -95,6 +96,60 @@ func ftbInstallerRefDir(dataPath string) (int, int, bool) {
 		}
 	}
 	return 0, 0, false
+}
+
+// Marker older container images left naming the installed pack
+const legacyFTBMarker = ".ftb-installed"
+
+// Manifest the FTB server installer leaves beside the pack
+const ftbInstalledManifest = ".manifest.json"
+
+// Extracts FTB pack and version IDs from earlier install records
+func ftbInstalledRef(dataPath string) (int, int, bool) {
+	if marker, err := readDataFile(dataPath, legacyFTBMarker); err == nil {
+		pack, version, _ := strings.Cut(strings.TrimSpace(marker), "=")
+		packID, _ := strconv.Atoi(strings.TrimSpace(pack))
+		versionID, _ := strconv.Atoi(strings.TrimSpace(version))
+		if packID > 0 && versionID > 0 {
+			return packID, versionID, true
+		}
+	}
+	if raw, err := readDataFile(dataPath, ftbInstalledManifest); err == nil {
+		var manifest ftbServerManifest
+		if json.Unmarshal([]byte(raw), &manifest) == nil && manifest.ID > 0 && manifest.VersionID > 0 {
+			return manifest.ID, manifest.VersionID, true
+		}
+	}
+	return 0, 0, false
+}
+
+// Finds the FTB pack a data directory refers to
+func ftbDataDirRef(dataPath string) (int, int, bool) {
+	// Uploaded installer scripts win over earlier install records
+	if packID, versionID, ok := ftbInstallerRefDir(dataPath); ok {
+		return packID, versionID, true
+	}
+	return ftbInstalledRef(dataPath)
+}
+
+// Installs the FTB pack the data directory refers to
+func (p *Provisioner) installFTBA(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, force bool) (*Result, error) {
+	packID, versionID, ok := ftbDataDirRef(server.DataPath)
+	if !ok {
+		return nil, noBuildf("no FTB pack is referenced in the server data directory: upload the installer script from the pack's server files (install.sh or install.bat), or import the pack on the Modpacks page and create the server from it")
+	}
+	return p.installFTBRef(ctx, server, cfg, packID, versionID, force)
+}
+
+// Installs one FTB pack version and records its files
+func (p *Provisioner) installFTBRef(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, packID, versionID int, force bool) (*Result, error) {
+	p.progress(server, "installing FTB pack %d version %d from the FTB api...", packID, versionID)
+	files := newPackFileSet(server.DataPath)
+	result, err := p.installFTBPack(ctx, server, cfg, packID, versionID, packInstallOpts{force: force, files: files})
+	if result != nil {
+		result.PackFiles = files.list()
+	}
+	return result, err
 }
 
 // Parses FTB pack and version IDs from script content

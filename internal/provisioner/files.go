@@ -39,6 +39,9 @@ func (p *Provisioner) applyConfigFiles(ctx context.Context, server *v1.Server, c
 	if err := p.writeEULA(server); err != nil {
 		return err
 	}
+	if err := p.writeLoaderConfig(server); err != nil {
+		return err
+	}
 	if err := p.writeServerIcon(ctx, server, cfg); err != nil {
 		p.progress(server, "warning: failed to install server icon: %v", err)
 	}
@@ -131,6 +134,11 @@ func (p *Provisioner) writeServerProperties(server *v1.Server, cfg *v1.ServerPro
 				props[k] = strings.TrimSpace(v)
 			}
 		}
+	}
+
+	// Limbo parses several shared keys in its own formats
+	if server.ModLoader == v1.ModLoader_MOD_LOADER_LIMBO {
+		adaptLimboProperties(props, server.DataPath)
 	}
 
 	if boolVal(cfg.ServerPropertiesEscapeUnicode) {

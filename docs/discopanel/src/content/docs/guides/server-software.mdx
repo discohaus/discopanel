@@ -1,6 +1,6 @@
 ---
 title: Server Software
-description: Which server types DiscoPanel installs for you, and how to run anything else with a custom jar.
+description: Which server types DiscoPanel installs for you, which Minecraft versions they cover, and how to run anything else with a custom jar.
 ---
 
 When you create a server you choose the software it runs. For most types, DiscoPanel downloads and installs everything for you. There is nothing to set up on your machine.
@@ -10,26 +10,62 @@ When you create a server you choose the software it runs. For most types, DiscoP
 ## Installed automatically
 
 - **Vanilla** - the official Mojang server
-- **Paper, Purpur, Folia** - high performance servers with plugin support
+- **Paper, Purpur, Folia, Pufferfish** - high performance servers with plugin support
+- **Spigot and Bukkit** - the original plugin servers
 - **Fabric and Quilt** - lightweight mod loaders
 - **Forge and NeoForge** - the classic mod loaders
+- **Mohist, Youer, Banner, Arclight, Magma, Magma Maintained, Ketting, CatServer, Crucible** - hybrids that run mods and plugins together
+- **SpongeVanilla and SpongeForge** - the Sponge plugin platform
+- **Limbo and NanoLimbo** - tiny holding servers for queues and lobbies
+- **Glowstone** - an open-source server written from scratch
 
 DiscoPanel picks the recommended build for your Minecraft version, or the latest stable one if there's no recommendation. If you need a specific Forge or NeoForge build, set the **Forge Version** field in the server properties.
 
 The **Auto CurseForge** and **Modrinth** types install a modpack instead, and the pack decides which loader to use. See [Modpacks](/guides/modpacks/).
 
+## Which Minecraft versions each type covers
+
+Every project decides which Minecraft versions it builds for. If you pick a version a project never built, the server stops while provisioning with a message that says so, like `Magma has no builds for MC 1.20.1`. Pick a version the project supports and start it again.
+
+| Type | Where builds come from | Good to know |
+|---|---|---|
+| Spigot, Bukkit | [getbukkit.org](https://getbukkit.org) | SpigotMC does not publish jars itself, so these come from a community mirror that skips some versions (1.17 for example). For a missing version, build it with BuildTools and use a custom jar. |
+| Pufferfish | Pufferfish CI | 1.17 to 1.21. |
+| Mohist, Youer, Banner | MohistMC | Mohist is Forge, Youer is NeoForge, Banner is Fabric. |
+| Arclight | Arclight releases | NeoForge build first, then Forge, then Fabric, whichever exists for the version. If the `mods` folder already holds mods, the build matching them is used. |
+| Magma | Magma Foundation | Currently 1.12.2 and 1.21.1. |
+| Magma Maintained | Magma Maintained releases | 1.12.2, 1.18.2, 1.19.3 and 1.20.1. |
+| Ketting | Ketting launcher | The launcher downloads Ketting itself on the first start. |
+| CatServer | CatServer releases | 1.12.2, 1.16.5 and 1.18.2. |
+| Crucible | Crucible releases | 1.7.10 only. |
+| SpongeVanilla | Sponge downloads | Recommended build, or the newest one when none is recommended yet. |
+| SpongeForge | Sponge downloads | Installs the Forge build that Sponge release targets, then adds SpongeForge to `mods`. |
+| Limbo | Limbo CI | Most versions from 1.17.1 on. |
+| NanoLimbo | NanoLimbo releases | One build serves every client version. Runs on Java 21 or newer whatever Minecraft version is set. |
+| Glowstone | Glowstone releases | 1.12.2 only. |
+
+Hybrid servers download their own libraries the first time they start, so that first start takes a few minutes.
+
+If a project stops publishing builds for a version you already run, the server keeps starting from the jar that is in its folder.
+
+## Feed The Beast
+
+The **Feed The Beast** type installs an FTB pack through the FTB API. Put the installer script from the pack's server files (`install.sh` or `install.bat`) into the server folder through the Files tab and start the server. DiscoPanel reads the pack and version IDs from that script, then installs the pack and its loader. To move to another pack version, upload that version's script and turn on **Force Re-Provision**.
+
+A v2 Feed The Beast server that already had its pack installed needs nothing uploaded. v3 reinstalls the same pack version.
+
+You can also import an FTB pack on the **Modpacks** page and create a server from it. See [Modpacks](/guides/modpacks/).
+
 ## Everything else
 
-Server software that DiscoPanel can't download for you (Spigot, hybrid servers like Mohist, or something homemade) still works fine. Upload your server files through the Files tab, then either:
+Server software that DiscoPanel can't download for you (a build no project publishes, or something homemade) still works fine. Upload your server files through the Files tab, then either:
 
 - set **Custom Server JAR** to the jar's location (a path inside the server folder, or a URL for DiscoPanel to download), or
-- set **Custom JAR Execution** if the server needs its own launch arguments, for example `-jar mohist-1.20.1.jar`.
+- set **Custom JAR Execution** if the server needs its own launch arguments, for example `-jar my-server.jar --some-flag`.
 
 Memory and JVM settings apply to custom servers like any other.
 
-:::note
-Spigot's license doesn't allow anyone to distribute prebuilt jars, so no panel can install it automatically. Paper is a faster drop-in replacement that DiscoPanel installs for you. If you really need Spigot, build it with BuildTools and upload it as a custom jar.
-:::
+For Spigot, Bukkit, Pufferfish, the hybrids, Sponge, Limbo, NanoLimbo, Glowstone and Feed The Beast, those two fields win over the built-in installer. Set one and DiscoPanel runs your jar instead of downloading one.
 
 ## Java versions
 

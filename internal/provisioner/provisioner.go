@@ -3,6 +3,7 @@ package provisioner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/pkg/config"
 	"github.com/discohaus/discopanel/pkg/files"
+	"github.com/discohaus/discopanel/pkg/javaversions"
 	"github.com/discohaus/discopanel/pkg/logger"
 	"github.com/discohaus/discopanel/pkg/minecraft"
 	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
@@ -332,6 +334,90 @@ var loaderInstallers = map[v1.ModLoader]installFunc{
 	v1.ModLoader_MOD_LOADER_CUSTOM: func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
 		return p.installCustom(ctx, server, cfg)
 	},
+	v1.ModLoader_MOD_LOADER_SPIGOT: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installGetBukkit(ctx, server, "spigot", v1.ModLoader_MOD_LOADER_SPIGOT)
+	}),
+	v1.ModLoader_MOD_LOADER_BUKKIT: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installGetBukkit(ctx, server, "craftbukkit", v1.ModLoader_MOD_LOADER_BUKKIT)
+	}),
+	v1.ModLoader_MOD_LOADER_PUFFERFISH: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installPufferfish(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_SPONGE_VANILLA: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installSpongeVanilla(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_SPONGE_FORGE: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installSpongeForge(ctx, server, cfg)
+	}),
+	v1.ModLoader_MOD_LOADER_MOHIST: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installMohistProject(ctx, server, "mohist", v1.ModLoader_MOD_LOADER_MOHIST)
+	}),
+	v1.ModLoader_MOD_LOADER_YOUER: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installMohistProject(ctx, server, "youer", v1.ModLoader_MOD_LOADER_YOUER)
+	}),
+	v1.ModLoader_MOD_LOADER_BANNER: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installMohistProject(ctx, server, "banner", v1.ModLoader_MOD_LOADER_BANNER)
+	}),
+	v1.ModLoader_MOD_LOADER_CATSERVER: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installCatServer(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_ARCLIGHT: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installArclight(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_MAGMA: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installMagma(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_MAGMA_MAINTAINED: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installMagmaMaintained(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_KETTING: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installKetting(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_CRUCIBLE: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installCrucible(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_LIMBO: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installLimbo(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_NANO_LIMBO: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installNanoLimbo(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_GLOWSTONE: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installGlowstone(ctx, server)
+	}),
+	v1.ModLoader_MOD_LOADER_FTBA: adoptable(func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		return p.installFTBA(ctx, server, cfg, force)
+	}),
+}
+
+// Lets custom settings and uploaded files stand in for installers
+func adoptable(fn installFunc) installFunc {
+	return func(p *Provisioner, ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, desired *desiredModpack, force bool) (*Result, error) {
+		if strVal(cfg.CustomServer) != "" || strVal(cfg.CustomJarExec) != "" {
+			p.progress(server, "using the configured custom launch settings...")
+			return p.installCustom(ctx, server, cfg)
+		}
+		result, err := fn(p, ctx, server, cfg, desired, force)
+		var missing *noBuildError
+		if !errors.As(err, &missing) {
+			return result, err
+		}
+		// Changed loader or version must not reuse old files
+		if manifest, _ := runtimespec.ReadManifest(server.DataPath); manifest != nil &&
+			(manifest.Loader != server.ModLoader || manifest.McVersion != server.McVersion) {
+			return nil, err
+		}
+		// Keep servers running when upstream dropped their version
+		spec := detectPackLaunch(server.DataPath, server.ModLoader)
+		if spec == nil {
+			return nil, err
+		}
+		p.progress(server, "%v, starting the server files already in the data directory", err)
+		if err := p.adoptServerPackVersion(ctx, server, spec); err != nil {
+			return nil, err
+		}
+		return p.finishLaunch(server, spec, server.ModLoader, "", server.McVersion)
+	}
 }
 
 // Reports whether loader has a built-in installer
@@ -383,15 +469,9 @@ func (p *Provisioner) install(ctx context.Context, server *v1.Server, cfg *v1.Se
 	if strVal(cfg.CustomServer) != "" || strVal(cfg.CustomJarExec) != "" {
 		return p.installCustom(ctx, server, cfg)
 	}
-	// Detect uploaded FTB installer scripts in data directory
-	if packID, versionID, ok := ftbInstallerRefDir(server.DataPath); ok {
-		p.progress(server, "found an FTB installer stub, using the FTB api...")
-		files := newPackFileSet(server.DataPath)
-		res, err := p.installFTBPack(ctx, server, cfg, packID, versionID, packInstallOpts{force: force, files: files})
-		if res != nil {
-			res.PackFiles = files.list()
-		}
-		return res, err
+	// Detect FTB pack references left in the data directory
+	if packID, versionID, ok := ftbDataDirRef(server.DataPath); ok {
+		return p.installFTBRef(ctx, server, cfg, packID, versionID, force)
 	}
 	// Detect existing runnable server files uploaded by user
 	if spec := detectPackLaunch(server.DataPath, server.ModLoader); spec != nil {
@@ -408,9 +488,17 @@ func (p *Provisioner) install(ctx context.Context, server *v1.Server, cfg *v1.Se
 
 // Resolves Java version, writes launch spec, and builds Result
 func (p *Provisioner) finishLaunch(server *v1.Server, spec *v1.LaunchSpec, loader v1.ModLoader, loaderVersion, mcVersion string) (*Result, error) {
+	return p.finishLaunchJava(server, spec, loader, loaderVersion, mcVersion, 0)
+}
+
+// Finishes a launch on at least the given Java release
+func (p *Provisioner) finishLaunchJava(server *v1.Server, spec *v1.LaunchSpec, loader v1.ModLoader, loaderVersion, mcVersion string, minJava int) (*Result, error) {
 	javaMajor, err := docker.RequiredJavaMajor(mcVersion)
 	if err != nil {
 		return nil, err
+	}
+	if javaMajor < minJava {
+		javaMajor = javaversions.Published(minJava)
 	}
 	spec.Version = 1
 	spec.Loader = loader

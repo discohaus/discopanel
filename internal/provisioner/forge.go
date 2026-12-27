@@ -117,6 +117,22 @@ func (p *Provisioner) resolveForgeMavenVersion(ctx context.Context, mc, forgeVer
 		return want, nil
 	}
 
+	versions := mavenVersions(body)
+	for _, v := range versions {
+		if v == want {
+			return v, nil
+		}
+	}
+	for _, v := range versions {
+		if strings.HasPrefix(v, want+"-") {
+			return v, nil
+		}
+	}
+	return want, nil
+}
+
+// Parses published versions from Maven metadata oldest first
+func mavenVersions(body string) []string {
 	var metadata struct {
 		Versioning struct {
 			Versions struct {
@@ -125,38 +141,27 @@ func (p *Provisioner) resolveForgeMavenVersion(ctx context.Context, mc, forgeVer
 		} `xml:"versioning"`
 	}
 	if err := xml.Unmarshal([]byte(body), &metadata); err != nil {
-		return want, nil
+		return nil
 	}
-
-	for _, v := range metadata.Versioning.Versions.Version {
-		if v == want {
-			return v, nil
-		}
-	}
-	for _, v := range metadata.Versioning.Versions.Version {
-		if strings.HasPrefix(v, want+"-") {
-			return v, nil
-		}
-	}
-	return want, nil
+	return metadata.Versioning.Versions.Version
 }
 
 // Resolves and runs the NeoForge installer
 func (p *Provisioner) installNeoForge(ctx context.Context, server *v1.Server, cfg *v1.ServerProperties, neoVersion string) (*Result, error) {
 	mc := server.McVersion
 
-	mavenBase := neoforgeMavenURL()
-	artifact := "neoforge"
+	mavenBase, artifact, artifactVersion := neoforgeCoordinates(mc, neoVersion)
 	if neoVersion == "" {
 		var err error
 		neoVersion, mavenBase, artifact, err = p.resolveNeoForgeVersion(ctx, mc)
 		if err != nil {
 			return nil, err
 		}
+		artifactVersion = neoVersion
 	}
 
 	installerRel := filepath.Join(".discopanel", "installers", "neoforge-installer.jar")
-	installerURL := fmt.Sprintf("%s/%s/%s-%s-installer.jar", mavenBase, neoVersion, artifact, neoVersion)
+	installerURL := fmt.Sprintf("%s/%s/%s-%s-installer.jar", mavenBase, artifactVersion, artifact, artifactVersion)
 	sum, _ := p.fetchChecksumSidecar(ctx, installerURL, "sha256")
 
 	p.progress(server, "downloading NeoForge %s installer...", neoVersion)
@@ -185,14 +190,26 @@ func (p *Provisioner) installNeoForge(ctx context.Context, server *v1.Server, cf
 	return p.finishLaunch(server, spec, v1.ModLoader_MOD_LOADER_NEOFORGE, neoVersion, mc)
 }
 
+// Only Minecraft version NeoForge published as a Forge fork
+const neoforgeLegacyMC = "1.20.1"
+
+// Maps a pinned NeoForge version to its Maven coordinates
+func neoforgeCoordinates(mc, version string) (string, string, string) {
+	if mc != neoforgeLegacyMC {
+		return neoforgeMavenURL(), "neoforge", version
+	}
+	// Legacy builds carry the Minecraft version as a prefix
+	return neoforgeLegacyURL(), "forge", mc + "-" + strings.TrimPrefix(version, mc+"-")
+}
+
 // Picks the newest NeoForge version for an MC version
 func (p *Provisioner) resolveNeoForgeVersion(ctx context.Context, mc string) (string, string, string, error) {
 	api, maven, artifact := neoforgeVersionAPI(), neoforgeMavenURL(), "neoforge"
 
 	prefix := neoforgePrefix(mc)
-	if mc == "1.20.1" {
+	if mc == neoforgeLegacyMC {
 		api, maven, artifact = neoforgeLegacyAPI(), neoforgeLegacyURL(), "forge"
-		prefix = "1.20.1-"
+		prefix = neoforgeLegacyMC + "-"
 	}
 
 	var listing struct {
