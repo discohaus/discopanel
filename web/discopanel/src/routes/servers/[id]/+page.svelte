@@ -45,7 +45,7 @@
 	} from '$lib/proto/discopanel/v1/server_pb';
 	import { canStop, canRestart } from '$lib/server-status';
 	import { runServerAction, type ServerOp } from '$lib/server-actions';
-	import { loaderDisplayName } from '$lib/stores/loaders';
+	import { loaderDisplayName, loaderInfo } from '$lib/stores/loaders';
 	import { formatDate } from '$lib/utils/time';
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { runtimeTagMajor, publishedJavaMajor } from '$lib/utils';
@@ -96,11 +96,18 @@
 	let now = $state(new Date());
 	let tabPane = $state<HTMLDivElement | null>(null);
 
+	let modsDirectory = $derived(server ? ($loaderInfo(server.modLoader)?.modsDirectory ?? '') : '');
+	let visibleTabs = $derived.by(() =>
+		TABS.filter((tab) => tab.key !== 'mods' || modsDirectory).map((tab) =>
+			tab.key === 'mods' && modsDirectory === 'plugins' ? { ...tab, label: 'Plugins' } : tab
+		)
+	);
+
 	let activeTab = $derived.by<TabKey>(() => {
 		let requested = page.url.searchParams.get('tab');
 		// Redirect legacy config tab query to properties
 		if (requested === 'config') requested = 'properties';
-		return (TABS.find((t) => t.key === requested)?.key ?? 'overview') as TabKey;
+		return visibleTabs.find((tab) => tab.key === requested)?.key ?? 'overview';
 	});
 
 	// Reset tab scroll position on tab switch
@@ -388,7 +395,7 @@
 	{@const srv = server}
 	{@const fillTab = FILL_TABS.includes(activeTab)}
 	<div class="flex min-h-0 flex-1 flex-col">
-		<TabRail tabs={TABS} value={activeTab} onValueChange={setTab}>
+		<TabRail tabs={visibleTabs} value={activeTab} onValueChange={setTab}>
 			{#snippet tab(t)}
 				{t.label}
 				{#if t.key === 'modules' && modulePrompts.length > 0}
@@ -568,7 +575,9 @@
 						<ServerBackups {server} active={true} />
 					</div>
 				{:else if activeTab === 'mods'}
-					<ServerMods {server} active={true} />
+					{#key `${server.id}:${server.modLoader}`}
+						<ServerMods {server} {modsDirectory} />
+					{/key}
 				{:else if activeTab === 'properties'}
 					<ServerProperties {server} onUpdate={loadServer} />
 				{:else if activeTab === 'settings'}

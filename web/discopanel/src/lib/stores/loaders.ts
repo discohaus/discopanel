@@ -7,7 +7,13 @@ let cache: Promise<ModLoaderInfo[]> | null = null;
 
 // Fetches and caches mod loader metadata once per session
 export function loadModLoaders(): Promise<ModLoaderInfo[]> {
-	cache ??= rpcClient.minecraft.getModLoaders({}).then((r) => r.modloaders);
+	cache ??= rpcClient.minecraft
+		.getModLoaders({})
+		.then((r) => r.modloaders)
+		.catch((error) => {
+			cache = null;
+			throw error;
+		});
 	return cache;
 }
 
@@ -17,13 +23,12 @@ const modLoaderInfos = readable<ModLoaderInfo[]>([], (set) => {
 		.catch(() => {});
 });
 
-export const loaderDisplayName = derived(
+export const loaderInfo = derived(
 	modLoaderInfos,
-	(infos) => (loader: ModLoader) => infos.find((l) => l.loader === loader)?.displayName ?? ''
+	(infos) => (loader: ModLoader) => infos.find((info) => info.loader === loader)
 );
 
-// Returns the mods directory for a loader if supported
-export async function modsDirectoryFor(loader: ModLoader): Promise<string> {
-	const loaders = await loadModLoaders();
-	return loaders.find((l) => l.loader === loader)?.modsDirectory ?? '';
-}
+export const loaderDisplayName = derived(
+	loaderInfo,
+	(info) => (loader: ModLoader) => info(loader)?.displayName ?? ''
+);
