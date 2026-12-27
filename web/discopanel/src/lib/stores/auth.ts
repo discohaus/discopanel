@@ -4,7 +4,7 @@ import { resolve } from '$app/paths';
 import { browser } from '$app/environment';
 import { create } from '@bufbuild/protobuf';
 import { ConnectError, Code } from '@connectrpc/connect';
-import { rpcClient } from '$lib/api/rpc-client';
+import { rpcClient, rpcErrorMessage } from '$lib/api/rpc-client';
 import { wsClient } from '$lib/stores/websocket.svelte';
 import type { User, Permission } from '$lib/proto/discopanel/v1/storage_pb';
 import { ResourceType, ActionType } from '$lib/proto/discopanel/options/v1/options_pb';
@@ -14,7 +14,6 @@ import {
 	ChangePasswordRequestSchema,
 	UseRecoveryKeyRequestSchema
 } from '$lib/proto/discopanel/v1/auth_pb';
-import * as _ from 'lodash-es';
 
 interface AuthState {
 	user: User | null;
@@ -229,7 +228,7 @@ function createAuthStore() {
 				const response = await rpcClient.auth.changePassword(request);
 				return response;
 			} catch (error) {
-				throw new Error(_.get(error, 'message') || 'Failed to change password');
+				throw new Error(rpcErrorMessage(error, 'Failed to change password'));
 			}
 		},
 
