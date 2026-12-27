@@ -125,6 +125,9 @@ func (s *UploadService) UploadChunk(ctx context.Context, req *connect.Request[v1
 		if errors.Is(err, transfer.ErrSessionCompleted) {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("upload already completed"))
 		}
+		if errors.Is(err, transfer.ErrUploadConflict) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		if errors.Is(err, transfer.ErrInvalidChunk) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid chunk index"))
 		}

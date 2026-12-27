@@ -13,8 +13,9 @@ var (
 	ErrSessionNotFound  = errors.New("transfer session not found")
 	ErrSessionExpired   = errors.New("transfer session expired")
 	ErrSessionCompleted = errors.New("upload session already completed")
+	ErrUploadConflict   = errors.New("conflicting upload writer or upload mode")
 	ErrInvalidChunk     = errors.New("invalid chunk index")
-	ErrInvalidOffset    = errors.New("offset outside declared upload size")
+	ErrInvalidOffset    = errors.New("invalid upload resume offset")
 	ErrFileTooLarge     = errors.New("file exceeds maximum allowed size")
 )
 

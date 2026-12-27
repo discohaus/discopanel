@@ -27,19 +27,36 @@ type UploadSession struct {
 	Completed      bool
 	mu             sync.Mutex
 	file           *os.File
+	streaming      bool
+	released       bool
+	removeOnClose  bool
 }
 
 func (s *UploadSession) expiry() time.Time {
 	return s.ExpiresAt
 }
 
-func (s *UploadSession) closeFile() {
+// Invalidate the session immediately. A stream blocked in Read owns the
+// file until it returns, so cancellation and cleanup never wait on the client.
+func (s *UploadSession) release(remove bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.released = true
+	s.removeOnClose = remove
+	if !s.streaming {
+		s.closeFile()
+	}
+}
+
+// Caller holds mu and no stream is using the file.
+func (s *UploadSession) closeFile() {
 	if s.file != nil {
 		s.file.Close()
 		s.file = nil
 	}
-	s.mu.Unlock()
+	if s.removeOnClose {
+		os.Remove(s.TempPath)
+	}
 }
 
 // Manages active upload sessions and temporary files
@@ -57,10 +74,7 @@ func NewUploadManager(tempDir string, sessionTTL time.Duration, maxUploadSize in
 	}
 	return &UploadManager{
 		store: newStore("upload", log, func(s *UploadSession) {
-			s.closeFile()
-			if s.TempPath != "" {
-				os.Remove(s.TempPath)
-			}
+			s.release(true)
 		}),
 		tempDir:       tempDir,
 		sessionTTL:    sessionTTL,
@@ -135,6 +149,13 @@ func (m *UploadManager) WriteChunk(sessionID string, chunkIndex int32, data []by
 	if session.Completed {
 		return true, ErrSessionCompleted
 	}
+	if session.released {
+		return false, ErrSessionNotFound
+	}
+	// Indexed bytes may be discontiguous. Keep them separate from a stream's resume offset.
+	if session.streaming || (session.BytesReceived > 0 && len(session.ReceivedChunks) == 0) {
+		return false, ErrUploadConflict
+	}
 	if chunkIndex < 0 || chunkIndex >= session.TotalChunks {
 		return false, ErrInvalidChunk
 	}
@@ -159,15 +180,16 @@ func (m *UploadManager) WriteChunk(sessionID string, chunkIndex int32, data []by
 	session.ReceivedChunks[chunkIndex] = true
 	session.BytesReceived += int64(len(data))
 
-	if len(session.ReceivedChunks) >= int(session.TotalChunks) {
-		session.Completed = true
-		m.finishFile(session, sessionID)
+	if session.BytesReceived == session.TotalSize {
+		m.finishFile(session)
 	}
 	return session.Completed, nil
 }
 
 // Syncs and closes completed session file while holding mu
-func (m *UploadManager) finishFile(session *UploadSession, sessionID string) {
+func (m *UploadManager) finishFile(session *UploadSession) {
+	sessionID := session.ID
+	session.Completed = true
 	if err := session.file.Sync(); err != nil {
 		m.log.Error("Failed to sync file for session %s: %v", sessionID, err)
 	}
@@ -178,63 +200,86 @@ func (m *UploadManager) finishFile(session *UploadSession, sessionID string) {
 	m.log.Info("Upload session completed: %s", sessionID)
 }
 
-// Writes reader data to session file at offset
+// A stream's BytesReceived is a contiguous prefix, unlike indexed chunks.
+func (s *UploadSession) beginStream(offset int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.Completed:
+		return ErrSessionCompleted
+	case s.released:
+		return ErrSessionNotFound
+	case s.streaming || len(s.ReceivedChunks) != 0:
+		return ErrUploadConflict
+	case offset < 0 || offset > s.TotalSize || offset != s.BytesReceived:
+		return ErrInvalidOffset
+	}
+	s.streaming = true
+	return nil
+}
+
+func (s *UploadSession) endStream() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.streaming = false
+	if s.released {
+		s.closeFile()
+	}
+}
+
+// Writes reader data at the resume offset reported by GetSessionStatus.
 func (m *UploadManager) WriteStream(sessionID string, r io.Reader, offset int64) (bytesWritten int64, completed bool, err error) {
 	session, err := m.GetSession(sessionID)
 	if err != nil {
 		return 0, false, err
 	}
-
-	session.mu.Lock()
-	if session.Completed {
-		session.mu.Unlock()
-		return 0, true, ErrSessionCompleted
+	if err := session.beginStream(offset); err != nil {
+		return 0, err == ErrSessionCompleted, err
 	}
-	if offset < 0 || offset > session.TotalSize {
-		session.mu.Unlock()
-		return 0, false, ErrInvalidOffset
-	}
-	file := session.file
-	if file == nil {
-		session.mu.Unlock()
-		return 0, false, errors.New("session file not open")
-	}
-	session.mu.Unlock()
+	defer session.endStream()
 
 	buf := make([]byte, 256*1024)
-	pos := offset
-
 	for {
 		n, readErr := r.Read(buf)
-		if n > 0 {
-			// Reject writes extending past declared TotalSize
-			if pos+int64(n) > session.TotalSize {
-				return pos - offset, false, ErrFileTooLarge
-			}
-			if _, writeErr := file.WriteAt(buf[:n], pos); writeErr != nil {
-				return pos - offset, false, fmt.Errorf("failed to write: %w", writeErr)
-			}
-			pos += int64(n)
-
-			session.mu.Lock()
-			session.BytesReceived = pos
-			session.mu.Unlock()
+		if time.Now().After(session.ExpiresAt) {
+			m.store.remove(sessionID)
+			return bytesWritten, false, ErrSessionExpired
+		}
+		written, completed, err := m.appendStream(session, buf[:n], readErr == io.EOF)
+		bytesWritten += int64(written)
+		if err != nil {
+			return bytesWritten, false, err
 		}
 		if readErr == io.EOF {
-			break
+			return bytesWritten, completed, nil
 		}
 		if readErr != nil {
-			return pos - offset, false, readErr
+			return bytesWritten, false, readErr
 		}
 	}
+}
 
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.BytesReceived >= session.TotalSize && !session.Completed {
-		session.Completed = true
-		m.finishFile(session, sessionID)
+// Recheck cancellation after each read, including EOF with no data.
+func (m *UploadManager) appendStream(s *UploadSession, data []byte, eof bool) (int, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released {
+		return 0, false, ErrSessionNotFound
 	}
-	return pos - offset, session.Completed, nil
+	if int64(len(data)) > s.TotalSize-s.BytesReceived {
+		return 0, false, ErrFileTooLarge
+	}
+	if len(data) > 0 {
+		n, err := s.file.WriteAt(data, s.BytesReceived)
+		s.BytesReceived += int64(n)
+		if err != nil {
+			return n, false, fmt.Errorf("failed to write: %w", err)
+		}
+	}
+	if eof && s.BytesReceived == s.TotalSize {
+		m.finishFile(s)
+	}
+	return len(data), s.Completed, nil
 }
 
 // Returns chunk indices not yet received for a session
@@ -294,10 +339,7 @@ func (m *UploadManager) Cancel(sessionID string) error {
 	if !ok {
 		return ErrSessionNotFound
 	}
-	session.closeFile()
-	if session.TempPath != "" {
-		os.Remove(session.TempPath)
-	}
+	session.release(true)
 	m.log.Info("Upload session cancelled: %s", sessionID)
 	return nil
 }
@@ -308,7 +350,7 @@ func (m *UploadManager) CleanupSession(sessionID string) error {
 	if !ok {
 		return nil
 	}
-	session.closeFile()
+	session.release(false)
 	m.log.Info("Upload session cleaned up: %s", sessionID)
 	return nil
 }
