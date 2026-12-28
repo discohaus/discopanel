@@ -147,7 +147,7 @@ service ServerService {
   rpc IsCommandCompletionAvailable(IsCommandCompletionAvailableRequest) returns (IsCommandCompletionAvailableResponse) {
     option (discopanel.options.v1.perm) = {
       resource: RESOURCE_TYPE_SERVERS
-      action: ACTION_TYPE_READ
+      action: ACTION_TYPE_COMMAND
       object_id_field: "id"
     };
   }

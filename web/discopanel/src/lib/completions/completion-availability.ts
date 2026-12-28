@@ -1,3 +1,4 @@
+import { Code, ConnectError } from '@connectrpc/connect';
 import type { AvailabilityChecker, CompletionTimerAdapter } from './completion-session.ts';
 
 export type Availability = boolean | 'unsupported';
@@ -38,8 +39,11 @@ export class CompletionAvailability {
 			let result: Availability;
 			try {
 				result = await this.check(serverId, controller.signal);
-			} catch {
-				result = false;
+			} catch (error) {
+				result =
+					error instanceof ConnectError && error.code === Code.PermissionDenied
+						? 'unsupported'
+						: false;
 			}
 			if (controller.signal.aborted) return;
 			this.receive(result);

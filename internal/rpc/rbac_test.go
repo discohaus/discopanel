@@ -231,6 +231,7 @@ func TestAuthInterceptor(t *testing.T) {
 	mount[v1.GetServerRequest, v1.GetServerResponse](mux, s, ghost)
 	mount[v1.CreateServerRequest, v1.CreateServerResponse](mux, s, discopanelv1connect.ServerServiceCreateServerProcedure)
 	mount[v1.GetServerRequest, v1.GetServerResponse](mux, s, discopanelv1connect.ServerServiceGetServerProcedure)
+	mount[v1.IsCommandCompletionAvailableRequest, v1.IsCommandCompletionAvailableResponse](mux, s, discopanelv1connect.ServerServiceIsCommandCompletionAvailableProcedure)
 	mount[v1.ListServersRequest, v1.ListServersResponse](mux, s, discopanelv1connect.ServerServiceListServersProcedure)
 	mount[v1.GetTaskRequest, v1.GetTaskResponse](mux, s, discopanelv1connect.TaskServiceGetTaskProcedure)
 	ts := httptest.NewServer(mux)
@@ -249,6 +250,8 @@ func TestAuthInterceptor(t *testing.T) {
 		{"user denied create", connect.CodePermissionDenied, call[v1.CreateServerRequest, v1.CreateServerResponse](ts.URL, discopanelv1connect.ServerServiceCreateServerProcedure, userTok, &v1.CreateServerRequest{})},
 		{"admin creates", 0, call[v1.CreateServerRequest, v1.CreateServerResponse](ts.URL, discopanelv1connect.ServerServiceCreateServerProcedure, adminTok, &v1.CreateServerRequest{})},
 		{"scoped match", 0, call[v1.GetServerRequest, v1.GetServerResponse](ts.URL, discopanelv1connect.ServerServiceGetServerProcedure, scopedTok, &v1.GetServerRequest{Id: "srv-1"})},
+		{"completion availability requires command", connect.CodePermissionDenied, call[v1.IsCommandCompletionAvailableRequest, v1.IsCommandCompletionAvailableResponse](ts.URL, discopanelv1connect.ServerServiceIsCommandCompletionAvailableProcedure, scopedTok, &v1.IsCommandCompletionAvailableRequest{Id: "srv-1"})},
+		{"completion availability allows command", 0, call[v1.IsCommandCompletionAvailableRequest, v1.IsCommandCompletionAvailableResponse](ts.URL, discopanelv1connect.ServerServiceIsCommandCompletionAvailableProcedure, userTok, &v1.IsCommandCompletionAvailableRequest{Id: "srv-1"})},
 		{"scoped mismatch", connect.CodePermissionDenied, call[v1.GetServerRequest, v1.GetServerResponse](ts.URL, discopanelv1connect.ServerServiceGetServerProcedure, scopedTok, &v1.GetServerRequest{Id: "srv-2"})},
 		{"scoped collection", 0, call[v1.ListServersRequest, v1.ListServersResponse](ts.URL, discopanelv1connect.ServerServiceListServersProcedure, scopedTok, &v1.ListServersRequest{})},
 		{"grantless collection", connect.CodePermissionDenied, call[v1.ListServersRequest, v1.ListServersResponse](ts.URL, discopanelv1connect.ServerServiceListServersProcedure, blindTok, &v1.ListServersRequest{})},

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { Code, ConnectError } from '@connectrpc/connect';
 import {
 	applyCompletion,
 	hasUnclosedDelimiter,
@@ -695,4 +696,27 @@ it('rechecks availability after losing the agent', async () => {
 	assert.equal(session.supported, false);
 	await timers.advance(1500);
 	assert.equal(availabilityCalls.length, 2);
+});
+
+it('disables completion without retrying when availability is denied by RBAC', async () => {
+	const timers = new FakeTimers();
+	let checks = 0;
+	const session = new CompletionSession({
+		timers,
+		availabilityChecker: async () => {
+			checks++;
+			throw new ConnectError('insufficient permissions', Code.PermissionDenied);
+		},
+		fetcher: async () => {
+			throw new Error('unexpected completion fetch');
+		}
+	});
+
+	session.setServerContext('srv-1', 2, true);
+	await flushMicrotasks();
+
+	assert.equal(checks, 1);
+	assert.equal(session.supported, false);
+	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
+	assert.equal(timers.pendingCount, 0);
 });
