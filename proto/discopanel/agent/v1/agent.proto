@@ -63,6 +63,14 @@ message Hello {
   int32 java_major = 6;
   // Host transparent hugepage mode, runtime supervisor only
   string host_thp_mode = 7;
+  // Capabilities advertised by this runtime or JVM agent
+  AgentCapabilities capabilities = 8;
+}
+
+// Feature capabilities supported by the connecting runtime or JVM agent
+message AgentCapabilities {
+  // Supports live in-JVM command completion queries
+  bool command_completion = 1;
 }
 
 // Distinguishes supervisor from in-JVM agent
@@ -304,6 +312,8 @@ message CommandCompletionRequest {
   string command = 2;
   // 0-based cursor index in command; omitted or negative means end of command
   optional int32 cursor = 3;
+  // Optional request timeout budget in milliseconds; <= 0 uses agent default
+  int32 timeout_ms = 4;
 }
 
 // One selectable completion suggestion

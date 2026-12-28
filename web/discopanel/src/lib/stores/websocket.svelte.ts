@@ -11,13 +11,11 @@ import {
 	SubscribeMessageSchema,
 	UnsubscribeMessageSchema,
 	CommandMessageSchema,
-	CommandCompletionsMessageSchema,
 	type WebSocketServerMessage,
 	type LogsMessage,
 	type LogMessage,
 	type MetricsMessage,
-	type CommandResultMessage,
-	type CommandCompletionsResultMessage
+	type CommandResultMessage
 } from '$lib/proto/discopanel/v1/websocket_pb';
 import { authStore } from '$lib/stores/auth';
 
@@ -38,7 +36,6 @@ type MessageHandler = (message: WebSocketServerMessage) => void;
 type LogHandler = (serverId: string, logs: LogEntry[]) => void;
 type LogEntryHandler = (serverId: string, logs: LogEntry[]) => void;
 type CommandResultHandler = (result: CommandResultMessage) => void;
-type CommandCompletionsResultHandler = (result: CommandCompletionsResultMessage) => void;
 type MetricsHandler = (serverId: string, sample: MetricsSample) => void;
 
 class WebSocketClient {
@@ -82,7 +79,6 @@ class WebSocketClient {
 	private logHandlers = new Set<LogHandler>();
 	private logEntryHandlers = new Set<LogEntryHandler>();
 	private commandResultHandlers = new Set<CommandResultHandler>();
-	private commandCompletionsResultHandlers = new Set<CommandCompletionsResultHandler>();
 	private metricsHandlers = new Set<MetricsHandler>();
 
 	// Maps serverId to log tail size
@@ -287,13 +283,6 @@ class WebSocketClient {
 					}
 					break;
 
-				case WSMessageType.WS_MESSAGE_TYPE_COMMAND_COMPLETIONS_RESULT:
-					if (msg.payload.case === 'commandCompletionsResult') {
-						const result = msg.payload.value as CommandCompletionsResultMessage;
-						this.commandCompletionsResultHandlers.forEach((handler) => handler(result));
-					}
-					break;
-
 				case WSMessageType.WS_MESSAGE_TYPE_METRICS:
 					if (msg.payload.case === 'metrics') {
 						const metricsMsg = msg.payload.value as MetricsMessage;
@@ -486,25 +475,6 @@ class WebSocketClient {
 		return this.send(toBinary(WebSocketClientMessageSchema, msg));
 	}
 
-	sendCommandCompletions(serverId: string, command: string, cursor?: number): boolean {
-		if (this.state.connectionState !== 'authenticated') {
-			return false;
-		}
-
-		const msg = create(WebSocketClientMessageSchema, {
-			type: WSMessageType.WS_MESSAGE_TYPE_COMMAND_COMPLETIONS,
-			payload: {
-				case: 'commandCompletions',
-				value: create(CommandCompletionsMessageSchema, {
-					serverId,
-					command,
-					...(cursor !== undefined ? { cursor } : {})
-				})
-			}
-		});
-		return this.send(toBinary(WebSocketClientMessageSchema, msg));
-	}
-
 	private sendPing(): void {
 		if (
 			this.state.connectionState !== 'authenticated' &&
@@ -561,11 +531,6 @@ class WebSocketClient {
 	onCommandResult(handler: CommandResultHandler): () => void {
 		this.commandResultHandlers.add(handler);
 		return () => this.commandResultHandlers.delete(handler);
-	}
-
-	onCommandCompletionsResult(handler: CommandCompletionsResultHandler): () => void {
-		this.commandCompletionsResultHandlers.add(handler);
-		return () => this.commandCompletionsResultHandlers.delete(handler);
 	}
 
 	onMetrics(handler: MetricsHandler): () => void {

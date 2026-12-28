@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { rpcClient, silentCallOptions } from '$lib/api/rpc-client';
 	import { create } from '@bufbuild/protobuf';
@@ -12,10 +12,9 @@
 		GetServerLogsRequestSchema,
 		ClearServerLogsRequestSchema,
 		SendCommandRequestSchema,
-		UploadToMCLogsRequestSchema,
-		GetCommandCompletionsRequestSchema,
-		IsCommandCompletionAvailableRequestSchema
+		UploadToMCLogsRequestSchema
 	} from '$lib/proto/discopanel/v1/server_pb';
+	import { CompletionController } from '$lib/completions/completion-controller.svelte';
 	import CommandCompletionOverlay from './command-completion-overlay.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { notify } from '$lib/stores/activity.svelte';
@@ -199,7 +198,7 @@
 
 	onDestroy(() => {
 		untrack(() => cleanupWebSocket());
-		clearCompletions();
+		completion.destroy();
 		if (commandTimeout) clearTimeout(commandTimeout);
 	});
 
@@ -243,7 +242,7 @@
 				sourceFilter = 'all';
 				expandedId = null;
 				command = '';
-				clearCompletions();
+				completion.reset();
 				unseenLines = 0;
 
 				if (active) {
@@ -282,20 +281,7 @@
 			}
 		});
 
-		const unsubCommandCompletionsResult = wsClient.onCommandCompletionsResult((result) => {
-			if (result.serverId === server.id) {
-				handleCompletionResult(
-					result.command,
-					result.cursor,
-					result.tokens,
-					result.replaceStart,
-					result.replaceEnd,
-					result.usageHints
-				);
-			}
-		});
-
-		cleanupHandlers = [unsubLogs, unsubLogEntry, unsubCommandResult, unsubCommandCompletionsResult];
+		cleanupHandlers = [unsubLogs, unsubLogEntry, unsubCommandResult];
 		wsClient.subscribe(server.id, tailLines);
 	}
 
@@ -383,7 +369,7 @@
 	function navigateHistory(direction: -1 | 1) {
 		if (history.length === 0) return;
 		isNavigatingHistory = true;
-		clearCompletions();
+		completion.reset();
 		if (historyIndex === -1) {
 			if (direction === 1) return;
 			draftCommand = command;
@@ -401,246 +387,51 @@
 		command = history[historyIndex] ?? '';
 	}
 
-	let completionSupported = $state(false);
+	const completion = new CompletionController();
 
 	$effect(() => {
-		const serverId = server.id;
-		const serverUp = canSend;
-		if (!serverId) {
-			completionSupported = false;
-			return;
-		}
-		void serverUp;
-		const req = create(IsCommandCompletionAvailableRequestSchema, { id: serverId });
-		rpcClient.server
-			.isCommandCompletionAvailable(req, silentCallOptions)
-			.then((res) => {
-				completionSupported = res.available;
-			})
-			.catch(() => {
-				completionSupported = false;
-			});
+		completion.setServerContext(server.id, server.status, canSend);
 	});
 
-	let completionTokens = $state<CommandToken[]>([]);
-	let completionUsageHints = $state<string[]>([]);
-	let completionReplaceStart = $state(0);
-	let completionReplaceEnd = $state(0);
-	let selectedTokenIndex = $state(0);
-	let showCompletions = $state(false);
-	let completionEnabled = $state(
-		typeof window !== 'undefined'
-			? localStorage.getItem('discopanel_completion_enabled') !== 'false'
-			: true
-	);
-	let completionDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-	let completionFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-	let completionGeneration = 0;
-	// Command and cursor position the open or in-flight suggestions belong to
-	let pendingCompletionCmd: string | null = null;
-	let pendingCompletionCursor = 0;
-	let completionAnswered = false;
-	let suppressAutoComplete = false;
-
-	function currentCursor(): number {
-		return inputRef?.selectionStart ?? command.length;
-	}
-
-	function toggleCompletion() {
-		completionEnabled = !completionEnabled;
-		if (typeof window !== 'undefined') {
-			localStorage.setItem('discopanel_completion_enabled', String(completionEnabled));
-		}
-		if (!completionEnabled) {
-			clearCompletions();
-		}
-	}
-
-	function clearCompletions() {
-		completionGeneration++;
-		if (completionDebounceTimer) clearTimeout(completionDebounceTimer);
-		if (completionFallbackTimer) clearTimeout(completionFallbackTimer);
-		completionDebounceTimer = null;
-		completionFallbackTimer = null;
-		pendingCompletionCmd = null;
-		pendingCompletionCursor = 0;
-		completionTokens = [];
-		completionUsageHints = [];
-		completionReplaceStart = 0;
-		completionReplaceEnd = 0;
-		showCompletions = false;
-	}
-
-	$effect(() => {
-		const currentCmd = command;
-		if (
-			!completionSupported ||
-			!completionEnabled ||
-			!canSend ||
-			isNavigatingHistory ||
-			!currentCmd.trim()
-		) {
-			clearCompletions();
-			return;
-		}
-		if (suppressAutoComplete) {
-			suppressAutoComplete = false;
-			return;
-		}
-		untrack(() => scheduleCompletions(currentCmd, currentCursor()));
-	});
-
-	// Applies suggestions only when they answer the current input & cursor
-	function handleCompletionResult(
-		cmd: string,
-		cursor: number | undefined,
-		tokens: CommandToken[],
-		replaceStart: number,
-		replaceEnd: number,
-		usageHints: string[]
-	) {
-		if (pendingCompletionCmd === null || cmd !== pendingCompletionCmd || completionAnswered) return;
-		if (cursor !== undefined && cursor !== pendingCompletionCursor) return;
-		completionAnswered = true;
-		if (completionFallbackTimer) clearTimeout(completionFallbackTimer);
-		completionFallbackTimer = null;
-		completionTokens = tokens;
-		completionUsageHints = usageHints;
-		completionReplaceStart = replaceStart;
-		completionReplaceEnd = replaceEnd;
-		selectedTokenIndex = 0;
-		showCompletions = tokens.length > 0 || usageHints.length > 0;
-	}
-
-	function scheduleCompletions(cmd: string, cursor: number, immediate = false) {
-		if (completionDebounceTimer) clearTimeout(completionDebounceTimer);
-		if (completionFallbackTimer) clearTimeout(completionFallbackTimer);
-		const generation = ++completionGeneration;
-		const clampedCursor = Math.max(0, Math.min(cursor, cmd.length));
-		pendingCompletionCmd = cmd;
-		pendingCompletionCursor = clampedCursor;
-		completionAnswered = false;
-		if (immediate) {
-			fetchCompletions(cmd, clampedCursor, generation);
-			return;
-		}
-		completionDebounceTimer = setTimeout(() => {
-			completionDebounceTimer = null;
-			fetchCompletions(cmd, clampedCursor, generation);
-		}, 60);
-	}
-
-	function fetchCompletions(cmd: string, cursor: number, generation: number) {
-		if (
-			generation !== completionGeneration ||
-			pendingCompletionCmd !== cmd ||
-			pendingCompletionCursor !== cursor
-		) {
-			return;
-		}
-		if (!wsClient.sendCommandCompletions(server.id, cmd, cursor)) {
-			void fetchCompletionsViaRpc(cmd, cursor, generation);
-			return;
-		}
-		// Fall back to RPC if WebSocket times out
-		completionFallbackTimer = setTimeout(() => {
-			completionFallbackTimer = null;
-			if (generation === completionGeneration && !completionAnswered) {
-				void fetchCompletionsViaRpc(cmd, cursor, generation);
-			}
-		}, 500);
-	}
-
-	async function fetchCompletionsViaRpc(cmd: string, cursor: number, generation: number) {
-		try {
-			const req = create(GetCommandCompletionsRequestSchema, {
-				id: server.id,
-				command: cmd,
-				cursor
-			});
-			const res = await rpcClient.server.getCommandCompletions(req, silentCallOptions);
-			if (generation !== completionGeneration) return;
-			handleCompletionResult(
-				cmd,
-				cursor,
-				res.tokens,
-				res.replaceStart,
-				res.replaceEnd,
-				res.usageHints
-			);
-		} catch {
-			if (generation === completionGeneration && pendingCompletionCmd === cmd) clearCompletions();
-		}
-	}
-
-	// Tracks unclosed [...] or {...} outside quotes (selectors / item components / NBT)
-	function hasUnclosedDelimiter(text: string): boolean {
-		let brackets = 0;
-		let braces = 0;
-		let quote: string | null = null;
-		let escaped = false;
-		for (let i = 0; i < text.length; i++) {
-			const ch = text[i];
-			if (escaped) {
-				escaped = false;
-				continue;
-			}
-			if (quote) {
-				if (ch === '\\') escaped = true;
-				else if (ch === quote) quote = null;
-				continue;
-			}
-			if (ch === '"' || ch === "'") quote = ch;
-			else if (ch === '[') brackets++;
-			else if (ch === ']' && brackets > 0) brackets--;
-			else if (ch === '{') braces++;
-			else if (ch === '}' && braces > 0) braces--;
-		}
-		return brackets > 0 || braces > 0;
-	}
-
-	function selectCompletion(token: CommandToken) {
-		const start = Math.max(0, Math.min(completionReplaceStart, command.length));
-		const end = Math.max(start, Math.min(completionReplaceEnd, command.length));
-		const before = command.slice(0, start);
-		const after = command.slice(end);
-		const inserted = token.text;
-
-		const nextBeforeSpace = before + inserted;
-		const insideUnclosed = hasUnclosedDelimiter(nextBeforeSpace);
-		const endsWithContinuation = /[[{=,:!#/]$/.test(inserted);
-		const alreadyHasSpace = after.startsWith(' ');
-		const suffix = !insideUnclosed && !endsWithContinuation && !alreadyHasSpace ? ' ' : '';
-
-		const nextCommand = nextBeforeSpace + suffix + after;
-		const nextCursor = nextBeforeSpace.length + suffix.length;
-
-		clearCompletions();
+	function applyAcceptedCompletion(applied: { command: string; cursor: number }) {
 		isNavigatingHistory = false;
-		suppressAutoComplete = true;
-		command = nextCommand;
-
-		queueMicrotask(() => {
+		command = applied.command;
+		void tick().then(() => {
 			if (inputRef) {
 				inputRef.focus();
-				inputRef.setSelectionRange(nextCursor, nextCursor);
-			}
-			if (completionSupported && completionEnabled && canSend) {
-				scheduleCompletions(nextCommand, nextCursor, true);
+				inputRef.setSelectionRange(applied.cursor, applied.cursor);
 			}
 		});
 	}
 
-	function handleCursorMove() {
-		if (!completionSupported || !completionEnabled || !canSend || isNavigatingHistory) return;
-		if (!command.trim()) return;
-		const pos = currentCursor();
-		if (command === pendingCompletionCmd && pos === pendingCompletionCursor) return;
-		scheduleCompletions(command, pos);
+	function handleSelectCompletion(token: CommandToken) {
+		const cmd = inputRef?.value ?? command;
+		const cursor = inputRef?.selectionStart ?? cmd.length;
+		const applied = completion.selectToken(token, cmd, cursor);
+		if (applied) {
+			applyAcceptedCompletion(applied);
+		}
+	}
+
+	function handleInput(e: Event) {
+		const target = e.currentTarget as HTMLInputElement;
+		isNavigatingHistory = false;
+		completion.onInputChange(target.value, target.selectionStart ?? target.value.length);
+	}
+
+	function handleCursorMove(e: KeyboardEvent | MouseEvent) {
+		if (isNavigatingHistory) return;
+		const target = e.currentTarget as HTMLInputElement;
+		const key = 'key' in e ? e.key : undefined;
+		completion.onCursorMove(target.value, target.selectionStart ?? target.value.length, key);
 	}
 
 	function handleInputKeydown(e: KeyboardEvent) {
-		if (['ArrowUp', 'ArrowDown', 'Tab', 'Enter', 'Escape'].indexOf(e.key) === -1) {
+		const target = e.currentTarget as HTMLInputElement;
+		const cmd = target.value;
+		const cursor = target.selectionStart ?? cmd.length;
+
+		if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') {
 			isNavigatingHistory = false;
 		}
 
@@ -656,40 +447,16 @@
 			}
 		}
 
-		if (showCompletions) {
-			if (completionTokens.length > 0) {
-				if (e.key === 'ArrowDown') {
-					e.preventDefault();
-					selectedTokenIndex = (selectedTokenIndex + 1) % completionTokens.length;
-					return;
-				} else if (e.key === 'ArrowUp') {
-					e.preventDefault();
-					selectedTokenIndex =
-						(selectedTokenIndex - 1 + completionTokens.length) % completionTokens.length;
-					return;
-				} else if (e.key === 'Tab') {
-					e.preventDefault();
-					selectCompletion(completionTokens[selectedTokenIndex]);
-					return;
-				}
-			} else if (e.key === 'Tab') {
-				// Usage hints are informational only and must not be inserted on Tab
-				e.preventDefault();
-				return;
-			}
-			if (e.key === 'Escape') {
-				e.preventDefault();
-				clearCompletions();
-				return;
-			}
-		} else if (e.key === 'Tab' && completionSupported && completionEnabled && canSend) {
-			e.preventDefault();
-			scheduleCompletions(command, currentCursor(), true);
+		if (
+			completion.onKeydown(e, cmd, cursor, {
+				onApply: applyAcceptedCompletion
+			})
+		) {
 			return;
 		}
 
 		if (e.key === 'Enter') {
-			clearCompletions();
+			completion.reset();
 			isNavigatingHistory = false;
 			sendCommand();
 		} else if (e.key === 'ArrowUp') {
@@ -1121,12 +888,12 @@
 		class:hidden={channel === 'actions'}
 		onclick={() => inputRef?.focus()}
 	>
-		{#if showCompletions}
+		{#if completion.visible}
 			<CommandCompletionOverlay
-				tokens={completionTokens}
-				usageHints={completionUsageHints}
-				selectedIndex={selectedTokenIndex}
-				onSelect={selectCompletion}
+				tokens={completion.tokens}
+				usageHints={completion.usageHints}
+				selectedIndex={completion.selectedIndex}
+				onSelect={handleSelectCompletion}
 			/>
 		{/if}
 		<span
@@ -1144,6 +911,7 @@
 				: 'Server must be running to send commands'}
 			bind:value={command}
 			disabled={!canSend}
+			oninput={handleInput}
 			onkeydown={handleInputKeydown}
 			onkeyup={handleCursorMove}
 			onclick={handleCursorMove}
@@ -1151,21 +919,21 @@
 			autocomplete="off"
 			class="min-w-0 flex-1 bg-transparent font-mono text-sm text-terminal-foreground outline-none placeholder:text-terminal-foreground/30 disabled:cursor-not-allowed"
 		/>
-		{#if completionSupported}
+		{#if completion.supported}
 			<Tooltip.Root>
 				<Tooltip.Trigger>
 					<Button
 						size="icon"
 						variant="ghost"
-						onclick={toggleCompletion}
-						class="size-7 shrink-0 text-terminal-foreground/45 hover:bg-terminal-foreground/10 hover:text-terminal-foreground {completionEnabled
+						onclick={() => completion.toggleEnabled()}
+						class="size-7 shrink-0 text-terminal-foreground/45 hover:bg-terminal-foreground/10 hover:text-terminal-foreground {completion.enabled
 							? 'text-primary'
 							: 'text-terminal-foreground/30'}"
 					>
 						<Sparkles class="size-3.5" />
 					</Button>
 				</Tooltip.Trigger>
-				<Tooltip.Content>Command completion: {completionEnabled ? 'On' : 'Off'}</Tooltip.Content>
+				<Tooltip.Content>Command completion: {completion.enabled ? 'On' : 'Off'}</Tooltip.Content>
 			</Tooltip.Root>
 		{/if}
 		<Button

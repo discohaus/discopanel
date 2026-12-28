@@ -1165,6 +1165,12 @@ func (s *ServerService) SendCommand(ctx context.Context, req *connect.Request[v1
 func (s *ServerService) GetCommandCompletions(ctx context.Context, req *connect.Request[v1.GetCommandCompletionsRequest]) (*connect.Response[v1.GetCommandCompletionsResponse], error) {
 	result, err := s.completion.GetCompletion(ctx, req.Msg.Id, req.Msg.Command, req.Msg.Cursor)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, connect.NewError(connect.CodeCanceled, err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, err)
+		}
 		s.log.Warn("Failed to get command completions for server %s: %v", req.Msg.Id, err)
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -1174,6 +1180,7 @@ func (s *ServerService) GetCommandCompletions(ctx context.Context, req *connect.
 		ReplaceStart: result.ReplaceStart,
 		ReplaceEnd:   result.ReplaceEnd,
 		UsageHints:   result.UsageHints,
+		Status:       result.Status,
 	}), nil
 }
 

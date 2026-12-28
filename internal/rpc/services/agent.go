@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/discohaus/discopanel/internal/agent"
 	storage "github.com/discohaus/discopanel/internal/db"
-	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/pkg/logger"
 	agentv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/agent/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
@@ -21,11 +21,11 @@ import (
 // Handles bidirectional telemetry streams from server agents
 type AgentService struct {
 	store *storage.Store
-	hub   *metrics.Hub
+	hub   *agent.Hub
 	log   *logger.Logger
 }
 
-func NewAgentService(store *storage.Store, hub *metrics.Hub, log *logger.Logger) *AgentService {
+func NewAgentService(store *storage.Store, hub *agent.Hub, log *logger.Logger) *AgentService {
 	return &AgentService{store: store, hub: hub, log: log}
 }
 
@@ -104,7 +104,7 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 			}
 			return err
 		case msg := <-recvMsg:
-			s.hub.HandleMessage(sessCtx, server.Id, msg)
+			s.hub.HandleMessage(sessCtx, server.Id, sess, msg)
 		}
 	}
 }

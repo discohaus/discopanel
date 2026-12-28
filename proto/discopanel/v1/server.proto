@@ -597,12 +597,24 @@ message GetCommandCompletionsRequest {
   optional int32 cursor = 3;
 }
 
+// Readiness state of a command completion query
+enum CommandCompletionStatus {
+  COMMAND_COMPLETION_STATUS_UNSPECIFIED = 0;
+  // Server command registry answered the query
+  COMMAND_COMPLETION_STATUS_READY = 1;
+  // Agent supports completions but the server engine is not ready or timed out
+  COMMAND_COMPLETION_STATUS_NOT_READY = 2;
+  // Agent is disabled, disconnected, or does not support command completion
+  COMMAND_COMPLETION_STATUS_UNAVAILABLE = 3;
+}
+
 // Response for command completions
 message GetCommandCompletionsResponse {
   repeated CommandToken tokens = 1;
   int32 replace_start = 2;
   int32 replace_end = 3;
   repeated string usage_hints = 4;
+  CommandCompletionStatus status = 5;
 }
 
 // Request to check if command completion is available

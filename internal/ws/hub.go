@@ -81,6 +81,10 @@ type Client struct {
 
 	// Subscribed server IDs for metrics updates
 	metricsSubs map[string]bool
+
+	// Latest-wins cancellation for async WebSocket completion requests
+	completionMu     sync.Mutex
+	completionCancel context.CancelFunc
 }
 
 func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer *rbac.Enforcer, store *storage.Store, docker *docker.Client, sender *command.Sender, metricsCollector *metrics.Collector, rec *metrics.Recorder, log *logger.Logger, completion *command.Completion) *Hub {
@@ -503,7 +507,7 @@ func (c *Client) handleCommand(msg *v1.CommandMessage) {
 	c.sendCommandResult(msg.ServerId, true, output, "")
 }
 
-// Fetches command autocomplete suggestions for a server
+// Fetches command autocomplete suggestions asynchronously so readPump never blocks
 func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 	user, authenticated := c.identity()
 	if !authenticated || user == nil {
@@ -527,15 +531,45 @@ func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 		return
 	}
 
-	ctx := context.Background()
-	result, err := c.hub.completion.GetCompletion(ctx, msg.ServerId, msg.Command, msg.Cursor)
-	if err != nil {
-		c.hub.log.Warn("Failed to get WS completions for server %s: %v", msg.ServerId, err)
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, msg.Cursor, nil)
-		return
+	reqCtx, cancel := context.WithCancel(context.Background())
+	c.completionMu.Lock()
+	if c.completionCancel != nil {
+		c.completionCancel()
+	}
+	c.completionCancel = cancel
+	c.completionMu.Unlock()
+
+	serverID := msg.ServerId
+	cmd := msg.Command
+	var cursorCopy *int32
+	if msg.Cursor != nil {
+		v := *msg.Cursor
+		cursorCopy = &v
 	}
 
-	c.sendCommandCompletionsResult(msg.ServerId, msg.Command, msg.Cursor, result)
+	go func() {
+		defer cancel()
+		doneWatcher := make(chan struct{})
+		go func() {
+			select {
+			case <-c.done:
+				cancel()
+			case <-doneWatcher:
+			}
+		}()
+		defer close(doneWatcher)
+
+		result, err := c.hub.completion.GetCompletion(reqCtx, serverID, cmd, cursorCopy)
+		if reqCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			c.hub.log.Warn("Failed to get WS completions for server %s: %v", serverID, err)
+			c.sendCommandCompletionsResult(serverID, cmd, cursorCopy, nil)
+			return
+		}
+		c.sendCommandCompletionsResult(serverID, cmd, cursorCopy, result)
+	}()
 }
 
 // Sends autocomplete tokens paired with original command text and cursor
@@ -561,6 +595,13 @@ func (c *Client) sendCommandCompletionsResult(serverId, command string, cursor *
 
 // Cleans up subscriptions and signals write pump on disconnect
 func (c *Client) cleanup() {
+	c.completionMu.Lock()
+	if c.completionCancel != nil {
+		c.completionCancel()
+		c.completionCancel = nil
+	}
+	c.completionMu.Unlock()
+
 	c.subscriptionsMu.Lock()
 	defer c.subscriptionsMu.Unlock()
 
