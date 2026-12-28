@@ -157,11 +157,11 @@ jobs:
           - goos: linux
             goarch: amd64
             suffix: linux-amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04 # Pinning to 24.04 (x86-64), 26.04 (AVX? TBD) produces x86-64-v3 and wont run on old cpu microcode
           - goos: linux
             goarch: arm64
             suffix: linux-arm64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             cc: aarch64-linux-gnu-gcc
           - goos: darwin
             goarch: amd64
@@ -174,7 +174,7 @@ jobs:
           - goos: windows
             goarch: amd64
             suffix: windows-amd64.exe
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             cc: x86_64-w64-mingw32-gcc
             cxx: x86_64-w64-mingw32-g++
 

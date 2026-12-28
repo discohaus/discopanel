@@ -1,6 +1,6 @@
 module github.com/discohaus/discopanel
 
-go 1.26.6
+go 1.27.5
 
 tool github.com/nickheyer/protogorm/cmd/protogorm
 

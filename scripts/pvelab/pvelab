@@ -1,0 +1,1005 @@
+#!/bin/bash
+
+set -euo pipefail
+
+# Keeps multi gigabyte lab state outside the repo
+PVELAB_HOME="${PVELAB_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/discopanel-pvelab}"
+PVELAB_ISO_VERSION="${PVELAB_ISO_VERSION:-9.3-1}"
+PVELAB_ISO_SHA256="${PVELAB_ISO_SHA256:-cc4fc97b9ac3a5712ad5b665195753571923a18e11f5c2ebb113fdc29a50bd36}"
+PVELAB_ISO_BASE="${PVELAB_ISO_BASE:-https://enterprise.proxmox.com/iso}"
+PVELAB_CPUS="${PVELAB_CPUS:-8}"
+PVELAB_CPU="${PVELAB_CPU:-host}"
+PVELAB_MEM="${PVELAB_MEM:-8G}"
+PVELAB_DISK="${PVELAB_DISK:-80G}"
+PVELAB_SSH_PORT="${PVELAB_SSH_PORT:-2222}"
+PVELAB_WEB_PORT="${PVELAB_WEB_PORT:-8006}"
+PVELAB_HELPER_URL="${PVELAB_HELPER_URL:-https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/ct/discopanel.sh}"
+PVELAB_PANEL_PORT="${PVELAB_PANEL_PORT:-18080}"
+PVELAB_PANEL_USER="${PVELAB_PANEL_USER:-admin}"
+PVELAB_PANEL_PASS="${PVELAB_PANEL_PASS:-pvelab-Admin-1!}"
+PVELAB_MC_VERSION="${PVELAB_MC_VERSION:-1.21.11}"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+ISO_DIR="$PVELAB_HOME/iso"
+RUN_DIR="$PVELAB_HOME/run"
+ISO="$ISO_DIR/proxmox-ve_${PVELAB_ISO_VERSION}.iso"
+AUTO_ISO="$ISO_DIR/proxmox-ve_${PVELAB_ISO_VERSION}-auto.iso"
+DISK="$PVELAB_HOME/disk.qcow2"
+SSH_KEY="$PVELAB_HOME/id_ed25519"
+PASS_FILE="$PVELAB_HOME/root-password"
+PID_FILE="$RUN_DIR/qemu.pid"
+QMP_SOCK="$RUN_DIR/qmp.sock"
+SERIAL_LOG="$RUN_DIR/serial.log"
+ASSISTANT_IMAGE="discopanel-pvelab-assistant"
+
+# Path the helper installs the panel binary to
+PANEL_BIN="/opt/discopanel/discopanel-linux-amd64"
+
+# Proxmox host sits below the container DHCP pool
+PVE_IP="10.0.2.15"
+CT_DHCP_START="10.0.2.100"
+
+say() { printf '\033[1;36m[pvelab]\033[0m %s\n' "$*" >&2; }
+die() {
+    printf '\033[1;31m[pvelab]\033[0m %s\n' "$*" >&2
+    exit 1
+}
+
+need() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
+    done
+}
+
+vm_pid() {
+    local pid
+    [[ -f "$PID_FILE" ]] || return 1
+    pid="$(cat "$PID_FILE" 2>/dev/null)" || return 1
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+    echo "$pid"
+}
+
+vm_running() { vm_pid >/dev/null; }
+
+require_disk() { [[ -f "$DISK" ]] || die "no lab VM yet, run: pvelab create"; }
+require_running() { vm_running || die "lab VM is not running, run: pvelab up"; }
+
+ssh_opts() {
+    printf '%s\n' -i "$SSH_KEY" -p "$PVELAB_SSH_PORT" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15
+}
+
+# Quotes each argument so the remote shell sees them intact
+pve_in() {
+    local -a opts
+    mapfile -t opts < <(ssh_opts)
+    ssh "${opts[@]}" root@127.0.0.1 "$(printf '%q ' "$@")"
+}
+
+# Same call but never eats the caller's stdin
+pve() { pve_in "$@" </dev/null; }
+
+# Runs a raw shell snippet on the Proxmox host
+pve_sh() {
+    local -a opts
+    mapfile -t opts < <(ssh_opts)
+    ssh "${opts[@]}" root@127.0.0.1 "$1" </dev/null
+}
+
+qmp() {
+    [[ -S "$QMP_SOCK" ]] || die "no QMP socket, is the VM running"
+    printf '%s\n' '{"execute":"qmp_capabilities"}' "$1" |
+        socat -t 3 - "UNIX-CONNECT:$QMP_SOCK"
+}
+
+fetch_iso() {
+    mkdir -p "$ISO_DIR"
+    if [[ ! -f "$ISO" ]]; then
+        say "downloading Proxmox VE $PVELAB_ISO_VERSION ISO"
+        curl -fL --retry 5 --retry-delay 3 -C - -o "$ISO.part" \
+            "$PVELAB_ISO_BASE/proxmox-ve_${PVELAB_ISO_VERSION}.iso"
+        echo "$PVELAB_ISO_SHA256  $ISO.part" | sha256sum -c - >/dev/null ||
+            die "ISO checksum mismatch, delete $ISO.part and retry"
+        mv "$ISO.part" "$ISO"
+    fi
+}
+
+ensure_identity() {
+    mkdir -p "$PVELAB_HOME"
+    chmod 700 "$PVELAB_HOME"
+    if [[ ! -f "$SSH_KEY" ]]; then
+        ssh-keygen -q -t ed25519 -N '' -C pvelab -f "$SSH_KEY"
+    fi
+    if [[ ! -f "$PASS_FILE" ]]; then
+        (umask 077 && head -c 18 /dev/urandom | base64 | tr -d '/+=' >"$PASS_FILE")
+    fi
+}
+
+build_auto_iso() {
+    local work="$ISO_DIR/work"
+    say "building unattended install ISO"
+    docker build -q -t "$ASSISTANT_IMAGE" - >/dev/null <<'EOF'
+FROM debian:trixie-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl xorriso \
+ && curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -o /usr/share/keyrings/proxmox-archive-keyring.gpg \
+ && echo "deb [signed-by=/usr/share/keyrings/proxmox-archive-keyring.gpg] http://download.proxmox.com/debian/pve trixie pve-no-subscription" > /etc/apt/sources.list.d/pve.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends proxmox-auto-install-assistant \
+ && rm -rf /var/lib/apt/lists/*
+EOF
+    rm -rf "$work"
+    mkdir -p "$work"
+    (
+        umask 077
+        cat >"$work/answer.toml" <<EOF
+[global]
+keyboard = "en-us"
+country = "us"
+fqdn = "pvelab.internal"
+mailto = "root@pvelab.internal"
+timezone = "UTC"
+root-password = "$(cat "$PASS_FILE")"
+root-ssh-keys = ["$(cat "$SSH_KEY.pub")"]
+reboot-mode = "power-off"
+
+[network]
+source = "from-dhcp"
+
+[disk-setup]
+filesystem = "ext4"
+disk-list = ["sda"]
+EOF
+    )
+    rm -f "$AUTO_ISO"
+    docker run --rm --user "$(id -u):$(id -g)" \
+        -v "$ISO_DIR:/iso" "$ASSISTANT_IMAGE" \
+        proxmox-auto-install-assistant prepare-iso "/iso/$(basename "$ISO")" \
+        --fetch-from iso --answer-file /iso/work/answer.toml \
+        --tmp /iso/work --output "/iso/$(basename "$AUTO_ISO")" >/dev/null
+    rm -rf "$work"
+    [[ -f "$AUTO_ISO" ]] || die "unattended ISO was not produced"
+}
+
+qemu_base_args() {
+    printf '%s\n' \
+        -name discopanel-pvelab \
+        -machine q35,accel=kvm -cpu "$PVELAB_CPU" \
+        -smp "$PVELAB_CPUS" -m "$PVELAB_MEM" \
+        -device virtio-scsi-pci,id=scsi0 \
+        -drive "file=$DISK,if=none,id=hd0,format=qcow2,discard=unmap,detect-zeroes=unmap" \
+        -device scsi-hd,drive=hd0,bus=scsi0.0,rotation_rate=1 \
+        -device virtio-net-pci,netdev=n0,mac=52:54:00:d1:5c:01 \
+        -device virtio-rng-pci \
+        -vga std -display none \
+        -qmp "unix:$QMP_SOCK,server=on,wait=off"
+}
+
+run_installer() {
+    local -a args
+    mapfile -t args < <(qemu_base_args)
+    mkdir -p "$RUN_DIR"
+    rm -f "$QMP_SOCK"
+    say "installing Proxmox VE unattended, takes about five minutes"
+    timeout 2700 qemu-system-x86_64 "${args[@]}" \
+        -netdev user,id=n0,ipv6=off \
+        -cdrom "$AUTO_ISO" -boot d -no-reboot \
+        -serial "file:$RUN_DIR/install-serial.log" ||
+        die "installer VM failed or timed out, see pvelab screenshot"
+}
+
+wait_ssh() {
+    local limit="${1:-300}" waited=0
+    until pve true 2>/dev/null; do
+        vm_running || die "VM exited while waiting for SSH, see $SERIAL_LOG"
+        ((waited >= limit)) && die "SSH did not come up in ${limit}s, see pvelab screenshot"
+        sleep 3
+        waited=$((waited + 3))
+    done
+}
+
+cmd_up() {
+    local -a args
+    # Installs the lab on first use
+    if [[ ! -f "$DISK" ]]; then
+        cmd_create
+        return 0
+    fi
+    if vm_running; then
+        say "already running"
+        return 0
+    fi
+    need qemu-system-x86_64 ssh socat
+    [[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is not accessible to this user"
+    mapfile -t args < <(qemu_base_args)
+    mkdir -p "$RUN_DIR"
+    rm -f "$QMP_SOCK" "$PID_FILE"
+    qemu-system-x86_64 "${args[@]}" \
+        -netdev "user,id=n0,ipv6=off,dhcpstart=$CT_DHCP_START,hostfwd=tcp:127.0.0.1:$PVELAB_SSH_PORT-$PVE_IP:22,hostfwd=tcp:127.0.0.1:$PVELAB_WEB_PORT-$PVE_IP:8006" \
+        -serial "file:$SERIAL_LOG" \
+        -pidfile "$PID_FILE" -daemonize
+    say "booting, waiting for SSH"
+    wait_ssh 300
+    say "up, web UI at https://127.0.0.1:$PVELAB_WEB_PORT (root, password in $PASS_FILE)"
+}
+
+close_tunnels() {
+    local sock
+    local -a opts
+    mapfile -t opts < <(ssh_opts)
+    for sock in "$RUN_DIR"/tunnel-*.sock; do
+        [[ -S "$sock" ]] || continue
+        ssh "${opts[@]}" -S "$sock" -O exit root@127.0.0.1 2>/dev/null || true
+        rm -f "$sock"
+    done
+}
+
+cmd_down() {
+    local pid waited=0
+    pid="$(vm_pid)" || {
+        say "not running"
+        return 0
+    }
+    close_tunnels
+    say "shutting down"
+    pve poweroff 2>/dev/null || qmp '{"execute":"system_powerdown"}' >/dev/null 2>&1 || true
+    while kill -0 "$pid" 2>/dev/null; do
+        if ((waited >= 180)); then
+            say "guest ignored shutdown, forcing off"
+            qmp '{"execute":"quit"}' >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+            sleep 2
+            break
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    rm -f "$PID_FILE" "$QMP_SOCK"
+    say "down"
+}
+
+provision() {
+    say "provisioning Proxmox host"
+    pve_sh 'set -e
+codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+rm -f /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources \
+      /etc/apt/sources.list.d/pve-enterprise.list /etc/apt/sources.list.d/ceph.list
+keyring=/usr/share/keyrings/proxmox-archive-keyring.gpg
+[ -f "$keyring" ] || keyring="/etc/apt/trusted.gpg.d/proxmox-release-$codename.gpg"
+cat >/etc/apt/sources.list.d/proxmox.sources <<EOF
+Types: deb
+URIs: http://download.proxmox.com/debian/pve
+Suites: $codename
+Components: pve-no-subscription
+Signed-By: $keyring
+EOF
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq tmux >/dev/null
+pveversion'
+}
+
+cmd_create() {
+    need qemu-system-x86_64 qemu-img docker ssh ssh-keygen curl sha256sum socat timeout
+    [[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is not accessible to this user"
+    [[ -f "$DISK" ]] && die "lab VM already exists, run pvelab destroy first"
+    ensure_identity
+    fetch_iso
+    build_auto_iso
+    qemu-img create -q -f qcow2 "$DISK" "$PVELAB_DISK"
+    run_installer
+    cmd_up
+    provision
+    cmd_snap clean
+    say "created, snapshot clean is the pristine baseline"
+}
+
+cmd_snaps() {
+    require_disk
+    if vm_running; then
+        qemu-img snapshot -U -l "$DISK"
+    else
+        qemu-img snapshot -l "$DISK"
+    fi
+}
+
+has_snap() { cmd_snaps | awk 'NR>2 {print $2}' | grep -qxF "$1"; }
+
+cmd_snap() {
+    local name="${1:-}" was_running=0
+    [[ -n "$name" ]] || die "usage: pvelab snap <name>"
+    require_disk
+    if vm_running; then
+        was_running=1
+        cmd_down
+    fi
+    if has_snap "$name"; then
+        qemu-img snapshot -d "$name" "$DISK"
+    fi
+    qemu-img snapshot -c "$name" "$DISK"
+    say "saved snapshot $name"
+    ((was_running)) && cmd_up
+    return 0
+}
+
+cmd_restore() {
+    local name="${1:-}" was_running=0
+    [[ -n "$name" ]] || die "usage: pvelab restore <name>"
+    require_disk
+    has_snap "$name" || die "no snapshot named $name, see pvelab snaps"
+    if vm_running; then
+        was_running=1
+        cmd_down
+    fi
+    qemu-img snapshot -a "$name" "$DISK"
+    say "restored snapshot $name"
+    ((was_running)) && cmd_up
+    return 0
+}
+
+cmd_ssh() {
+    local -a opts
+    require_running
+    mapfile -t opts < <(ssh_opts)
+    if (($# == 0)); then
+        exec ssh -t "${opts[@]}" root@127.0.0.1
+    fi
+    pve_in "$@"
+}
+
+cmd_ct() {
+    local ctid="${1:-}"
+    [[ "$ctid" =~ ^[0-9]+$ ]] || die "usage: pvelab ct <ctid> [command]"
+    shift
+    require_running
+    if (($# == 0)); then
+        local -a opts
+        mapfile -t opts < <(ssh_opts)
+        exec ssh -t "${opts[@]}" root@127.0.0.1 "pct enter $ctid"
+    fi
+    pve_in pct exec "$ctid" -- "$@"
+}
+
+ct_ip() {
+    pve pct exec "$1" -- ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1
+}
+
+cmd_ip() {
+    local ctid="${1:-}"
+    [[ "$ctid" =~ ^[0-9]+$ ]] || die "usage: pvelab ip <ctid>"
+    require_running
+    ct_ip "$ctid"
+}
+
+cmd_tunnel() {
+    local ctid="${1:-}" port="${2:-}" lport="${3:-}" ip sock
+    local -a opts
+    [[ "$ctid" =~ ^[0-9]+$ && "$port" =~ ^[0-9]+$ ]] ||
+        die "usage: pvelab tunnel <ctid> <port> [localport]"
+    lport="${lport:-$port}"
+    require_running
+    ip="$(ct_ip "$ctid")"
+    [[ -n "$ip" ]] || die "container $ctid has no eth0 address"
+    sock="$RUN_DIR/tunnel-$lport.sock"
+    mapfile -t opts < <(ssh_opts)
+    if [[ -S "$sock" ]]; then
+        ssh "${opts[@]}" -S "$sock" -O exit root@127.0.0.1 2>/dev/null || true
+        rm -f "$sock"
+    fi
+    ssh "${opts[@]}" -o ExitOnForwardFailure=yes -f -N -M -S "$sock" \
+        -L "127.0.0.1:$lport:$ip:$port" root@127.0.0.1
+    say "127.0.0.1:$lport now reaches container $ctid ($ip) port $port"
+}
+
+cmd_untunnel() {
+    local lport="${1:-}" sock
+    local -a opts
+    if [[ -z "$lport" ]]; then
+        close_tunnels
+        return 0
+    fi
+    sock="$RUN_DIR/tunnel-$lport.sock"
+    [[ -S "$sock" ]] || die "no tunnel on local port $lport"
+    mapfile -t opts < <(ssh_opts)
+    ssh "${opts[@]}" -S "$sock" -O exit root@127.0.0.1 2>/dev/null || true
+    rm -f "$sock"
+}
+
+# Writes stdin to a file on the Proxmox host
+pve_write() {
+    local -a opts
+    mapfile -t opts < <(ssh_opts)
+    ssh "${opts[@]}" root@127.0.0.1 "cat > $(printf '%q' "$1") && chmod +x $(printf '%q' "$1")"
+}
+
+# Runs a host script in tmux and answers wizard menus
+drive() {
+    local session="$1" script="$2" limit="$3" waited=0 pane line last="" rc
+    pve_sh "tmux kill-session -t $session 2>/dev/null; rm -f /root/$session.log
+tmux new-session -d -s $session -x 160 -y 50 $script
+tmux pipe-pane -t $session -o 'cat >> /root/$session.log'"
+    while :; do
+        pane="$(pve tmux capture-pane -t "$session" -p 2>/dev/null)" ||
+            die "tmux session $session vanished, see /root/$session.log on the host"
+        grep -q 'PVELAB_EXIT=' <<<"$pane" && break
+        if grep -qE 'Community-Scripts Options|LXC Update/Setting' <<<"$pane"; then
+            pve tmux send-keys -t "$session" Enter
+            sleep 3
+            continue
+        fi
+        line="$(grep -v '^[[:space:]]*$' <<<"$pane" | tail -n1 | sed 's/^[^[:alnum:]]*//')"
+        if [[ -n "$line" && "$line" != "$last" ]]; then
+            printf '  %s\n' "$line" >&2
+            last="$line"
+        fi
+        if ((waited >= limit)); then
+            printf '%s\n' "$pane" >&2
+            die "no result after ${limit}s, inspect with: pvelab ssh, then tmux attach -t $session"
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    rc="$(grep -o 'PVELAB_EXIT=[0-9]*' <<<"$pane" | tail -n1 | cut -d= -f2)"
+    pve tmux kill-session -t "$session" 2>/dev/null || true
+    say "full transcript on the host at /root/$session.log"
+    return "${rc:-1}"
+}
+
+cmd_helper_install() {
+    local arg exports=""
+    require_running
+    for arg in "$@"; do
+        [[ "$arg" =~ ^var_[a-z0-9_]+=[A-Za-z0-9._:/@-]+$ ]] || die "expected var_name=value, got: $arg"
+        exports+="export $arg"$'\n'
+    done
+    pve_write /root/pvelab-helper-install.sh <<EOF
+#!/bin/bash
+mkdir -p /usr/local/community-scripts
+[ -f /usr/local/community-scripts/diagnostics ] || echo DIAGNOSTICS=no >/usr/local/community-scripts/diagnostics
+$exports
+bash -c "\$(curl -fsSL $PVELAB_HELPER_URL)"
+echo "PVELAB_EXIT=\$?"
+sleep 86400
+EOF
+    say "running the helper one-liner on the Proxmox host"
+    drive pvelab-install /root/pvelab-helper-install.sh 1500 || die "helper install failed"
+    say "helper install finished"
+    pve pct list
+}
+
+cmd_helper_update() {
+    local ctid="${1:-}"
+    [[ "$ctid" =~ ^[0-9]+$ ]] || die "usage: pvelab helper-update <ctid>"
+    require_running
+    pve_write /root/pvelab-helper-update.sh <<EOF
+#!/bin/bash
+pct exec $ctid -- bash -lc update
+echo "PVELAB_EXIT=\$?"
+sleep 86400
+EOF
+    say "running update inside container $ctid"
+    drive pvelab-update /root/pvelab-helper-update.sh 1500 || die "helper update failed"
+    say "helper update finished"
+}
+
+PANEL_BASE=""
+PANEL_TOKEN=""
+CHECK_FAILS=0
+
+rpc() {
+    local method="$1" body="${2:-}"
+    local -a args
+    [[ -n "$body" ]] || body='{}'
+    args=(-sS --max-time 60 -X POST "$PANEL_BASE/discopanel.v1.$method" -H 'Content-Type: application/json' -d "$body")
+    [[ -n "$PANEL_TOKEN" ]] && args+=(-H "Authorization: Bearer $PANEL_TOKEN")
+    curl "${args[@]}"
+}
+
+rpc_failed() { jq -e 'type == "object" and has("code") and has("message")' >/dev/null 2>&1 <<<"$1"; }
+
+rpc_ok() {
+    local out
+    out="$(rpc "$@")" || die "panel request $1 failed"
+    rpc_failed "$out" && die "panel rejected $1: $(jq -r .message <<<"$out")"
+    printf '%s' "$out"
+}
+
+# Tunnels to the panel and waits for it
+panel_open() {
+    local ctid="$1" waited=0
+    need curl jq
+    cmd_tunnel "$ctid" 8080 "$PVELAB_PANEL_PORT"
+    PANEL_BASE="http://127.0.0.1:$PVELAB_PANEL_PORT"
+    PANEL_TOKEN=""
+    until rpc AuthService/GetAuthStatus 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; do
+        ((waited >= 120)) && return 1
+        pve pct exec "$ctid" -- systemctl is-failed -q discopanel && return 1
+        sleep 3
+        waited=$((waited + 3))
+    done
+}
+
+panel_first_run() { [[ "$(rpc AuthService/GetAuthStatus | jq -r '.firstUserSetup // false')" == "true" ]]; }
+
+panel_login() {
+    local body out
+    body="$(jq -nc --arg u "$PVELAB_PANEL_USER" --arg p "$PVELAB_PANEL_PASS" '{username: $u, password: $p}')"
+    out="$(rpc AuthService/Login "$body")" || return 1
+    PANEL_TOKEN="$(jq -r '.token // empty' <<<"$out" 2>/dev/null)"
+    [[ -n "$PANEL_TOKEN" ]]
+}
+
+# Builds the ping tool and installs it on the host
+ensure_mcping() {
+    local bin="$PVELAB_HOME/bin/mcping" local_sum remote_sum
+    need go
+    mkdir -p "$PVELAB_HOME/bin"
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -o "$bin" ./scripts/pvelab/mcping) || die "building mcping failed"
+    local_sum="$(sha256sum "$bin" | cut -d' ' -f1)"
+    remote_sum="$(pve_sh 'sha256sum /usr/local/bin/mcping 2>/dev/null | cut -d" " -f1' || true)"
+    [[ "$local_sum" == "$remote_sum" ]] || pve_write /usr/local/bin/mcping <"$bin"
+}
+
+# Points a lab hostname at a container address
+host_alias() {
+    pve_sh "sed -i '/[[:space:]]$1\$/d' /etc/hosts && echo '$2 $1' >>/etc/hosts"
+}
+
+server_status() {
+    rpc ServerService/GetServer "{\"id\":\"$1\"}" 2>/dev/null | jq -r '.server.status // "UNKNOWN"' 2>/dev/null || echo UNKNOWN
+}
+
+# Starts a server when needed and waits for running
+server_ensure_running() {
+    local id="$1" limit="${2:-420}" waited=0 status
+    status="$(server_status "$id")"
+    if [[ "$status" != "SERVER_STATUS_RUNNING" && "$status" != "SERVER_STATUS_STARTING" &&
+        "$status" != "SERVER_STATUS_CREATING" && "$status" != "SERVER_STATUS_PROVISIONING" ]]; then
+        rpc ServerService/StartServer "{\"id\":\"$id\"}" >/dev/null || true
+    fi
+    while :; do
+        status="$(server_status "$id")"
+        [[ "$status" == "SERVER_STATUS_RUNNING" ]] && return 0
+        [[ "$status" == "SERVER_STATUS_ERROR" ]] && return 1
+        ((waited >= limit)) && return 1
+        sleep 5
+        waited=$((waited + 5))
+    done
+}
+
+# Pings until the game answers or time runs out
+server_ping() {
+    local addr="$1" limit="${2:-300}" waited=0 out
+    while :; do
+        if out="$(pve mcping "$addr" 2>&1)" && [[ "$out" != *"protocol=-1 "* ]]; then
+            printf '%s' "$out"
+            return 0
+        fi
+        ((waited >= limit)) && {
+            printf '%s' "$out"
+            return 1
+        }
+        sleep 5
+        waited=$((waited + 5))
+    done
+}
+
+server_world_seed() {
+    rpc ServerService/SendCommand "$(jq -nc --arg id "$1" '{id: $id, command: "seed"}')" |
+        jq -r '.output // ""' | grep -oE '\[-?[0-9]+\]' | tr -d '[]' | head -n1 || true
+}
+
+# Retries the console until the world reports its seed
+server_wait_seed() {
+    local id="$1" limit="${2:-300}" waited=0 value
+    while :; do
+        value="$(server_world_seed "$id")"
+        if [[ -n "$value" ]]; then
+            echo "$value"
+            return 0
+        fi
+        ((waited >= limit)) && return 1
+        sleep 5
+        waited=$((waited + 5))
+    done
+}
+
+# Detects panels where pinging through the proxy is safe
+panel_proxy_ping_safe() {
+    [[ -n "$(rpc SupportService/GetVersionStatus 2>/dev/null | jq -r '.currentVersion // empty' 2>/dev/null)" ]]
+}
+
+# Address that reaches a server from the Proxmox host
+server_addr() {
+    local ip="$1" port="$2" hostname="$3" listen="$4"
+    if [[ -n "$hostname" ]]; then
+        host_alias "$hostname" "$ip"
+        echo "$hostname:$listen"
+    else
+        echo "$ip:$port"
+    fi
+}
+
+cmd_seed() {
+    local ctid="${1:-}" ip listen users servers spec name loader start auto hostname port body id addr
+    local seed_value ping task_body manifest stamp entries="[]"
+    [[ "$ctid" =~ ^[0-9]+$ ]] || die "usage: pvelab seed <ctid>"
+    require_running
+    panel_open "$ctid" || die "panel in container $ctid is not answering"
+    if panel_first_run; then
+        rpc_ok AuthService/Register "$(jq -nc --arg u "$PVELAB_PANEL_USER" --arg p "$PVELAB_PANEL_PASS" \
+            '{username: $u, email: ($u + "@pvelab.internal"), password: $p}')" >/dev/null
+        say "registered first admin $PVELAB_PANEL_USER"
+    fi
+    panel_login || die "lab admin cannot log in, was this panel set up by hand"
+    ensure_mcping
+    ip="$(ct_ip "$ctid")"
+
+    users="$(rpc_ok UserService/ListUsers)"
+    if ! jq -e '.users[]? | select(.username == "player")' >/dev/null <<<"$users"; then
+        rpc_ok UserService/CreateUser "$(jq -nc --arg p "$PVELAB_PANEL_PASS" \
+            '{username: "player", email: "player@pvelab.internal", password: $p, roles: ["user"]}')" >/dev/null
+        say "created user player"
+    fi
+
+    rpc_ok ProxyService/UpdateProxyConfig '{"enabled":true,"baseUrl":"mc.pvelab.internal"}' >/dev/null
+    listen="$(rpc_ok ProxyService/GetProxyStatus | jq -r '.listenPort // .listenPorts[0] // 25565')"
+
+    for spec in \
+        "lab-vanilla MOD_LOADER_VANILLA 25566 start auto -" \
+        "lab-paper MOD_LOADER_PAPER 25567 start manual paper.mc.pvelab.internal" \
+        "lab-fabric MOD_LOADER_FABRIC 25568 idle manual -"; do
+        read -r name loader port start auto hostname <<<"$spec"
+        [[ "$hostname" == "-" ]] && hostname=""
+        servers="$(rpc_ok ServerService/ListServers)"
+        id="$(jq -r --arg n "$name" '.servers[]? | select(.name == $n) | .id' <<<"$servers" | head -n1)"
+        if [[ -z "$id" ]]; then
+            body="$(jq -nc --arg n "$name" --arg l "$loader" --arg v "$PVELAB_MC_VERSION" --argjson p "$port" \
+                --argjson start "$([[ "$start" == start ]] && echo true || echo false)" \
+                --argjson auto "$([[ "$auto" == auto ]] && echo true || echo false)" --arg h "$hostname" \
+                '{name: $n, description: "seeded by pvelab", modLoader: $l, mcVersion: $v, port: $p,
+                  maxPlayers: 10, memory: 1024, autoStart: $auto, startImmediately: $start}
+                 + (if $h == "" then {} else {proxyHostname: $h, proxyHostnames: [$h], proxyListenerId: "default"} end)')"
+            id="$(rpc_ok ServerService/CreateServer "$body" | jq -r '.server.id')"
+            say "created server $name ($loader $PVELAB_MC_VERSION)"
+        fi
+        seed_value=""
+        if [[ "$start" == start ]]; then
+            server_ensure_running "$id" || die "server $name did not reach running"
+            seed_value="$(server_wait_seed "$id")" || die "server $name never answered the seed command"
+            if [[ -z "$hostname" ]] || panel_proxy_ping_safe; then
+                addr="$(server_addr "$ip" "$port" "$hostname" "$listen")"
+                ping="$(server_ping "$addr")" || die "server $name does not answer pings at $addr: $ping"
+                say "$name answers at $addr, world seed $seed_value"
+            else
+                say "$name is up behind the proxy, world seed $seed_value"
+            fi
+        fi
+        entries="$(jq -c --arg id "$id" --arg n "$name" --arg l "$loader" --arg v "$PVELAB_MC_VERSION" \
+            --argjson p "$port" --arg h "$hostname" --arg s "$seed_value" \
+            --argjson started "$([[ "$start" == start ]] && echo true || echo false)" \
+            '. + [{id: $id, name: $n, mod_loader: $l, mc_version: $v, port: $p, proxy_hostname: $h, world_seed: $s, started: $started}]' <<<"$entries")"
+    done
+
+    id="$(jq -r '.[] | select(.name == "lab-vanilla") | .id' <<<"$entries")"
+    if ! rpc_ok TaskService/ListTasks "{\"serverId\":\"$id\"}" | jq -e '.tasks[]? | select(.name == "pvelab heartbeat")' >/dev/null; then
+        task_body="$(jq -nc --arg id "$id" '{serverId: $id, name: "pvelab heartbeat", description: "seeded by pvelab",
+            taskType: "TASK_TYPE_COMMAND", schedule: "SCHEDULE_TYPE_INTERVAL", intervalSecs: 300, timeout: 30,
+            requireOnline: true, config: "{\"command\":\"say pvelab heartbeat\"}", commandConfig: {command: "say pvelab heartbeat"}}')"
+        rpc_ok TaskService/CreateTask "$task_body" >/dev/null
+        say "created task pvelab heartbeat"
+    fi
+
+    stamp="$(pve pct exec "$ctid" -- cat /root/.discopanel 2>/dev/null || true)"
+    manifest="$(jq -n --arg v "$stamp" --arg u "$PVELAB_PANEL_USER" --argjson servers "$entries" \
+        '{seeded_version: $v, users: [$u, "player"], tasks: ["pvelab heartbeat"], servers: $servers}')"
+    pve_in pct exec "$ctid" -- sh -c 'cat > /root/pvelab-seed.json' <<<"$manifest"
+    say "seeded panel $stamp in container $ctid, manifest at /root/pvelab-seed.json"
+    say "panel UI at $PANEL_BASE ($PVELAB_PANEL_USER / $PVELAB_PANEL_PASS)"
+}
+
+pass() { printf '\033[1;32mPASS\033[0m %s\n' "$*"; }
+fail() {
+    printf '\033[1;31mFAIL\033[0m %s\n' "$*"
+    CHECK_FAILS=$((CHECK_FAILS + 1))
+}
+check() {
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi
+}
+
+cmd_verify() {
+    local ctid="${1:-}" ip stamp manifest="" api_version listen servers users row id name port hostname want_seed
+    local got addr ping seed_value routing tasks count
+    [[ "$ctid" =~ ^[0-9]+$ ]] || die "usage: pvelab verify <ctid>"
+    require_running
+    CHECK_FAILS=0
+    ip="$(ct_ip "$ctid")"
+    stamp="$(pve pct exec "$ctid" -- cat /root/.discopanel 2>/dev/null || true)"
+    manifest="$(pve pct exec "$ctid" -- cat /root/pvelab-seed.json 2>/dev/null || true)"
+    echo "container $ctid at $ip, helper version stamp ${stamp:-missing}"
+
+    check "discopanel service is active" pve pct exec "$ctid" -- systemctl is-active -q discopanel
+    check "docker daemon answers" pve pct exec "$ctid" -- docker info --format '{{.ServerVersion}}'
+    if ! panel_open "$ctid"; then
+        fail "panel answers on port 8080"
+        echo "$CHECK_FAILS check(s) failed"
+        return 1
+    fi
+    pass "panel answers on port 8080"
+
+    if panel_first_run; then
+        if [[ -n "$manifest" ]]; then
+            fail "panel kept its database (it is back in first user setup)"
+        else
+            pass "fresh panel is waiting for first user setup"
+        fi
+        ((CHECK_FAILS == 0)) && echo "all checks passed" || echo "$CHECK_FAILS check(s) failed"
+        return "$((CHECK_FAILS > 0))"
+    fi
+    if ! panel_login; then
+        fail "lab admin can log in"
+        echo "$CHECK_FAILS check(s) failed"
+        return 1
+    fi
+    pass "lab admin can log in"
+
+    api_version="$(rpc SupportService/GetVersionStatus | jq -r '.currentVersion // empty' 2>/dev/null || true)"
+    echo "panel reports version ${api_version:-unknown (no version endpoint)}"
+    ensure_mcping
+    listen="$(rpc ProxyService/GetProxyStatus | jq -r '.listenPort // .listenPorts[0] // 25565')"
+    servers="$(rpc_ok ServerService/ListServers)"
+
+    if [[ -z "$manifest" ]]; then
+        echo "no seed manifest, pinging whatever is running"
+        while IFS=$'\t' read -r id name port hostname; do
+            [[ -n "$id" ]] || continue
+            if [[ -n "$hostname" ]] && ! panel_proxy_ping_safe; then
+                echo "SKIP $name proxy ping, a protocol -1 status ping crashes the v2 proxy"
+                continue
+            fi
+            addr="$(server_addr "$ip" "$port" "$hostname" "$listen")"
+            if ping="$(server_ping "$addr" 120)"; then pass "$name answers at $addr ($ping)"; else fail "$name answers at $addr ($ping)"; fi
+        done < <(jq -r '.servers[]? | select(.status == "SERVER_STATUS_RUNNING")
+            | [.id, .name, .port, (.proxyHostname // (.proxyHostnames // [])[0] // "")] | @tsv' <<<"$servers")
+        ((CHECK_FAILS == 0)) && echo "all checks passed" || echo "$CHECK_FAILS check(s) failed"
+        return "$((CHECK_FAILS > 0))"
+    fi
+
+    echo "seed manifest was written on version $(jq -r .seeded_version <<<"$manifest")"
+    users="$(rpc_ok UserService/ListUsers)"
+    while read -r name; do
+        check "user $name survived" jq -e --arg n "$name" '.users[]? | select(.username == $n)' <<<"$users"
+    done < <(jq -r '.users[]' <<<"$manifest")
+
+    while read -r row; do
+        id="$(jq -r .id <<<"$row")"
+        name="$(jq -r .name <<<"$row")"
+        port="$(jq -r .port <<<"$row")"
+        hostname="$(jq -r .proxy_hostname <<<"$row")"
+        want_seed="$(jq -r .world_seed <<<"$row")"
+        got="$(jq -c --arg id "$id" '.servers[]? | select(.id == $id)' <<<"$servers")"
+        if [[ -z "$got" ]]; then
+            fail "server $name survived"
+            continue
+        fi
+        pass "server $name survived"
+        check "$name kept loader and version" jq -e --argjson want "$row" \
+            '.modLoader == $want.mod_loader and .mcVersion == $want.mc_version and .name == $want.name' <<<"$got"
+        if [[ -n "$hostname" ]]; then
+            routing="$(rpc ProxyService/GetServerRouting "{\"serverId\":\"$id\"}")"
+            check "$name kept proxy hostname $hostname" jq -e --arg h "$hostname" \
+                '(.proxyHostname // "") == $h or ((.proxyHostnames // []) | index($h) != null)' <<<"$routing"
+        else
+            check "$name kept port $port" jq -e --argjson p "$port" '.port == $p' <<<"$got"
+        fi
+        if ! server_ensure_running "$id"; then
+            fail "$name reaches running (status $(server_status "$id"))"
+            continue
+        fi
+        pass "$name reaches running"
+        if [[ -z "$hostname" ]] || panel_proxy_ping_safe; then
+            addr="$(server_addr "$ip" "$port" "$hostname" "$listen")"
+            if ping="$(server_ping "$addr")"; then pass "$name answers at $addr ($ping)"; else fail "$name answers at $addr ($ping)"; fi
+        else
+            echo "SKIP $name proxy ping, a protocol -1 status ping crashes the v2 proxy"
+        fi
+        if [[ -n "$want_seed" ]]; then
+            seed_value="$(server_wait_seed "$id" 120 || true)"
+            if [[ "$seed_value" == "$want_seed" ]]; then
+                pass "$name kept its world (seed $want_seed)"
+            else
+                fail "$name kept its world (seed was $want_seed, now ${seed_value:-unreadable})"
+            fi
+        fi
+    done < <(jq -c '.servers[]' <<<"$manifest")
+
+    id="$(jq -r '.servers[] | select(.name == "lab-vanilla") | .id' <<<"$manifest")"
+    tasks="$(rpc TaskService/ListTasks "{\"serverId\":\"$id\"}")"
+    while read -r name; do
+        check "task $name survived" jq -e --arg n "$name" '.tasks[]? | select(.name == $n)' <<<"$tasks"
+    done < <(jq -r '.tasks[]' <<<"$manifest")
+
+    count="$(jq '[.servers[]?] | length' <<<"$servers")"
+    echo "panel lists $count server(s), UI at $PANEL_BASE ($PVELAB_PANEL_USER / $PVELAB_PANEL_PASS)"
+    ((CHECK_FAILS == 0)) && echo "all checks passed" || echo "$CHECK_FAILS check(s) failed"
+    return "$((CHECK_FAILS > 0))"
+}
+
+# Finds the container the helper named discopanel
+panel_ctid() {
+    pve pct list | awk '$NF == "discopanel" {print $1; exit}'
+}
+
+# Starts a container and waits until commands run
+ct_ready() {
+    local ctid="$1" waited=0
+    pve pct start "$ctid" >/dev/null 2>&1 || true
+    until pve pct exec "$ctid" -- true 2>/dev/null; do
+        ((waited >= 120)) && return 1
+        sleep 3
+        waited=$((waited + 3))
+    done
+}
+
+cmd_load() {
+    local bin="${1:-}" ctid="${2:-}"
+    [[ -n "$bin" ]] || die "usage: pvelab load <binary> [ctid]"
+    [[ -f "$bin" ]] || die "no binary at $bin, build it first"
+    require_running
+    [[ -n "$ctid" ]] || ctid="$(panel_ctid)"
+    if [[ -z "$ctid" ]]; then
+        say "no discopanel container yet, creating one with the helper"
+        cmd_helper_install >/dev/null
+        ctid="$(panel_ctid)"
+        [[ -n "$ctid" ]] || die "helper finished without a discopanel container"
+    fi
+    [[ "$ctid" =~ ^[0-9]+$ ]] || die "usage: pvelab load <binary> [ctid]"
+    ct_ready "$ctid" || die "container $ctid did not start"
+    say "loading $bin into container $ctid"
+    pve_write /root/pvelab-load.bin <"$bin"
+    pve pct exec "$ctid" -- systemctl stop discopanel || die "container $ctid has no discopanel service"
+    pve pct push "$ctid" /root/pvelab-load.bin "$PANEL_BIN" --perms 755
+    pve rm -f /root/pvelab-load.bin
+    pve pct exec "$ctid" -- systemctl reset-failed discopanel 2>/dev/null || true
+    pve pct exec "$ctid" -- systemctl start discopanel
+    if ! panel_open "$ctid"; then
+        pve pct exec "$ctid" -- journalctl -u discopanel --no-pager -o cat -n 15 >&2 || true
+        die "panel did not come up with the new binary, its journal is above"
+    fi
+    say "loaded, panel is up at $PANEL_BASE"
+}
+
+cmd_screenshot() {
+    local out="${1:-$RUN_DIR/screen.png}"
+    require_running
+    qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$out\",\"format\":\"png\"}}" >/dev/null
+    echo "$out"
+}
+
+cmd_status() {
+    local sock
+    echo "home:      $PVELAB_HOME"
+    if [[ ! -f "$DISK" ]]; then
+        echo "vm:        not created"
+        return 0
+    fi
+    if vm_running; then
+        echo "vm:        running (pid $(vm_pid))"
+        echo "ssh:       pvelab ssh"
+        echo "web ui:    https://127.0.0.1:$PVELAB_WEB_PORT  (root / $(cat "$PASS_FILE"))"
+        echo "pve:       $(pve pveversion 2>/dev/null || echo unreachable)"
+        echo "containers:"
+        pve pct list 2>/dev/null | sed 's/^/  /' || true
+        echo "tunnels:"
+        for sock in "$RUN_DIR"/tunnel-*.sock; do
+            [[ -S "$sock" ]] || continue
+            sock="${sock##*/tunnel-}"
+            echo "  127.0.0.1:${sock%.sock}"
+        done
+    else
+        echo "vm:        stopped"
+    fi
+    echo "disk:      $(du -h "$DISK" | cut -f1) used of $PVELAB_DISK"
+    echo "snapshots:"
+    cmd_snaps | awk 'NR>2 {print "  " $2}'
+}
+
+cmd_destroy() {
+    if vm_running; then
+        close_tunnels
+        qmp '{"execute":"quit"}' >/dev/null 2>&1 || kill "$(vm_pid)" 2>/dev/null || true
+        sleep 2
+    fi
+    rm -f "$DISK" "$AUTO_ISO" "$SSH_KEY" "$SSH_KEY.pub" "$PASS_FILE"
+    rm -rf "$RUN_DIR"
+    say "destroyed, the downloaded ISO is kept in $ISO_DIR"
+}
+
+cmd_help() {
+    cat <<EOF
+pvelab runs a real Proxmox VE host in a local rootless KVM VM.
+
+VM lifecycle
+  pvelab create                 Install Proxmox VE unattended and snapshot it as clean
+  pvelab up | down              Boot (installing on first use) or shut down the VM
+  pvelab status                 VM state, containers, tunnels, snapshots
+  pvelab destroy                Delete the VM disk and credentials (ISO is kept)
+
+Access
+  pvelab ssh [command]          Shell or one command on the Proxmox host
+  pvelab ct <ctid> [command]    Shell or one command inside a container
+  pvelab ip <ctid>              Print a container address
+  pvelab tunnel <ctid> <port> [localport]
+                                Reach a container port on 127.0.0.1
+  pvelab untunnel [localport]   Close one tunnel, or all of them
+  pvelab screenshot [file]      PNG of the VM console
+
+DiscoPanel scenarios
+  pvelab helper-install [var_name=value]
+                                Run the community helper one liner on the host,
+                                for example var_appversion=v2.0.15 var_ram=6144
+  pvelab helper-update <ctid>   Run update inside a container like a user would
+  pvelab load <binary> [ctid]   Swap a panel binary into the helper container and
+                                restart it, running the helper first when none exists
+  pvelab seed <ctid>            First admin, a second user, three servers, proxy
+                                routing and a task, through the panel API
+  pvelab verify <ctid>          Check service, login, seeded data, pings and worlds
+
+Snapshots (the VM is stopped and restarted around each one)
+  pvelab snap <name>            Save or replace a named disk snapshot
+  pvelab restore <name>         Roll the disk back to a snapshot
+  pvelab snaps                  List snapshots
+
+Environment
+  PVELAB_HOME       state directory            ($PVELAB_HOME)
+  PVELAB_CPUS       vCPUs                      ($PVELAB_CPUS)
+  PVELAB_CPU        QEMU CPU model, like IvyBridge ($PVELAB_CPU)
+  PVELAB_MEM        VM memory                  ($PVELAB_MEM)
+  PVELAB_DISK       thin disk size at create   ($PVELAB_DISK)
+  PVELAB_SSH_PORT   host port for SSH          ($PVELAB_SSH_PORT)
+  PVELAB_WEB_PORT   host port for the web UI   ($PVELAB_WEB_PORT)
+  PVELAB_PANEL_PORT host port for the panel    ($PVELAB_PANEL_PORT)
+  PVELAB_PANEL_USER lab panel admin            ($PVELAB_PANEL_USER)
+  PVELAB_PANEL_PASS lab panel password         ($PVELAB_PANEL_PASS)
+  PVELAB_MC_VERSION Minecraft version to seed  ($PVELAB_MC_VERSION)
+  PVELAB_HELPER_URL helper script to run       (community-scripts main)
+
+Networking is QEMU user mode NAT. The Proxmox host is $PVE_IP and containers
+on vmbr0 get DHCP leases from $CT_DHCP_START. QEMU hands out 16 leases per boot,
+so a long session of creating and destroying containers needs a down and up.
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    case "$cmd" in
+    create) cmd_create "$@" ;;
+    up) cmd_up "$@" ;;
+    down) cmd_down "$@" ;;
+    status) cmd_status "$@" ;;
+    destroy) cmd_destroy "$@" ;;
+    ssh) cmd_ssh "$@" ;;
+    ct) cmd_ct "$@" ;;
+    ip) cmd_ip "$@" ;;
+    tunnel) cmd_tunnel "$@" ;;
+    untunnel) cmd_untunnel "$@" ;;
+    screenshot) cmd_screenshot "$@" ;;
+    helper-install) cmd_helper_install "$@" ;;
+    helper-update) cmd_helper_update "$@" ;;
+    load) cmd_load "$@" ;;
+    seed) cmd_seed "$@" ;;
+    verify) cmd_verify "$@" ;;
+    snap) cmd_snap "$@" ;;
+    restore) cmd_restore "$@" ;;
+    snaps) cmd_snaps "$@" ;;
+    help | -h | --help) cmd_help ;;
+    *) die "unknown command: $cmd (try pvelab help)" ;;
+    esac
+}
+
+main "$@"

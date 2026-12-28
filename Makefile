@@ -1,10 +1,11 @@
-.PHONY: dev prod clean build build-frontend run deps test fmt lint check help kill-dev image dev-docker dev-auth proto proto-clean proto-lint proto-format proto-breaking gen dev-docs schema migrate-diff migrate-new migrate-hash migrate-validate migrate-status
+.PHONY: dev prod clean build build-frontend run deps test fmt lint check help kill-dev image dev-docker dev-auth proto proto-clean proto-lint proto-format proto-breaking gen dev-docs schema migrate-diff migrate-new migrate-hash migrate-validate migrate-status pmx-up pmx-down pmx-load pmx-dev
 
 DATA_DIR := ./data
 DOCKER_DATA_DIR := /tmp/discopanel
 DB_FILE := $(DATA_DIR)/discopanel.db
 FRONTEND_DIR := web/discopanel
 DISCOPANEL_BIN := build/discopanel
+PMX := scripts/pvelab/pvelab
 BUF_IMAGE := bufbuild/buf:1.71.0
 BUF_RUN := docker run --rm \
 	--volume "$(shell pwd):/workspace" \
@@ -79,6 +80,21 @@ build: build-frontend
 image:
 	@echo "Building and pushing Docker image..."
 	@bash scripts/build.sh
+
+# Boot the local Proxmox VM, installed on first use
+pmx-up:
+	@$(PMX) up
+
+# Shut down the local Proxmox VM
+pmx-down:
+	@$(PMX) down
+
+# Swap the built binary into the helper made LXC
+pmx-load:
+	@$(PMX) load $(DISCOPANEL_BIN)
+
+# Boot Proxmox, build, then load the binary
+pmx-dev: pmx-up build pmx-load
 
 # Clean development data
 clean:
@@ -220,6 +236,10 @@ help:
 	@echo "  make image          - Build and push Docker image to :dev tag"
 	@echo "  make dev-docker     - Build and run Docker container locally (no cache)"
 	@echo "  make dev-auth       - Build and run with OIDC provider (Keycloak)"
+	@echo "  make pmx-up         - Boot the local Proxmox VM, installing it on first use"
+	@echo "  make pmx-down       - Shut down the local Proxmox VM"
+	@echo "  make pmx-load       - Swap $(DISCOPANEL_BIN) into the helper made LXC and restart it"
+	@echo "  make pmx-dev        - pmx-up, build, then pmx-load"
 	@echo "  make clean          - Remove data directory and build artifacts"
 	@echo "  make kill-dev       - Kill any orphaned dev processes"
 	@echo "  make deps           - Install all dependencies"
