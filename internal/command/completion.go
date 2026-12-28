@@ -12,8 +12,7 @@ import (
 )
 
 type AgentCompletionProvider interface {
-	Connected(serverID string) bool
-	SupportsCommandCompletion(serverID string) bool
+	CheckCommandCompletion(serverID string) error
 	RequestCommandCompletion(ctx context.Context, serverID, command string, cursor *int32) (*agentv1.CommandCompletionResponse, error)
 }
 
@@ -32,22 +31,16 @@ type Completion struct {
 	agent  AgentCompletionProvider
 }
 
-func NewCompletion(log *logger.Logger) *Completion {
-	return &Completion{
-		logger: log,
-	}
+func NewCompletion(log *logger.Logger, provider AgentCompletionProvider) *Completion {
+	return &Completion{logger: log, agent: provider}
 }
 
-func (c *Completion) SetAgent(agent AgentCompletionProvider) {
-	c.agent = agent
-}
-
-// Reports whether this server has a live agent session that advertises command completion support
-func (c *Completion) IsAvailable(_ context.Context, serverID string) (bool, error) {
+func (c *Completion) Availability(serverID string) (available, unsupported bool) {
 	if c.agent == nil || serverID == "" {
-		return false, nil
+		return false, false
 	}
-	return c.agent.SupportsCommandCompletion(serverID), nil
+	err := c.agent.CheckCommandCompletion(serverID)
+	return err == nil, errors.Is(err, agent.ErrUnsupported)
 }
 
 // Counts UTF-16 code units to match JavaScript and Java cursor indices
@@ -88,7 +81,10 @@ func (c *Completion) GetCompletion(ctx context.Context, serverID, cmd string, cu
 		Status:       v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_NOT_READY,
 	}
 
-	if c.agent == nil || !c.agent.Connected(serverID) || !c.agent.SupportsCommandCompletion(serverID) {
+	if available, unsupported := c.Availability(serverID); !available {
+		if unsupported {
+			unavailable.Status = v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNSUPPORTED
+		}
 		return unavailable, nil
 	}
 
@@ -102,7 +98,11 @@ func (c *Completion) GetCompletion(ctx context.Context, serverID, cmd string, cu
 		if c.logger != nil {
 			c.logger.Debug("Agent command completion failed: serverId=%s, err=%v", serverID, err)
 		}
-		if errors.Is(err, agent.ErrNoSession) || errors.Is(err, agent.ErrSessionClosed) || errors.Is(err, agent.ErrUnsupported) {
+		if errors.Is(err, agent.ErrUnsupported) {
+			unavailable.Status = v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNSUPPORTED
+			return unavailable, nil
+		}
+		if errors.Is(err, agent.ErrNoSession) || errors.Is(err, agent.ErrSessionClosed) {
 			return unavailable, nil
 		}
 		return notReady, nil

@@ -198,7 +198,7 @@
 
 	onDestroy(() => {
 		untrack(() => cleanupWebSocket());
-		completion.destroy();
+		completion.session.destroy();
 		if (commandTimeout) clearTimeout(commandTimeout);
 	});
 
@@ -242,7 +242,7 @@
 				sourceFilter = 'all';
 				expandedId = null;
 				command = '';
-				completion.reset();
+				completion.session.reset();
 				unseenLines = 0;
 
 				if (active) {
@@ -369,7 +369,7 @@
 	function navigateHistory(direction: -1 | 1) {
 		if (history.length === 0) return;
 		isNavigatingHistory = true;
-		completion.reset();
+		completion.session.reset();
 		if (historyIndex === -1) {
 			if (direction === 1) return;
 			draftCommand = command;
@@ -390,7 +390,15 @@
 	const completion = new CompletionController();
 
 	$effect(() => {
-		completion.setServerContext(server.id, server.status, canSend);
+		completion.session.setServerContext(server.id, server.status, canSend && active);
+	});
+
+	// Initial availability is checked by setServerContext.
+	let wasAuthenticated = untrack(() => wsClient.isReady);
+	$effect(() => {
+		const authenticated = wsConnectionState === 'authenticated';
+		if (authenticated && !wasAuthenticated) completion.session.refreshAvailability();
+		wasAuthenticated = authenticated;
 	});
 
 	function applyAcceptedCompletion(applied: { command: string; cursor: number }) {
@@ -407,7 +415,7 @@
 	function handleSelectCompletion(token: CommandToken) {
 		const cmd = inputRef?.value ?? command;
 		const cursor = inputRef?.selectionStart ?? cmd.length;
-		const applied = completion.selectToken(token, cmd, cursor);
+		const applied = completion.session.selectToken(token, cmd, cursor);
 		if (applied) {
 			applyAcceptedCompletion(applied);
 		}
@@ -416,14 +424,18 @@
 	function handleInput(e: Event) {
 		const target = e.currentTarget as HTMLInputElement;
 		isNavigatingHistory = false;
-		completion.onInputChange(target.value, target.selectionStart ?? target.value.length);
+		completion.session.onInputChange(target.value, target.selectionStart ?? target.value.length);
 	}
 
 	function handleCursorMove(e: KeyboardEvent | MouseEvent) {
 		if (isNavigatingHistory) return;
 		const target = e.currentTarget as HTMLInputElement;
 		const key = 'key' in e ? e.key : undefined;
-		completion.onCursorMove(target.value, target.selectionStart ?? target.value.length, key);
+		completion.session.onCursorMove(
+			target.value,
+			target.selectionStart ?? target.value.length,
+			key
+		);
 	}
 
 	function handleInputKeydown(e: KeyboardEvent) {
@@ -448,7 +460,7 @@
 		}
 
 		if (
-			completion.onKeydown(e, cmd, cursor, {
+			completion.session.onKeydown(e, cmd, cursor, {
 				onApply: applyAcceptedCompletion
 			})
 		) {
@@ -456,7 +468,6 @@
 		}
 
 		if (e.key === 'Enter') {
-			completion.reset();
 			isNavigatingHistory = false;
 			sendCommand();
 		} else if (e.key === 'ArrowUp') {
@@ -471,6 +482,7 @@
 	async function sendCommand() {
 		if (!command.trim() || !canSend) return;
 
+		completion.session.reset();
 		commandInFlight = true;
 		if (commandTimeout) clearTimeout(commandTimeout);
 		// Reset sending state if WebSocket drops mid-command
@@ -888,11 +900,11 @@
 		class:hidden={channel === 'actions'}
 		onclick={() => inputRef?.focus()}
 	>
-		{#if completion.visible}
+		{#if completion.state.visible}
 			<CommandCompletionOverlay
-				tokens={completion.tokens}
-				usageHints={completion.usageHints}
-				selectedIndex={completion.selectedIndex}
+				tokens={completion.state.tokens}
+				usageHints={completion.state.usageHints}
+				selectedIndex={completion.state.selectedIndex}
 				onSelect={handleSelectCompletion}
 			/>
 		{/if}
@@ -919,21 +931,24 @@
 			autocomplete="off"
 			class="min-w-0 flex-1 bg-transparent font-mono text-sm text-terminal-foreground outline-none placeholder:text-terminal-foreground/30 disabled:cursor-not-allowed"
 		/>
-		{#if completion.supported}
+		{#if completion.state.supported}
 			<Tooltip.Root>
 				<Tooltip.Trigger>
 					<Button
 						size="icon"
 						variant="ghost"
 						onclick={() => completion.toggleEnabled()}
-						class="size-7 shrink-0 text-terminal-foreground/45 hover:bg-terminal-foreground/10 hover:text-terminal-foreground {completion.enabled
+						class="size-7 shrink-0 text-terminal-foreground/45 hover:bg-terminal-foreground/10 hover:text-terminal-foreground {completion
+							.state.enabled
 							? 'text-primary'
 							: 'text-terminal-foreground/30'}"
 					>
 						<Sparkles class="size-3.5" />
 					</Button>
 				</Tooltip.Trigger>
-				<Tooltip.Content>Command completion: {completion.enabled ? 'On' : 'Off'}</Tooltip.Content>
+				<Tooltip.Content
+					>Command completion: {completion.state.enabled ? 'On' : 'Off'}</Tooltip.Content
+				>
 			</Tooltip.Root>
 		{/if}
 		<Button

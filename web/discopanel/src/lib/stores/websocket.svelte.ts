@@ -1,7 +1,8 @@
 import { browser } from '$app/environment';
 import { get } from 'svelte/store';
 import { create, toBinary, fromBinary } from '@bufbuild/protobuf';
-import type { LogEntry } from '$lib/proto/discopanel/v1/server_pb';
+import { CompletionTransport } from '$lib/completions/completion-transport.ts';
+import type { CommandToken, LogEntry } from '$lib/proto/discopanel/v1/server_pb';
 import type { MetricsSample } from '$lib/proto/discopanel/v1/storage_pb';
 import {
 	WSMessageType,
@@ -11,6 +12,7 @@ import {
 	SubscribeMessageSchema,
 	UnsubscribeMessageSchema,
 	CommandMessageSchema,
+	CommandCompletionsMessageSchema,
 	type WebSocketServerMessage,
 	type LogsMessage,
 	type LogMessage,
@@ -136,7 +138,7 @@ class WebSocketClient {
 			};
 
 			this.socket.onmessage = (event) => {
-				this.handleMessage(event.data);
+				if (this.socket === socket) this.handleMessage(event.data);
 			};
 		} catch (error) {
 			console.error('[WS] Failed to connect:', error);
@@ -161,6 +163,7 @@ class WebSocketClient {
 	}
 
 	private cleanup(): void {
+		this.completions.disconnect();
 		if (this.pingTimer) {
 			clearInterval(this.pingTimer);
 			this.pingTimer = null;
@@ -299,6 +302,11 @@ class WebSocketClient {
 						console.error('[WS] Server error:', msg.payload.value.error);
 						this.state.error = msg.payload.value.error;
 					}
+					break;
+
+				case WSMessageType.WS_MESSAGE_TYPE_COMMAND_COMPLETIONS_RESULT:
+					if (msg.payload.case === 'commandCompletionsResult')
+						this.completions.receive(msg.payload.value);
 					break;
 
 				case WSMessageType.WS_MESSAGE_TYPE_PONG:
@@ -458,6 +466,18 @@ class WebSocketClient {
 		});
 		this.send(toBinary(WebSocketClientMessageSchema, msg));
 	}
+
+	readonly completions = new CompletionTransport<CommandToken>((query) => {
+		if (!this.isReady) return false;
+		const msg = create(WebSocketClientMessageSchema, {
+			type: WSMessageType.WS_MESSAGE_TYPE_COMMAND_COMPLETIONS,
+			payload: {
+				case: 'commandCompletions',
+				value: create(CommandCompletionsMessageSchema, query)
+			}
+		});
+		return this.send(toBinary(WebSocketClientMessageSchema, msg));
+	});
 
 	// Returns false when unauthenticated so callers fall back
 	sendCommand(serverId: string, command: string): boolean {

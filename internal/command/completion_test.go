@@ -21,12 +21,14 @@ type completionAgentStub struct {
 	lastCursor *int32
 }
 
-func (a *completionAgentStub) Connected(string) bool {
-	return a.connected
-}
-
-func (a *completionAgentStub) SupportsCommandCompletion(string) bool {
-	return a.supported
+func (a *completionAgentStub) CheckCommandCompletion(string) error {
+	if !a.connected {
+		return agent.ErrNoSession
+	}
+	if !a.supported {
+		return agent.ErrUnsupported
+	}
+	return nil
 }
 
 func (a *completionAgentStub) RequestCommandCompletion(_ context.Context, _ string, cmd string, cursor *int32) (*agentv1.CommandCompletionResponse, error) {
@@ -37,28 +39,21 @@ func (a *completionAgentStub) RequestCommandCompletion(_ context.Context, _ stri
 }
 
 func TestIsAvailableRequiresAgentCapability(t *testing.T) {
-	comp := NewCompletion(logger.New())
-	avail, err := comp.IsAvailable(context.Background(), "srv-1")
-	if err != nil || avail {
-		t.Fatalf("expected unavailable without agent, got avail=%v err=%v", avail, err)
+	if avail, unsupported := NewCompletion(logger.New(), nil).Availability("srv-1"); avail || unsupported {
+		t.Fatal("missing agent")
 	}
-
-	stub := &completionAgentStub{connected: true, supported: false}
-	comp.SetAgent(stub)
-	avail, err = comp.IsAvailable(context.Background(), "srv-1")
-	if err != nil || avail {
-		t.Fatalf("expected unavailable without capability, got avail=%v err=%v", avail, err)
+	stub := &completionAgentStub{connected: true}
+	comp := NewCompletion(logger.New(), stub)
+	if avail, unsupported := comp.Availability("srv-1"); avail || !unsupported {
+		t.Fatal("expected unsupported")
 	}
-
 	stub.supported = true
-	avail, err = comp.IsAvailable(context.Background(), "srv-1")
-	if err != nil || !avail {
-		t.Fatalf("expected available with capability, got avail=%v err=%v", avail, err)
+	if avail, unsupported := comp.Availability("srv-1"); !avail || unsupported {
+		t.Fatal("expected available")
 	}
 }
 
 func TestGetCompletionForwardsCursorRangeTooltipsAndHints(t *testing.T) {
-	comp := NewCompletion(logger.New())
 	stub := &completionAgentStub{
 		connected: true,
 		supported: true,
@@ -72,7 +67,7 @@ func TestGetCompletionForwardsCursorRangeTooltipsAndHints(t *testing.T) {
 			},
 		},
 	}
-	comp.SetAgent(stub)
+	comp := NewCompletion(logger.New(), stub)
 
 	cursor := int32(11)
 	res, err := comp.GetCompletion(context.Background(), "srv-1", "gamemode cr", &cursor)
@@ -97,12 +92,11 @@ func TestGetCompletionForwardsCursorRangeTooltipsAndHints(t *testing.T) {
 }
 
 func TestGetCompletionDistinguishesUnavailableAndNotReady(t *testing.T) {
-	comp := NewCompletion(logger.New())
 	stub := &completionAgentStub{
 		connected: false,
 		supported: false,
 	}
-	comp.SetAgent(stub)
+	comp := NewCompletion(logger.New(), stub)
 
 	res, err := comp.GetCompletion(context.Background(), "srv-1", "give ", nil)
 	if err != nil {
@@ -124,8 +118,8 @@ func TestGetCompletionDistinguishesUnavailableAndNotReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCompletion unsupported: %v", err)
 	}
-	if res.Status != v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNAVAILABLE {
-		t.Fatalf("expected UNAVAILABLE when capability missing, got %v", res.Status)
+	if res.Status != v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNSUPPORTED {
+		t.Fatalf("expected UNSUPPORTED when capability missing, got %v", res.Status)
 	}
 	if stub.calls != 0 {
 		t.Fatalf("should not call unsupported agent, got %d calls", stub.calls)
@@ -165,7 +159,7 @@ func TestGetCompletionDistinguishesUnavailableAndNotReady(t *testing.T) {
 }
 
 func TestGetCompletionUsesUTF16CursorPositionsForEmojis(t *testing.T) {
-	comp := NewCompletion(logger.New())
+	comp := NewCompletion(logger.New(), nil)
 	// "say 🎤" is 8 UTF-8 bytes, 5 runes, and 6 UTF-16 code units (matching JS and Java)
 	res, err := comp.GetCompletion(context.Background(), "srv-1", "say 🎤", nil)
 	if err != nil {
@@ -187,7 +181,6 @@ func TestGetCompletionUsesUTF16CursorPositionsForEmojis(t *testing.T) {
 }
 
 func TestGetCompletionPropagatesCallerCancellation(t *testing.T) {
-	comp := NewCompletion(logger.New())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -196,7 +189,7 @@ func TestGetCompletionPropagatesCallerCancellation(t *testing.T) {
 		supported: true,
 		err:       context.Canceled,
 	}
-	comp.SetAgent(stub)
+	comp := NewCompletion(logger.New(), stub)
 
 	_, err := comp.GetCompletion(ctx, "srv-1", "give", nil)
 	if !errors.Is(err, context.Canceled) {

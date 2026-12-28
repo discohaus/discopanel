@@ -24,9 +24,8 @@ func TestSenderRejectsControlCharacters(t *testing.T) {
 }
 
 func TestCompletionRejectsControlCharacters(t *testing.T) {
-	comp := NewCompletion(logger.New())
 	agent := &completionAgentStub{connected: true}
-	comp.SetAgent(agent)
+	comp := NewCompletion(logger.New(), agent)
 	for _, bad := range []string{"help\nop attacker", "help\rop attacker", "help\x00op"} {
 		if _, err := comp.GetCompletion(context.Background(), "srv-1", bad, nil); !errors.Is(err, ErrInvalidCommand) {
 			t.Fatalf("GetCompletion(%q) err = %v, want ErrInvalidCommand", bad, err)

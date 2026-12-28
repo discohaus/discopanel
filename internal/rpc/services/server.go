@@ -1184,16 +1184,12 @@ func (s *ServerService) GetCommandCompletions(ctx context.Context, req *connect.
 	}), nil
 }
 
-// Reports whether the server's loader and version support completion
+// Reports the active agent session's completion capability
 func (s *ServerService) IsCommandCompletionAvailable(ctx context.Context, req *connect.Request[v1.IsCommandCompletionAvailableRequest]) (*connect.Response[v1.IsCommandCompletionAvailableResponse], error) {
-	available, err := s.completion.IsAvailable(ctx, req.Msg.Id)
-	if err != nil {
-		s.log.Warn("Failed to check command completion availability for server %s: %v", req.Msg.Id, err)
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-
+	available, unsupported := s.completion.Availability(req.Msg.Id)
 	return connect.NewResponse(&v1.IsCommandCompletionAvailableResponse{
-		Available: available,
+		Available:   available,
+		Unsupported: unsupported,
 	}), nil
 }
 

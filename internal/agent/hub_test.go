@@ -19,7 +19,7 @@ func TestHubCapabilitiesFromRuntimeAndJVMHello(t *testing.T) {
 	}, nil)
 	defer hub.Detach("srv-old", sessOld)
 
-	if hub.SupportsCommandCompletion("srv-old") {
+	if !errors.Is(hub.CheckCommandCompletion("srv-old"), ErrUnsupported) {
 		t.Fatal("expected older runtime without capabilities to report unsupported")
 	}
 	_, err := hub.RequestCommandCompletion(context.Background(), "srv-old", "help", nil)
@@ -37,8 +37,12 @@ func TestHubCapabilitiesFromRuntimeAndJVMHello(t *testing.T) {
 			},
 		},
 	})
-	if !hub.SupportsCommandCompletion("srv-old") {
+	if hub.CheckCommandCompletion("srv-old") != nil {
 		t.Fatal("expected JVM hello capabilities to enable command completion")
+	}
+	sessOld.applyCapabilities(&agentv1.AgentCapabilities{})
+	if !errors.Is(hub.CheckCommandCompletion("srv-old"), ErrUnsupported) {
+		t.Fatal("explicit capability withdrawal ignored")
 	}
 }
 

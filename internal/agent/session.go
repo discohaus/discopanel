@@ -48,10 +48,16 @@ func (s *Session) Closed() <-chan struct{} {
 }
 
 // Reports whether this agent session advertised command completion support
-func (s *Session) SupportsCommandCompletion() bool {
+func (s *Session) checkCommandCompletion() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.isClosed && s.commandCompletion
+	if s.isClosed {
+		return ErrSessionClosed
+	}
+	if !s.commandCompletion {
+		return ErrUnsupported
+	}
+	return nil
 }
 
 func (s *Session) applyCapabilities(caps *agentv1.AgentCapabilities) {
@@ -59,9 +65,7 @@ func (s *Session) applyCapabilities(caps *agentv1.AgentCapabilities) {
 		return
 	}
 	s.mu.Lock()
-	if caps.GetCommandCompletion() {
-		s.commandCompletion = true
-	}
+	s.commandCompletion = caps.GetCommandCompletion()
 	s.mu.Unlock()
 }
 

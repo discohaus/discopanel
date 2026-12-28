@@ -110,12 +110,13 @@ func (h *Hub) Connected(serverID string) bool {
 	return h.sessions[serverID] != nil
 }
 
-// Reports whether the active session advertised command completion support
-func (h *Hub) SupportsCommandCompletion(serverID string) bool {
-	h.mu.Lock()
-	sess := h.sessions[serverID]
-	h.mu.Unlock()
-	return sess != nil && sess.SupportsCommandCompletion()
+// CheckCommandCompletion distinguishes a missing session from an older runtime.
+func (h *Hub) CheckCommandCompletion(serverID string) error {
+	sess := h.session(serverID)
+	if sess == nil {
+		return ErrNoSession
+	}
+	return sess.checkCommandCompletion()
 }
 
 func (h *Hub) session(serverID string) *Session {

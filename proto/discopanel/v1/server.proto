@@ -604,8 +604,10 @@ enum CommandCompletionStatus {
   COMMAND_COMPLETION_STATUS_READY = 1;
   // Agent supports completions but the server engine is not ready or timed out
   COMMAND_COMPLETION_STATUS_NOT_READY = 2;
-  // Agent is disabled, disconnected, or does not support command completion
+  // Agent is disconnected or unavailable
   COMMAND_COMPLETION_STATUS_UNAVAILABLE = 3;
+  // The connected runtime does not advertise completion support.
+  COMMAND_COMPLETION_STATUS_UNSUPPORTED = 4;
 }
 
 // Response for command completions
@@ -625,4 +627,5 @@ message IsCommandCompletionAvailableRequest {
 // Response indicating if command completion is available
 message IsCommandCompletionAvailableResponse {
   bool available = 1;
+  bool unsupported = 2;
 }

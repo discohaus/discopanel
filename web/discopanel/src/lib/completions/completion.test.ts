@@ -585,7 +585,7 @@ describe('CompletionSession interactions', () => {
 		assert.equal(session.status, CompletionStatus.UNAVAILABLE);
 	});
 
-	it('performs bounded availability retries (1.5s, 3s, 6s) and cleans up on destroy or server change', async () => {
+	it('backs off availability retries (1.5s, 3s, 6s, 30s) and cleans up on destroy or server change', async () => {
 		const timers = new FakeTimers();
 		const availabilityCalls: Array<{
 			serverId: string;
@@ -640,31 +640,59 @@ describe('CompletionSession interactions', () => {
 		availabilityCalls[3].deferred.resolve(false);
 		await flushMicrotasks();
 
-		// Bounded: no more retries after 3rd retry
-		await timers.advance(60_000);
+		await timers.advance(29_999);
 		assert.equal(availabilityCalls.length, 4);
 		assert.equal(session.supported, false);
-		assert.equal(timers.pendingCount, 0);
+		assert.equal(timers.pendingCount, 1);
+		await timers.advance(1);
+		assert.equal(availabilityCalls.length, 5);
 
 		// Switching server starts fresh check; agent attaches on retry 1
 		session.setServerContext('srv-2', 2, true);
-		assert.equal(availabilityCalls.length, 5);
-		assert.equal(availabilityCalls[4].serverId, 'srv-2');
-		availabilityCalls[4].deferred.resolve(false);
+		assert.equal(availabilityCalls.length, 6);
+		assert.equal(availabilityCalls[5].serverId, 'srv-2');
+		availabilityCalls[5].deferred.resolve(false);
 		await flushMicrotasks();
 
 		await timers.advance(1500);
-		assert.equal(availabilityCalls.length, 6);
-		availabilityCalls[5].deferred.resolve(true);
+		assert.equal(availabilityCalls.length, 7);
+		availabilityCalls[6].deferred.resolve(true);
 		await flushMicrotasks();
 		assert.equal(session.supported, true);
 		assert.equal(timers.pendingCount, 0);
 
 		// Destroy aborts in-flight check and cancels pending timers
 		session.setServerContext('srv-3', 2, true);
-		assert.equal(availabilityCalls.length, 7);
+		assert.equal(availabilityCalls.length, 8);
 		session.destroy();
-		assert.equal(availabilityCalls[6].signal.aborted, true);
+		assert.equal(availabilityCalls[7].signal.aborted, true);
 		assert.equal(timers.pendingCount, 0);
 	});
+});
+
+it('allows keyboard focus to leave the console', async () => {
+	const { session, fetches } = await createReadyHarness();
+	for (const command of ['', 'give']) {
+		const event = keyEvent('Tab');
+		event.shiftKey = Boolean(command);
+		assert.equal(session.onKeydown(event, command, command.length, { onApply: () => {} }), false);
+		assert.equal(event.prevented, false);
+	}
+	assert.equal(fetches.length, 0);
+});
+
+it('rechecks availability after losing the agent', async () => {
+	const { session, fetches, availabilityCalls, timers } = await createReadyHarness();
+	session.requestNow('g', 1);
+	fetches[0].deferred.resolve({
+		status: CompletionStatus.UNAVAILABLE,
+		tokens: [],
+		usageHints: [],
+		replaceStart: 1,
+		replaceEnd: 1
+	});
+	await flushMicrotasks();
+	assert.equal(session.supported, false);
+	await timers.advance(1500);
+	assert.equal(availabilityCalls.length, 2);
 });
