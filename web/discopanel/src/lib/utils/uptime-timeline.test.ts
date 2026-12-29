@@ -399,3 +399,52 @@ describe('buildAvailabilityTimeline', () => {
 		);
 	});
 });
+
+describe('Docker start reconciliation', () => {
+	const fromMs = Date.UTC(2026, 11, 29);
+	const at = (minute: number) => fromMs + minute * MIN;
+	const window = { fromMs, toMs: at(60), currentStatus: 'online' as const };
+
+	it('keeps a confirmed exit after the current container started', () => {
+		const res = buildAvailabilityTimeline({
+			...window,
+			events: [
+				{ kind: 'start', tsMs: at(10) },
+				{ kind: 'crash', tsMs: at(40), occurredAtMs: at(39) }
+			],
+			lastStartedMs: at(10),
+			sampleTimestampsMs: [at(10), at(38), at(41), at(59)]
+		});
+		assert.equal(res.segments.find((s) => s.state === 'crash')?.startMs, at(39));
+		assert.equal(res.crashMs, 2 * MIN);
+	});
+
+	it('counts a rapid restart after a confirmed crash before the next sample', () => {
+		const res = buildAvailabilityTimeline({
+			...window,
+			events: [
+				{ kind: 'start', tsMs: at(59) },
+				{ kind: 'crash', tsMs: at(59.9), occurredAtMs: at(59.3) }
+			],
+			lastStartedMs: at(59.5),
+			sampleTimestampsMs: []
+		});
+		assert.equal(res.restarts, 1);
+		assert.equal(res.crashMs, 12_000);
+		assert.equal(res.segments.at(-1)?.state, 'online');
+	});
+
+	it('keeps earlier sample gaps when Docker supplies the only start', () => {
+		const res = buildAvailabilityTimeline({
+			...window,
+			events: [],
+			lastStartedMs: at(40),
+			sampleTimestampsMs: Array.from({ length: 120 }, (_, i) => at(i / 2)).filter(
+				(t) => t < at(10) || (t >= at(20) && t < at(30)) || t >= at(40)
+			)
+		});
+		assert.equal(res.stoppedMs, 20 * MIN);
+		assert.equal(res.onlineMs, 40 * MIN);
+		assert.equal(res.restarts, 1);
+	});
+});

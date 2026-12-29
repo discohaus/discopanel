@@ -112,7 +112,10 @@ function hasMatchingStart(events: NormalizedEvent[], targetMs: number): boolean 
 				other !== ev &&
 				other.tsMs > lo &&
 				other.tsMs < hi &&
-				(other.kind === 'stop' || other.kind === 'remove' || other.kind === 'create')
+				(other.kind === 'stop' ||
+					other.kind === 'remove' ||
+					other.kind === 'create' ||
+					isCrashEvent(other.kind))
 		);
 		if (!separatedByStop) return true;
 	}
@@ -260,7 +263,8 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 		if (hasLiveStartInWindow && currentStatus === 'online') {
 			let reanchored = false;
 			for (const ev of validEvents) {
-				if (!isCrashEvent(ev.kind) || ev.tsMs < lastStartedMs) continue;
+				if (ev.occurredAtMs !== undefined || !isCrashEvent(ev.kind) || ev.tsMs < lastStartedMs)
+					continue;
 				const hasLaterRecovery = validEvents.some(
 					(other) => other !== ev && isOnlineTransition(other.kind) && other.tsMs > ev.tsMs
 				);
@@ -285,7 +289,11 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 			}
 		}
 
-		if (hasLiveStartInWindow && !hasMatchingStart(validEvents, lastStartedMs)) {
+		if (
+			hadExplicitEvents &&
+			hasLiveStartInWindow &&
+			!hasMatchingStart(validEvents, lastStartedMs)
+		) {
 			// Reflect an unrecorded stopped gap before an external restart when samples show one
 			const lastBefore = lastSampleStrictlyBefore(sortedSamples, lastStartedMs);
 			if (lastBefore !== undefined && lastStartedMs - lastBefore > gapThreshold) {
@@ -313,7 +321,25 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 		const beforeStart = validEvents.filter((e) => e.tsMs <= effectiveStartMs);
 		const inWindow = validEvents.filter((e) => e.tsMs > effectiveStartMs);
 
-		if (!hadExplicitEvents && validEvents.length === 0 && sortedSamples.length > 0) {
+		if (!hadExplicitEvents && hasLiveStartInWindow) {
+			// Docker only knows the latest start. Keep earlier sample clusters intact.
+			const earlier = sortedSamples.filter((t) => t < lastStartedMs);
+			rawSegments.push(
+				...buildFromSamples(effectiveStartMs, lastStartedMs, earlier, sampleBucketMs, 'stopped')
+			);
+			if (earlier.length > 0) restarts += 1;
+			if (lastStartedMs < toMs) {
+				rawSegments.push(
+					...buildFromSamples(
+						lastStartedMs,
+						toMs,
+						[lastStartedMs, ...sortedSamples.filter((t) => t > lastStartedMs)],
+						sampleBucketMs,
+						currentStatus
+					)
+				);
+			}
+		} else if (!hadExplicitEvents && sortedSamples.length > 0) {
 			rawSegments.push(
 				...buildFromSamples(effectiveStartMs, toMs, sortedSamples, sampleBucketMs, currentStatus)
 			);
