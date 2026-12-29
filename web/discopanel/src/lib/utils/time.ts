@@ -21,6 +21,21 @@ export function formatRelative(input: Timestamp | Date | undefined, now = new Da
 	return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+// Compact duration from milliseconds like "2d 4h", "3h 15m", "12m", or "45s"
+export function formatDuration(ms: number): string {
+	const safe = Math.max(ms, 0);
+	const totalSeconds = Math.floor(safe / 1000);
+	if (totalSeconds < 60) {
+		return totalSeconds === 0 ? '0m' : `${totalSeconds}s`;
+	}
+	const days = Math.floor(totalSeconds / 86_400);
+	const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+	const minutes = Math.floor((totalSeconds % 3_600) / 60);
+	if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+	if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+	return `${minutes}m`;
+}
+
 // Compact elapsed duration like "2d 4h" or "12m"
 export function formatUptime(input: Timestamp | Date | undefined, now = new Date()): string {
 	const date = input instanceof Date ? input : timestampToDate(input);

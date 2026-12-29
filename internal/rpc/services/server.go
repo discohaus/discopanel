@@ -306,9 +306,12 @@ func (s *ServerService) ListServers(ctx context.Context, req *connect.Request[v1
 
 		// Skip live Docker status and metrics unless FullStats requested
 		if server.ContainerId != "" && req.Msg.FullStats {
-			status, err := s.docker.GetContainerStatus(ctx, server.ContainerId)
+			status, startedAt, err := s.docker.GetContainerStatusAndStart(ctx, server.ContainerId)
 			if err == nil {
 				server.Status = status
+				if !startedAt.IsZero() {
+					server.LastStarted = timestamppb.New(startedAt)
+				}
 			}
 
 			s.applyMetrics(server)
@@ -365,9 +368,12 @@ func (s *ServerService) GetServer(ctx context.Context, req *connect.Request[v1.G
 	}
 
 	if server.ContainerId != "" {
-		status, err := s.docker.GetContainerStatus(ctx, server.ContainerId)
+		status, startedAt, err := s.docker.GetContainerStatusAndStart(ctx, server.ContainerId)
 		if err == nil {
 			server.Status = status
+			if !startedAt.IsZero() {
+				server.LastStarted = timestamppb.New(startedAt)
+			}
 		}
 	}
 

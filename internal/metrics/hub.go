@@ -217,6 +217,9 @@ func (h *Hub) HandleMessage(ctx context.Context, serverID string, msg *agentv1.A
 		if fresh && p.Exited.GetCrashed() {
 			rctx := WithTrace(WithSource(ctx, "runtime"))
 			attrs := Attrs{"exit_code": strconv.Itoa(int(p.Exited.GetExitCode()))}
+			if ms := p.Exited.GetExitedAtUnixMs(); ms > 0 {
+				attrs["exited_at_ms"] = strconv.FormatInt(ms, 10)
+			}
 			if path := p.Exited.GetCrashReportPath(); path != "" {
 				attrs["crash_report"] = path
 			}

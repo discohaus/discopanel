@@ -617,30 +617,49 @@ func (c *Client) RecreateContainer(ctx context.Context, oldContainerID string, s
 	return result, nil
 }
 
+// Parses Docker's RFC3339Nano StartedAt string, returning zero for unset or sentinel values
+func parseContainerStartTime(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || t.Year() <= 1 {
+		return time.Time{}
+	}
+	return t
+}
+
 func (c *Client) GetContainerStatus(ctx context.Context, containerID string) (v1.ServerStatus, error) {
+	status, _, err := c.GetContainerStatusAndStart(ctx, containerID)
+	return status, err
+}
+
+// Returns container status and live start time from one inspect call
+func (c *Client) GetContainerStatusAndStart(ctx context.Context, containerID string) (v1.ServerStatus, time.Time, error) {
 	inspect, err := c.docker.ContainerInspect(ctx, containerID)
 	if err != nil {
-		return v1.ServerStatus_SERVER_STATUS_ERROR, err
+		return v1.ServerStatus_SERVER_STATUS_ERROR, time.Time{}, err
 	}
+
+	startedAt := parseContainerStartTime(inspect.State.StartedAt)
 
 	switch inspect.State.Status {
 	case "running":
 		// Use panel-side health checker when available
 		if c.healthChecker != nil {
-			startedAt, _ := time.Parse(time.RFC3339Nano, inspect.State.StartedAt)
 			if verdict := c.healthChecker.ContainerHealth(containerID, startedAt); verdict != v1.ServerStatus_SERVER_STATUS_UNSPECIFIED {
-				return verdict, nil
+				return verdict, startedAt, nil
 			}
 		}
-		return v1.ServerStatus_SERVER_STATUS_RUNNING, nil
+		return v1.ServerStatus_SERVER_STATUS_RUNNING, startedAt, nil
 	case "paused":
-		return v1.ServerStatus_SERVER_STATUS_PAUSED, nil
+		return v1.ServerStatus_SERVER_STATUS_PAUSED, startedAt, nil
 	case "restarting":
-		return v1.ServerStatus_SERVER_STATUS_STARTING, nil
+		return v1.ServerStatus_SERVER_STATUS_STARTING, startedAt, nil
 	case "exited", "dead", "created", "removing":
-		return v1.ServerStatus_SERVER_STATUS_STOPPED, nil
+		return v1.ServerStatus_SERVER_STATUS_STOPPED, time.Time{}, nil
 	default:
-		return v1.ServerStatus_SERVER_STATUS_ERROR, nil
+		return v1.ServerStatus_SERVER_STATUS_ERROR, time.Time{}, nil
 	}
 }
 
