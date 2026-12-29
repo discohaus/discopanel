@@ -9,7 +9,13 @@
 	import { Select, SelectContent, SelectItem, SelectTrigger } from '$lib/components/ui/select';
 	import { Switch } from '$lib/components/ui/switch';
 	import { Badge } from '$lib/components/ui/badge';
-	import { CardStack, PageHeader, SectionCard, ServerAvatar } from '$lib/components/app';
+	import {
+		CardStack,
+		MinecraftVersionSelect,
+		PageHeader,
+		SectionCard,
+		ServerAvatar
+	} from '$lib/components/app';
 	import { rpcClient, rpcErrorMessage } from '$lib/api/rpc-client';
 	import { notify } from '$lib/stores/activity.svelte';
 	import {
@@ -36,7 +42,11 @@
 		type ProxyListener,
 		type IndexedModpack
 	} from '$lib/proto/discopanel/v1/storage_pb';
-	import type { ModLoaderInfo, DockerImage } from '$lib/proto/discopanel/v1/minecraft_pb';
+	import type {
+		MinecraftVersion,
+		ModLoaderInfo,
+		DockerImage
+	} from '$lib/proto/discopanel/v1/minecraft_pb';
 	import type { Version } from '$lib/proto/discopanel/v1/modpack_pb';
 	import { enumLabel } from '$lib/proto-meta';
 	import { loadModLoaders } from '$lib/stores/loaders';
@@ -52,7 +62,7 @@
 
 	let loading = $state(false);
 	let loadingVersions = $state(true);
-	let minecraftVersions = $state<string[]>([]);
+	let minecraftVersions = $state<MinecraftVersion[]>([]);
 	let modLoaders = $state<ModLoaderInfo[]>([]);
 	let dockerImages = $state<DockerImage[]>([]);
 	let latestVersion = $state('');
@@ -147,7 +157,7 @@
 				]);
 
 			if (versionsData.status === 'fulfilled') {
-				minecraftVersions = versionsData.value.versions.map((v) => v.id);
+				minecraftVersions = versionsData.value.versions;
 				latestVersion = versionsData.value.latest;
 			} else {
 				throw versionsData.reason;
@@ -747,27 +757,14 @@
 							<Loader2 class="size-4 animate-spin text-muted-foreground" />
 						</div>
 					{:else}
-						<Select
-							type="single"
-							value={formData.mcVersion}
-							onValueChange={(v: string | undefined) => (formData.mcVersion = v ?? '')}
+						<MinecraftVersionSelect
+							id="mcVersion"
+							versions={minecraftVersions}
+							{latestVersion}
+							bind:value={formData.mcVersion}
 							disabled={loading || !!selectedModpack}
-						>
-							<SelectTrigger id="mcVersion" class="w-full">
-								<span>
-									{formData.mcVersion || 'Select a version'}
-									{formData.mcVersion === latestVersion ? ' (latest)' : ''}
-								</span>
-							</SelectTrigger>
-							<SelectContent>
-								{#each minecraftVersions as version (version)}
-									<SelectItem value={version}>
-										{version}
-										{version === latestVersion ? '(latest)' : ''}
-									</SelectItem>
-								{/each}
-							</SelectContent>
-						</Select>
+							class="w-full"
+						/>
 					{/if}
 				</div>
 
