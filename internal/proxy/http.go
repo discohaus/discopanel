@@ -91,6 +91,12 @@ func closeProxyTransport(proxy *httputil.ReverseProxy) {
 	}
 }
 
+func closeProxyTransports(proxies []*httputil.ReverseProxy) {
+	for _, proxy := range proxies {
+		closeProxyTransport(proxy)
+	}
+}
+
 // Routes HTTP requests on a listener socket by host
 type httpLane struct {
 	routesMap    map[string]*Route
@@ -240,10 +246,14 @@ func (p *httpLane) stop() {
 	p.serverMutex.Unlock()
 
 	p.proxiesMutex.Lock()
-	for _, proxy := range p.proxies {
-		closeProxyTransport(proxy)
+	evicted := make([]*httputil.ReverseProxy, 0, len(p.proxies))
+	for key, proxy := range p.proxies {
+		evicted = append(evicted, proxy)
+		delete(p.proxies, key)
 	}
 	p.proxiesMutex.Unlock()
+
+	closeProxyTransports(evicted)
 }
 
 // Reports whether the request is an HTTP/1.1 WebSocket upgrade
@@ -252,17 +262,42 @@ func isWebSocketRequest(r *http.Request) bool {
 		strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
 
-// Routes incoming HTTP requests to matching backends
-func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	hostname := normalizeWireHostname(r.Host)
+func proxyModeFor(route *Route, isWebSocket bool) proxyMode {
+	switch {
+	case isWebSocket:
+		// HTTP/2 cleartext cannot negotiate HTTP/1.1 101 Switching Protocols upgrades,
+		// and WebSocket upgrades dial backends directly instead of using HTTP_PROXY.
+		return proxyModeWebSocket
+	case route.OwnerKind == OwnerPanel:
+		return proxyModeH2C
+	default:
+		return proxyModeHTTP
+	}
+}
+
+// Resolves the matching route and cached reverse proxy atomically under routesMutex.
+// Holding routesMutex.RLock across route lookup and proxy lookup/creation prevents a
+// concurrent route removal and prune from running in between and leaving a removed
+// backend's transport cached. Lock order is always routesMutex -> proxiesMutex.
+func (p *httpLane) resolveProxy(hostname string, isWebSocket bool) (*Route, *httputil.ReverseProxy, bool) {
+	p.routesMutex.RLock()
+	defer p.routesMutex.RUnlock()
 
 	// Fall back to the empty hostname catch-all route
-	p.routesMutex.RLock()
 	route, exists := p.routesMap[hostname]
 	if !exists {
 		route, exists = p.routesMap[""]
 	}
-	p.routesMutex.RUnlock()
+	if !exists {
+		return nil, nil, false
+	}
+	return route, p.proxyForLocked(route, proxyModeFor(route, isWebSocket)), true
+}
+
+// Routes incoming HTTP requests to matching backends
+func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	hostname := normalizeWireHostname(r.Host)
+	route, proxy, exists := p.resolveProxy(hostname, isWebSocketRequest(r))
 
 	forwarded := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Proto") != ""
 	p.observer.noteHTTP(hostname, forwarded, exists, r.RemoteAddr)
@@ -279,20 +314,12 @@ func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer st.ActiveConns.Add(-1)
 
 	r.Body = &countingReader{ReadCloser: r.Body, n: &st.BytesToBackend}
-	mode := proxyModeHTTP
-	switch {
-	case isWebSocketRequest(r):
-		// HTTP/2 cleartext cannot negotiate HTTP/1.1 101 Switching Protocols upgrades,
-		// and WebSocket upgrades dial backends directly instead of using HTTP_PROXY.
-		mode = proxyModeWebSocket
-	case route.OwnerKind == OwnerPanel:
-		mode = proxyModeH2C
-	}
-	p.proxyFor(route, mode).ServeHTTP(&countingWriter{ResponseWriter: w, st: st}, r)
+	proxy.ServeHTTP(&countingWriter{ResponseWriter: w, st: st}, r)
 }
 
-// Returns the cached reverse proxy for a backend
-func (p *httpLane) proxyFor(route *Route, mode proxyMode) *httputil.ReverseProxy {
+// Returns the cached reverse proxy for a backend.
+// Caller must hold p.routesMutex (read or write lock).
+func (p *httpLane) proxyForLocked(route *Route, mode proxyMode) *httputil.ReverseProxy {
 	key := proxyKey{addr: route.BackendAddr(), mode: mode}
 
 	p.proxiesMutex.Lock()
@@ -329,9 +356,17 @@ func (p *httpLane) proxyFor(route *Route, mode proxyMode) *httputil.ReverseProxy
 	return proxy
 }
 
-// Evicts cached reverse proxies unused by active routes
-func (p *httpLane) pruneProxies() {
-	p.routesMutex.RLock()
+// Evicts cached reverse proxies unused by active routes and returns them so callers
+// can close idle connections outside all locks.
+// Caller must hold p.routesMutex.Lock. Lock order is always routesMutex -> proxiesMutex.
+func (p *httpLane) pruneProxiesLocked() []*httputil.ReverseProxy {
+	p.proxiesMutex.Lock()
+	defer p.proxiesMutex.Unlock()
+
+	if len(p.proxies) == 0 {
+		return nil
+	}
+
 	live := make(map[proxyKey]bool, len(p.routesMap)*2)
 	for _, route := range p.routesMap {
 		addr := route.BackendAddr()
@@ -342,36 +377,41 @@ func (p *httpLane) pruneProxies() {
 			live[proxyKey{addr: addr, mode: proxyModeHTTP}] = true
 		}
 	}
-	p.routesMutex.RUnlock()
 
-	p.proxiesMutex.Lock()
-	defer p.proxiesMutex.Unlock()
+	var evicted []*httputil.ReverseProxy
 	for key, proxy := range p.proxies {
 		if live[key] {
 			continue
 		}
 		delete(p.proxies, key)
-		// Close idle connections on evicted custom transports
-		closeProxyTransport(proxy)
+		evicted = append(evicted, proxy)
 	}
+	return evicted
 }
 
-// Replaces the HTTP route table
+// Replaces the HTTP route table and evicts unused cached proxies
 func (p *httpLane) setRoutes(routes map[string]*Route) {
 	p.routesMutex.Lock()
 	p.routesMap = routes
+	evicted := p.pruneProxiesLocked()
 	p.routesMutex.Unlock()
-	p.pruneProxies()
+
+	closeProxyTransports(evicted)
 }
 
-// Removes an HTTP route by hostname
+// Removes an HTTP route by hostname and evicts unused cached proxies
 func (p *httpLane) remove(hostname string) {
 	p.routesMutex.Lock()
 	_, existed := p.routesMap[hostname]
-	delete(p.routesMap, hostname)
-	p.routesMutex.Unlock()
+	var evicted []*httputil.ReverseProxy
 	if existed {
-		p.pruneProxies()
+		delete(p.routesMap, hostname)
+		evicted = p.pruneProxiesLocked()
+	}
+	p.routesMutex.Unlock()
+
+	if existed {
+		closeProxyTransports(evicted)
 		p.logger.Info("HTTP lane removed route: hostname=%s", hostname)
 	}
 }

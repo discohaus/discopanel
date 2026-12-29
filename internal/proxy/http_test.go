@@ -677,3 +677,270 @@ func TestHTTPLaneStopClosesIdleUpgradeTransport(t *testing.T) {
 	}
 	waitForConnClosed(t, &connMu, closedConns, addr)
 }
+
+func TestServeHTTPConcurrentRouteRemovalDoesNotRepopulateProxyCache(t *testing.T) {
+	const host = "panel.example.com"
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(backend.Close)
+
+	backendAddr := backend.Listener.Addr().(*net.TCPAddr)
+	makeRoute := func() *Route {
+		return &Route{
+			ServerID:    "svc",
+			OwnerKind:   OwnerModule,
+			OwnerID:     "svc",
+			Hostname:    host,
+			Protocol:    v1.ModuleProtocol_MODULE_PROTOCOL_HTTP,
+			BackendHost: "127.0.0.1",
+			BackendPort: backendAddr.Port,
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		remove func(*httpLane)
+	}{
+		{
+			name: "remove",
+			remove: func(lane *httpLane) {
+				lane.remove(host)
+			},
+		},
+		{
+			name: "setRoutes",
+			remove: func(lane *httpLane) {
+				lane.setRoutes(nil)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var removeOnStats atomic.Bool
+			var lane *httpLane
+			lane = newHTTPLane(logger.New(), false, func(string) *RouteStats {
+				if removeOnStats.CompareAndSwap(true, false) {
+					tc.remove(lane)
+				}
+				return &RouteStats{}
+			})
+			t.Cleanup(lane.stop)
+
+			lane.setRoutes(map[string]*Route{host: makeRoute()})
+
+			newWSUpgradeReq := func() *http.Request {
+				req := httptest.NewRequest(http.MethodGet, "http://"+host+"/ws-reject", nil)
+				req.Host = host
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "websocket")
+				return req
+			}
+
+			// Prime the cached WebSocket proxy for this backend.
+			rec1 := httptest.NewRecorder()
+			lane.ServeHTTP(rec1, newWSUpgradeReq())
+			if rec1.Code != http.StatusForbidden {
+				t.Fatalf("priming request status = %d, want 403", rec1.Code)
+			}
+
+			// Remove the route between route lookup and proxying; ServeHTTP must not
+			// repopulate lane.proxies with the removed backend's transport.
+			removeOnStats.Store(true)
+			rec2 := httptest.NewRecorder()
+			lane.ServeHTTP(rec2, newWSUpgradeReq())
+			if rec2.Code != http.StatusForbidden {
+				t.Fatalf("in-flight request status = %d, want 403", rec2.Code)
+			}
+
+			lane.proxiesMutex.Lock()
+			remaining := len(lane.proxies)
+			lane.proxiesMutex.Unlock()
+			if remaining != 0 {
+				t.Fatalf("remaining cached proxies after concurrent %s = %d, want 0", tc.name, remaining)
+			}
+		})
+	}
+}
+
+func TestHTTPLaneConcurrentRouteRemovalDuringBackendIOAndPruneOrdering(t *testing.T) {
+	const hostA = "a.example.com"
+	const hostB = "b.example.com"
+
+	enteredBackend := make(chan struct{}, 1)
+	releaseBackend := make(chan struct{})
+	var blockOnce atomic.Bool
+
+	backendA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockOnce.CompareAndSwap(true, false) {
+			enteredBackend <- struct{}{}
+			<-releaseBackend
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(backendA.Close)
+
+	backendB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(backendB.Close)
+
+	portA := backendA.Listener.Addr().(*net.TCPAddr).Port
+	portB := backendB.Listener.Addr().(*net.TCPAddr).Port
+	makeRoute := func(host string, port int) *Route {
+		return &Route{
+			ServerID:    host,
+			OwnerKind:   OwnerModule,
+			OwnerID:     host,
+			Hostname:    host,
+			Protocol:    v1.ModuleProtocol_MODULE_PROTOCOL_HTTP,
+			BackendHost: "127.0.0.1",
+			BackendPort: port,
+		}
+	}
+
+	lane := newHTTPLane(logger.New(), false, func(string) *RouteStats {
+		return &RouteStats{}
+	})
+	t.Cleanup(lane.stop)
+
+	newWSReq := func(host string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/ws-reject", nil)
+		req.Host = host
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		return req
+	}
+
+	// Verify route updates do not block on in-flight backend network I/O.
+	lane.setRoutes(map[string]*Route{hostA: makeRoute(hostA, portA)})
+	blockOnce.Store(true)
+	reqDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		lane.ServeHTTP(rec, newWSReq(hostA))
+		reqDone <- rec.Code
+	}()
+
+	select {
+	case <-enteredBackend:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for backend request")
+	}
+
+	removeDone := make(chan struct{})
+	go func() {
+		lane.setRoutes(nil)
+		close(removeDone)
+	}()
+
+	select {
+	case <-removeDone:
+	case <-time.After(3 * time.Second):
+		close(releaseBackend)
+		t.Fatal("setRoutes blocked while ServeHTTP was performing backend I/O")
+	}
+
+	close(releaseBackend)
+	if code := <-reqDone; code != http.StatusForbidden {
+		t.Fatalf("in-flight request status = %d, want 403", code)
+	}
+
+	lane.proxiesMutex.Lock()
+	remaining := len(lane.proxies)
+	lane.proxiesMutex.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remaining cached proxies after setRoutes(nil) during I/O = %d, want 0", remaining)
+	}
+
+	// Verify concurrent ServeHTTP, setRoutes, and remove never leave stale proxies
+	// for removed backends and never race or invert locks.
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			host := hostA
+			if id%2 == 1 {
+				host = hostB
+			}
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					rec := httptest.NewRecorder()
+					lane.ServeHTTP(rec, newWSReq(host))
+				}
+			}
+		}(i)
+	}
+
+	for i := 0; i < 100; i++ {
+		switch i % 4 {
+		case 0:
+			lane.setRoutes(map[string]*Route{hostA: makeRoute(hostA, portA)})
+		case 1:
+			lane.setRoutes(map[string]*Route{hostA: makeRoute(hostA, portA), hostB: makeRoute(hostB, portB)})
+		case 2:
+			lane.remove(hostA)
+		case 3:
+			lane.setRoutes(nil)
+		}
+	}
+
+	// Settle on hostB only while requests are still running, then stop requests
+	// and verify hostA has no stale cached proxy.
+	lane.setRoutes(map[string]*Route{hostB: makeRoute(hostB, portB)})
+	close(stopCh)
+	wg.Wait()
+
+	addrB := makeRoute(hostB, portB).BackendAddr()
+	lane.proxiesMutex.Lock()
+	for key := range lane.proxies {
+		if key.addr != addrB {
+			lane.proxiesMutex.Unlock()
+			t.Fatalf("unexpected stale cached proxy key %+v while only %s is live", key, addrB)
+		}
+	}
+	lane.proxiesMutex.Unlock()
+
+	lane.setRoutes(nil)
+	lane.proxiesMutex.Lock()
+	remaining = len(lane.proxies)
+	lane.proxiesMutex.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remaining cached proxies after final setRoutes(nil) = %d, want 0", remaining)
+	}
+
+	// Verify concurrent setRoutes(nil) cannot prune a live route installed after it.
+	for i := 0; i < 50; i++ {
+		lane.setRoutes(map[string]*Route{hostA: makeRoute(hostA, portA)})
+		rec := httptest.NewRecorder()
+		lane.ServeHTTP(rec, newWSReq(hostA))
+
+		clearDone := make(chan struct{})
+		go func() {
+			lane.setRoutes(nil)
+			close(clearDone)
+		}()
+
+		lane.setRoutes(map[string]*Route{hostA: makeRoute(hostA, portA)})
+		if len(lane.routes()) == 1 {
+			rec2 := httptest.NewRecorder()
+			lane.ServeHTTP(rec2, newWSReq(hostA))
+			<-clearDone
+			if len(lane.routes()) == 1 {
+				lane.proxiesMutex.Lock()
+				cached := len(lane.proxies)
+				lane.proxiesMutex.Unlock()
+				if cached == 0 {
+					t.Fatalf("iteration %d: live route proxy was evicted by stale concurrent prune", i)
+				}
+			}
+		} else {
+			<-clearDone
+		}
+	}
+}
