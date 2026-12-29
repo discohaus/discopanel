@@ -8,7 +8,7 @@
 	import { Label } from '$lib/components/ui/label';
 	import { Select, SelectContent, SelectItem, SelectTrigger } from '$lib/components/ui/select';
 	import { Switch } from '$lib/components/ui/switch';
-	import { ServerAvatar } from '$lib/components/app';
+	import { MinecraftVersionSelect, ServerAvatar } from '$lib/components/app';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { clone, create, type MessageInitShape } from '@bufbuild/protobuf';
 	import { notify } from '$lib/stores/activity.svelte';
@@ -636,23 +636,14 @@
 				>
 					<div id="panel-mcVersion" class={ring('panel-mcVersion')}>
 						{@render fieldLabel('mcVersion', 'mc_version', 'Minecraft version', !stopped)}
-						<Select
-							type="single"
+						<MinecraftVersionSelect
+							id="mc_version"
+							versions={minecraftVersions?.versions ?? []}
+							latestVersion={minecraftVersions?.latest ?? ''}
+							bind:value={formData.mcVersion}
 							disabled={loadingOptions || !stopped}
-							value={formData.mcVersion}
-							onValueChange={(value: string | undefined) => (formData.mcVersion = value || '')}
-						>
-							<SelectTrigger id="mc_version" class="h-9 w-full">
-								<span class="truncate">{formData.mcVersion || 'Select a version'}</span>
-							</SelectTrigger>
-							<SelectContent>
-								{#if minecraftVersions}
-									{#each minecraftVersions.versions as version (version.id)}
-										<SelectItem value={version.id}>{version.id}</SelectItem>
-									{/each}
-								{/if}
-							</SelectContent>
-						</Select>
+							class="h-9 w-full"
+						/>
 					</div>
 
 					<div id="panel-modLoader" class={ring('panel-modLoader')}>

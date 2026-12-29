@@ -9,7 +9,13 @@
 	import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert';
 	import { Progress } from '$lib/components/ui/progress';
 	import { Skeleton } from '$lib/components/ui/skeleton';
-	import { PageHeader, EmptyState, ConfirmDialog, TabRail } from '$lib/components/app';
+	import {
+		PageHeader,
+		EmptyState,
+		ConfirmDialog,
+		TabRail,
+		MinecraftVersionSelect
+	} from '$lib/components/app';
 	import { registerRefresh } from '$lib/stores/refresh';
 	import ScrollToTop from '$lib/components/scroll-to-top.svelte';
 	import { notify } from '$lib/stores/activity.svelte';
@@ -34,6 +40,7 @@
 		GetIndexerStatusResponse
 	} from '$lib/proto/discopanel/v1/modpack_pb';
 	import { SearchModpacksRequestSchema } from '$lib/proto/discopanel/v1/modpack_pb';
+	import type { MinecraftVersion } from '$lib/proto/discopanel/v1/minecraft_pb';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { loadModLoaders } from '$lib/stores/loaders';
 	import { debounce } from '$lib/utils/debounce';
@@ -68,7 +75,7 @@
 	let deleteTarget = $state<IndexedModpack | null>(null);
 	let deleteOpen = $state(false);
 
-	let gameVersions = $state<string[]>([]);
+	let gameVersions = $state<MinecraftVersion[]>([]);
 	let modLoaders = $state<Array<{ value: string; label: string }>>([
 		{ value: '', label: 'All loaders' }
 	]);
@@ -121,7 +128,7 @@
 	async function loadMinecraftVersions() {
 		try {
 			const response = await rpcClient.minecraft.getMinecraftVersions({});
-			gameVersions = response.versions.map((v) => v.id);
+			gameVersions = response.versions;
 		} catch (error) {
 			console.error('Failed to load Minecraft versions:', error);
 		}
@@ -407,25 +414,19 @@
 			onkeydown={(e) => e.key === 'Enter' && submitSearch()}
 		/>
 	</div>
-	<Select
-		type="single"
+	<MinecraftVersionSelect
+		versions={gameVersions}
 		value={searchParams.gameVersion}
-		onValueChange={(v: string | undefined) => {
-			searchParams.gameVersion = v || '';
+		allowAny
+		anyLabel="Any version"
+		size="sm"
+		class="h-8 w-32 text-xs"
+		disabled={loading}
+		onValueChange={(v) => {
+			searchParams.gameVersion = v;
 			searchModpacks(true);
 		}}
-		disabled={loading}
-	>
-		<SelectTrigger class="h-8 w-32 text-xs">
-			<span class="truncate">{searchParams.gameVersion || 'All versions'}</span>
-		</SelectTrigger>
-		<SelectContent>
-			<SelectItem value="">All versions</SelectItem>
-			{#each gameVersions as version (version)}
-				<SelectItem value={version}>{version}</SelectItem>
-			{/each}
-		</SelectContent>
-	</Select>
+	/>
 	<Select
 		type="single"
 		value={searchParams.modLoader}
