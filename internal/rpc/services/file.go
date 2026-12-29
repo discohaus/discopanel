@@ -288,7 +288,7 @@ func (s *FileService) DeleteFile(ctx context.Context, req *connect.Request[v1.De
 	}
 
 	for _, p := range paths {
-		fullPath, err := files.ResolveUserPath(server.DataPath, p)
+		fullPath, err := files.ResolveUserEntryPath(server.DataPath, p)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid path: %s", p))
 		}
@@ -296,7 +296,8 @@ func (s *FileService) DeleteFile(ctx context.Context, req *connect.Request[v1.De
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot delete server root directory"))
 		}
 
-		if _, err := os.Lstat(fullPath); err != nil {
+		linfo, err := os.Lstat(fullPath)
+		if err != nil {
 			if os.IsNotExist(err) {
 				continue // Skip already-deleted files in bulk
 			}
@@ -308,7 +309,11 @@ func (s *FileService) DeleteFile(ctx context.Context, req *connect.Request[v1.De
 		if relErr != nil {
 			return nil, relErr
 		}
-		err = files.RemoveUnder(server.DataPath, rel)
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			err = files.UnlinkUnder(server.DataPath, rel)
+		} else {
+			err = files.RemoveUnder(server.DataPath, rel)
+		}
 		if err != nil {
 			s.log.Error("Failed to delete %s: %v", p, err)
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to delete %s", p))
@@ -996,7 +1001,7 @@ func (s *FileService) listDirectoryTree(jail *os.Root, path string, depth, maxDe
 	lsFiles := make([]*v1.FileInfo, 0, len(entries))
 	for _, entry := range entries {
 		relPath := filepath.Join(path, entry.Name())
-		if _, err := files.ResolveUserPath(jail.Name(), relPath); err != nil {
+		if _, err := files.ResolveUserEntryPath(jail.Name(), relPath); err != nil {
 			continue
 		}
 		info, err := entry.Info()

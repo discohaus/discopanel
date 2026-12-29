@@ -282,7 +282,7 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 
 	// Agent authenticates in-handler because unary interceptors skip streams
 	agentService := services.NewAgentService(s.store, s.agentHub, s.log)
-	agentPath, agentHandler := agentv1connect.NewAgentServiceHandler(agentService)
+	agentPath, agentHandler := services.NewAgentServiceHandler(agentService)
 	mux.Handle(agentPath, agentHandler)
 }
 

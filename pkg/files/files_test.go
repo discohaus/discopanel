@@ -415,3 +415,60 @@ func TestUserPathsAndArchivesExcludeRuntimeState(t *testing.T) {
     }
     if got, err := os.ReadFile(secret); err != nil || string(got) != "private" { t.Fatalf("state changed: %q, %v", got, err) }
 }
+
+func TestResolveUserEntryPathSafeAbsoluteLinks(t *testing.T) {
+	parent := t.TempDir()
+	realBase := filepath.Join(parent, "real-server")
+	sibling := filepath.Join(parent, "real-server2")
+	aliasBase := filepath.Join(parent, "server-link")
+
+	mustWrite(t, filepath.Join(realBase, "server.properties"), "motd=ok\n")
+	mustWrite(t, filepath.Join(realBase, "world", "level.dat"), "level")
+	mustWrite(t, filepath.Join(realBase, ".discopanel", "agent.json"), "secret")
+	mustWrite(t, filepath.Join(sibling, "other.txt"), "outside")
+	if err := os.Link(filepath.Join(realBase, ".discopanel", "agent.json"), filepath.Join(realBase, "agent_hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, realBase, aliasBase)
+
+	for link, target := range map[string]string{
+		"abs_alias":          filepath.Join(aliasBase, "server.properties"),
+		"abs_real":           filepath.Join(realBase, "server.properties"),
+		"abs_dir":            filepath.Join(realBase, "world"),
+		"world/abs_nested":   filepath.Join(realBase, "server.properties"),
+		"abs_dangling_safe":  filepath.Join(realBase, "missing.txt"),
+		"abs_sibling_prefix": filepath.Join(sibling, "other.txt"),
+		"abs_dotdot_escape":  realBase + string(filepath.Separator) + ".." + string(filepath.Separator) + "real-server2" + string(filepath.Separator) + "other.txt",
+		"abs_via_state":      realBase + string(filepath.Separator) + ".discopanel" + string(filepath.Separator) + ".." + string(filepath.Separator) + "server.properties",
+		"abs_state_dir":      filepath.Join(realBase, ".discopanel"),
+		"abs_agent":          filepath.Join(realBase, ".discopanel", "agent.json"),
+		"abs_hardlink":       filepath.Join(realBase, "agent_hardlink"),
+		"abs_loop":           filepath.Join(realBase, "abs_loop"),
+	} {
+		mustSymlink(t, target, filepath.Join(realBase, link))
+	}
+
+	for _, safe := range []string{"abs_alias", "abs_real", "abs_dir", "world/abs_nested", "abs_dangling_safe"} {
+		if _, err := ResolveUserEntryPath(aliasBase, safe); err != nil {
+			t.Errorf("ResolveUserEntryPath(%q) rejected safe link: %v", safe, err)
+		}
+		if _, err := ResolveUserPath(aliasBase, safe); err == nil {
+			t.Errorf("ResolveUserPath(%q) should still reject absolute symlink", safe)
+		}
+	}
+
+	for _, blocked := range []string{
+		"abs_sibling_prefix",
+		"abs_dotdot_escape",
+		"abs_via_state",
+		"abs_state_dir",
+		"abs_agent",
+		"abs_hardlink",
+		"abs_loop",
+		"abs_dir/level.dat",
+	} {
+		if _, err := ResolveUserEntryPath(aliasBase, blocked); err == nil {
+			t.Errorf("ResolveUserEntryPath(%q) accepted unsafe path", blocked)
+		}
+	}
+}

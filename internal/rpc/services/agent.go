@@ -7,16 +7,91 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	storage "github.com/discohaus/discopanel/internal/db"
 	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/pkg/logger"
 	agentv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/agent/v1"
+	"github.com/discohaus/discopanel/pkg/proto/discopanel/agent/v1/agentv1connect"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"gorm.io/gorm"
 )
+
+type agentResponseKey struct{}
+
+// Coordinates aborting a stalled outbound HTTP write with ServeHTTP teardown
+// so ResponseController is never used after the HTTP handler returns.
+type agentResponseControl struct {
+	mu        sync.Mutex
+	closed    bool
+	cancelled bool
+	aborted   bool
+	sending   bool
+	rc        *http.ResponseController
+}
+
+func (c *agentResponseControl) beginSend() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.cancelled {
+		return false
+	}
+	c.sending = true
+	return true
+}
+
+func (c *agentResponseControl) endSend() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.sending = false
+	c.mu.Unlock()
+}
+
+func (c *agentResponseControl) cancel() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cancelled = true
+	if c.closed || c.aborted || !c.sending || c.rc == nil {
+		return
+	}
+	c.aborted = true
+	_ = c.rc.SetWriteDeadline(time.Now().Add(-time.Second))
+}
+
+func (c *agentResponseControl) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.sending = false
+	c.rc = nil
+	c.mu.Unlock()
+}
+
+// Mounts the agent bidi stream handler with a ResponseController attached to
+// the request context so cancellation can unblock a stalled outbound write.
+func NewAgentServiceHandler(svc *AgentService, opts ...connect.HandlerOption) (string, http.Handler) {
+	path, handler := agentv1connect.NewAgentServiceHandler(svc, opts...)
+	return path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctrl := &agentResponseControl{rc: http.NewResponseController(w)}
+		defer ctrl.close()
+		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), agentResponseKey{}, ctrl)))
+	})
+}
 
 // Handles bidirectional telemetry streams from server agents
 type AgentService struct {
@@ -49,9 +124,17 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 		return connect.NewError(connect.CodePermissionDenied, errors.New("hello server id does not match token"))
 	}
 
-	// Cancel stream goroutines if a newer agent session connects
-	sessCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctrl, _ := ctx.Value(agentResponseKey{}).(*agentResponseControl)
+
+	// Cancel stream goroutines and abort stalled writes if replaced or revoked
+	sessCtx, cancelCtx := context.WithCancel(ctx)
+	cancel := func() {
+		ctrl.cancel()
+		cancelCtx()
+	}
+	defer cancelCtx()
+	stopAfter := context.AfterFunc(sessCtx, ctrl.cancel)
+	defer stopAfter()
 
 	var sess *metrics.Session
 	err = s.store.WithAgentToken(sessCtx, server.AgentTokenHash, func(current *v1.Server) {
@@ -66,6 +149,7 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 		return connect.NewError(connect.CodeUnauthenticated, errors.New("invalid agent token"))
 	}
 	defer s.hub.Detach(server.Id, sess)
+	defer ctrl.close()
 
 	// Read in a goroutine so context cancellation unblocks
 	recvMsg := make(chan *agentv1.AgentMessage)
@@ -89,10 +173,15 @@ func (s *AgentService) Session(ctx context.Context, stream *connect.BidiStream[a
 		select {
 		case msg := <-sess.Outbound():
 			// Keep Send on the handler goroutine so it cannot race stream teardown.
-			if sessCtx.Err() != nil {
+			if sessCtx.Err() != nil || !ctrl.beginSend() {
 				return nil
 			}
-			if err := stream.Send(msg); err != nil {
+			err := stream.Send(msg)
+			ctrl.endSend()
+			if err != nil {
+				if sessCtx.Err() != nil {
+					return nil
+				}
 				return err
 			}
 		case <-sessCtx.Done():

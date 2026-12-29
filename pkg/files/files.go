@@ -47,6 +47,30 @@ func ResolveUserPath(base, name string) (string, error) {
 	return full, nil
 }
 
+// ResolveUserEntryPath resolves a user-visible directory entry for listing or
+// unlinking. Parent components still follow ResolveUserPath rules; only the
+// final entry may be a symlink with an absolute target staying within base and
+// outside runtime state.
+func ResolveUserEntryPath(base, name string) (string, error) {
+	rel, err := jailRel(name)
+	if err != nil || IsStatePath(name) {
+		return "", fs.ErrPermission
+	}
+	if parent := filepath.Dir(rel); parent != "." {
+		if _, err := ResolveUserPath(base, parent); err != nil {
+			return "", fs.ErrPermission
+		}
+	}
+	if linkEscapesOpts(base, rel, true, true) {
+		return "", fs.ErrPermission
+	}
+	full := filepath.Join(base, rel)
+	if info, err := os.Stat(full); err == nil && isAgentFile(base, info) {
+		return "", fs.ErrPermission
+	}
+	return full, nil
+}
+
 // Also guard hard links and check the opened file, not just its name.
 func isAgentFile(base string, info fs.FileInfo) bool {
 	if !info.Mode().IsRegular() {
@@ -240,6 +264,23 @@ func RemoveUnder(base, rel string) error {
 	}
 	defer jail.Close()
 	return jail.RemoveAll(rel)
+}
+
+// Unlinks a single entry under base without following symlinks or recursing
+func UnlinkUnder(base, rel string) error {
+	rel, err := jailRel(rel)
+	if err != nil || rel == "." {
+		return fmt.Errorf("refusing to remove %q", rel)
+	}
+	jail, err := openJail(base)
+	if err != nil {
+		return err
+	}
+	defer jail.Close()
+	if err := jail.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // Renames a path inside base, creating parent directories
@@ -547,8 +588,17 @@ func LinkEscapes(base, rel string) bool {
 }
 
 func linkEscapes(base, rel string, excludeState bool) bool {
+	return linkEscapesOpts(base, rel, excludeState, false)
+}
+
+func linkEscapesOpts(base, rel string, excludeState, allowAbsInBase bool) bool {
+	baseClean := filepath.Clean(base)
+	var (
+		baseReal     string
+		baseRealDone bool
+	)
 	pending := strings.Split(filepath.Clean(rel), string(filepath.Separator))
-	cur := base
+	cur := baseClean
 	hops := 0
 	for len(pending) > 0 {
 		part := pending[0]
@@ -557,7 +607,7 @@ func linkEscapes(base, rel string, excludeState bool) bool {
 		case "", ".":
 			continue
 		case "..":
-			if cur == base {
+			if cur == baseClean {
 				return true
 			}
 			cur = filepath.Dir(cur)
@@ -575,13 +625,76 @@ func linkEscapes(base, rel string, excludeState bool) bool {
 		}
 		target, err := os.Readlink(next)
 		hops++
-		// Reject absolute symlink targets and excessive hop counts
-		if err != nil || filepath.IsAbs(target) || hops > 32 || (excludeState && IsStatePath(target)) {
+		if err != nil || hops > 32 {
+			return true
+		}
+		if filepath.IsAbs(target) {
+			if !allowAbsInBase {
+				return true
+			}
+			if !baseRealDone {
+				baseReal, _ = resolveExisting(baseClean)
+				baseRealDone = true
+			}
+			suffix, ok := stripBaseTarget(baseClean, baseReal, target)
+			if !ok || (excludeState && IsStatePath(suffix)) {
+				return true
+			}
+			cur = baseClean
+			pending = append(strings.Split(suffix, string(filepath.Separator)), pending...)
+			continue
+		}
+		if excludeState && IsStatePath(target) {
 			return true
 		}
 		pending = append(strings.Split(target, string(filepath.Separator)), pending...)
 	}
 	return false
+}
+
+// Converts an absolute symlink target within baseClean or baseReal into its
+// uncleaned relative suffix so state-path and parent-traversal checks still run.
+func stripBaseTarget(baseClean, baseReal, target string) (string, bool) {
+	norm := collapseSeparators(filepath.FromSlash(target))
+	if suffix, ok := stripBasePrefix(baseClean, norm); ok {
+		return suffix, true
+	}
+	if baseReal != "" && baseReal != baseClean {
+		if suffix, ok := stripBasePrefix(baseReal, norm); ok {
+			return suffix, true
+		}
+	}
+	return "", false
+}
+
+func collapseSeparators(p string) string {
+	sep := string(filepath.Separator)
+	double := sep + sep
+	for strings.Contains(p, double) {
+		p = strings.ReplaceAll(p, double, sep)
+	}
+	return p
+}
+
+func stripBasePrefix(base, target string) (string, bool) {
+	if base == "" || !strings.HasPrefix(target, base) {
+		return "", false
+	}
+	rest := target[len(base):]
+	if rest == "" {
+		return ".", true
+	}
+	if rest[0] == filepath.Separator {
+		rest = strings.TrimLeft(rest, string(filepath.Separator))
+		if rest == "" {
+			return ".", true
+		}
+		return rest, true
+	}
+	if base[len(base)-1] == filepath.Separator {
+		return rest, true
+	}
+	return "", false
 }
 
 // Reports whether child is at or inside parent
