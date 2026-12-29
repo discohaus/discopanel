@@ -448,3 +448,80 @@ describe('Docker start reconciliation', () => {
 		assert.equal(res.restarts, 1);
 	});
 });
+
+it('ends a historical crash when samples resume before the next panel stop', () => {
+	const at = (minute: number) => minute * MIN;
+	const res = buildAvailabilityTimeline({
+		fromMs: 0,
+		toMs: HOUR,
+		events: [
+			{ kind: 'start', tsMs: -MIN },
+			{ kind: 'crash', tsMs: at(10), occurredAtMs: at(10) },
+			{ kind: 'stop', tsMs: at(30) },
+			{ kind: 'start', tsMs: at(40) }
+		],
+		currentStatus: 'online',
+		lastStartedMs: at(40),
+		sampleTimestampsMs: Array.from({ length: 120 }, (_, i) => at(i / 2)).filter(
+			(t) => t < at(10) || (t >= at(20) && t < at(30)) || t >= at(40)
+		)
+	});
+	assert.equal(res.crashMs, 10 * MIN);
+	assert.equal(res.onlineMs, 40 * MIN);
+	assert.equal(res.restarts, 2);
+});
+
+it('keeps earlier sample gaps when the last action predates the window', () => {
+	const res = buildAvailabilityTimeline({
+		fromMs: 0,
+		toMs: HOUR,
+		events: [{ kind: 'start', tsMs: -MIN }],
+		currentStatus: 'online',
+		lastStartedMs: 40 * MIN,
+		sampleTimestampsMs: Array.from({ length: 120 }, (_, i) => (i * MIN) / 2).filter(
+			(t) => t < 10 * MIN || (t >= 20 * MIN && t < 30 * MIN) || t >= 40 * MIN
+		)
+	});
+	assert.equal(res.stoppedMs, 20 * MIN);
+	assert.equal(res.onlineMs, 40 * MIN);
+});
+
+it('ignores stale live samples and bounds a historical recovery by its last sample', () => {
+	const timeline = (samples: number[]) =>
+		buildAvailabilityTimeline({
+			fromMs: 0,
+			toMs: HOUR,
+			events: [
+				{ kind: 'start', tsMs: -MIN },
+				{ kind: 'stop', tsMs: 10 * MIN },
+				{ kind: 'start', tsMs: 50 * MIN }
+			],
+			lastStartedMs: 50 * MIN,
+			currentStatus: 'online',
+			sampleTimestampsMs: [10 * MIN + 1000, 10 * MIN + 6000, ...samples]
+		});
+	const stopped = timeline([]);
+	assert.equal(stopped.stoppedMs, 40 * MIN);
+	assert.equal(stopped.restarts, 1);
+	const recovered = timeline(Array.from({ length: 20 }, (_, i) => (20 + i / 2) * MIN));
+	assert.equal(recovered.stoppedMs, 30 * MIN);
+	assert.equal(recovered.onlineMs, 30 * MIN);
+	assert.equal(recovered.restarts, 2);
+});
+
+it('keeps recovery before an external stop without a final panel action', () => {
+	const res = buildAvailabilityTimeline({
+		fromMs: 0,
+		toMs: HOUR,
+		events: [
+			{ kind: 'start', tsMs: -MIN },
+			{ kind: 'crash', tsMs: 10 * MIN, occurredAtMs: 10 * MIN }
+		],
+		currentStatus: 'stopped',
+		sampleTimestampsMs: Array.from({ length: 60 }, (_, i) => (20 + i / 2) * MIN)
+	});
+	assert.equal(res.crashMs, 10 * MIN);
+	assert.equal(res.stoppedMs, 10 * MIN);
+	assert.equal(res.onlineMs, 40 * MIN);
+	assert.equal(res.restarts, 1);
+});

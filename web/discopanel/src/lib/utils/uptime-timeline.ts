@@ -63,6 +63,8 @@ interface NormalizedEvent {
 const START_MATCH_WINDOW_MS = 120_000;
 // Minimal visible crash duration when a delayed replay follows a sub-interval restart
 const CRASH_BLIP_MS = 1_000;
+// ServerAlive can remain true for one collector cycle after a stop.
+const LIFECYCLE_POLL_MS = 10_000;
 
 function eventToState(kind: LifecycleEventKind): AvailabilityState {
 	switch (kind) {
@@ -257,7 +259,14 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 			lastStartedMs <= toMs &&
 			(currentStatus === 'online' || currentStatus === 'sleeping');
 
-		const hadExplicitEvents = validEvents.length > 0;
+		const latestEvent = validEvents.at(-1);
+		// A start before the window cannot describe outages before the latest Docker restart.
+		const useSampleHistory =
+			!latestEvent ||
+			(hasLiveStartInWindow &&
+				latestEvent.tsMs <= effectiveStartMs &&
+				isOnlineTransition(latestEvent.kind) &&
+				sortedSamples.some((t) => t < lastStartedMs));
 
 		// Anchor delayed crash replays recorded after Docker already restarted the container
 		if (hasLiveStartInWindow && currentStatus === 'online') {
@@ -290,7 +299,7 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 		}
 
 		if (
-			hadExplicitEvents &&
+			!useSampleHistory &&
 			hasLiveStartInWindow &&
 			!hasMatchingStart(validEvents, lastStartedMs)
 		) {
@@ -321,7 +330,7 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 		const beforeStart = validEvents.filter((e) => e.tsMs <= effectiveStartMs);
 		const inWindow = validEvents.filter((e) => e.tsMs > effectiveStartMs);
 
-		if (!hadExplicitEvents && hasLiveStartInWindow) {
+		if (useSampleHistory && hasLiveStartInWindow) {
 			// Docker only knows the latest start. Keep earlier sample clusters intact.
 			const earlier = sortedSamples.filter((t) => t < lastStartedMs);
 			rawSegments.push(
@@ -339,7 +348,7 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 					)
 				);
 			}
-		} else if (!hadExplicitEvents && sortedSamples.length > 0) {
+		} else if (useSampleHistory && sortedSamples.length > 0) {
 			rawSegments.push(
 				...buildFromSamples(effectiveStartMs, toMs, sortedSamples, sampleBucketMs, currentStatus)
 			);
@@ -407,66 +416,68 @@ export function buildAvailabilityTimeline(input: BuildAvailabilityInput): Availa
 			let reason = initialReason;
 			let seenOnline = state === 'online';
 
-			for (const ev of inWindow) {
-				const nextState = eventToState(ev.kind);
-				if (isCrashEvent(ev.kind)) {
-					crashes += 1;
-				}
-				if (ev.kind === 'start' && seenOnline) {
-					restarts += 1;
-				}
-				if (nextState === 'online') {
-					seenOnline = true;
+			let sampleIndex = 0;
+
+			// A later panel action can close an interval after an unrecorded Docker recovery.
+			// Consume samples once, keeping boundary samples for the next interval.
+			function appendInterval(endMs: number, next?: NormalizedEvent) {
+				if (endMs <= cursor) return;
+				while (sampleIndex < sortedSamples.length && sortedSamples[sampleIndex] < cursor)
+					sampleIndex++;
+				const first = sampleIndex;
+				while (
+					sampleIndex < sortedSamples.length &&
+					(sortedSamples[sampleIndex] < endMs || (!next && sortedSamples[sampleIndex] === endMs))
+				)
+					sampleIndex++;
+				const lastSample = sampleIndex > first ? sortedSamples[sampleIndex - 1] : undefined;
+
+				if (!next && state === 'online' && currentStatus !== 'online') {
+					const cutoff =
+						lastSample === undefined ? cursor : Math.min(lastSample + sampleBucketMs, endMs);
+					if (cutoff > cursor) rawSegments.push({ state, startMs: cursor, endMs: cutoff, reason });
+					if (cutoff < endMs) rawSegments.push({ state: currentStatus, startMs: cutoff, endMs });
+					return;
 				}
 
-				if (ev.tsMs > cursor) {
-					rawSegments.push({ state, startMs: cursor, endMs: ev.tsMs, reason });
-					cursor = ev.tsMs;
+				if ((state === 'crash' || state === 'stopped') && lastSample !== undefined) {
+					let index = first;
+					while (index < sampleIndex && sortedSamples[index] <= cursor + LIFECYCLE_POLL_MS) index++;
+					const recovery = sortedSamples[index];
+					// Require sustained samples unless live status independently confirms recovery.
+					const live = !next && currentStatus === 'online';
+					if (
+						index < sampleIndex &&
+						lastSample >= cursor + sampleBucketMs &&
+						(live || lastSample - recovery >= LIFECYCLE_POLL_MS)
+					) {
+						rawSegments.push({ state, startMs: cursor, endMs: recovery, reason });
+						const recovered = buildFromSamples(
+							recovery,
+							endMs,
+							sortedSamples.slice(index, sampleIndex),
+							sampleBucketMs,
+							next ? 'stopped' : currentStatus
+						);
+						rawSegments.push(...recovered);
+						if (seenOnline || state === 'crash') restarts += 1;
+						seenOnline = true;
+						return;
+					}
 				}
-				state = nextState;
+				rawSegments.push({ state, startMs: cursor, endMs, reason });
+			}
+
+			for (const ev of inWindow) {
+				appendInterval(ev.tsMs, ev);
+				cursor = ev.tsMs;
+				if (isCrashEvent(ev.kind)) crashes += 1;
+				if (ev.kind === 'start' && seenOnline) restarts += 1;
+				state = eventToState(ev.kind);
+				if (state === 'online') seenOnline = true;
 				reason = ev.message;
 			}
-
-			if (cursor < toMs) {
-				const samplesInTail = sortedSamples.filter((t) => t >= cursor && t <= toMs);
-
-				if (state === 'online' && currentStatus !== 'online') {
-					// Reconcile unrecorded external stop/pause/crash using trailing samples
-					if (samplesInTail.length > 0) {
-						const lastSample = samplesInTail[samplesInTail.length - 1];
-						const cutoffMs = Math.min(lastSample + sampleBucketMs, toMs);
-						rawSegments.push({ state: 'online', startMs: cursor, endMs: cutoffMs, reason });
-						if (cutoffMs < toMs) {
-							rawSegments.push({ state: currentStatus, startMs: cutoffMs, endMs: toMs });
-						}
-					} else {
-						rawSegments.push({ state: currentStatus, startMs: cursor, endMs: toMs });
-					}
-				} else if (state === 'crash' && currentStatus === 'online') {
-					// Recover from delayed/unmatched crash when live status and later samples confirm online
-					const samplesAfter = sortedSamples.filter((t) => t > cursor && t <= toMs);
-					if (
-						samplesAfter.length > 0 &&
-						samplesAfter[samplesAfter.length - 1] >= cursor + sampleBucketMs
-					) {
-						const recoveryMs = samplesAfter[0];
-						rawSegments.push({ state: 'crash', startMs: cursor, endMs: recoveryMs, reason });
-						rawSegments.push({ state: 'online', startMs: recoveryMs, endMs: toMs });
-						restarts += 1;
-					} else {
-						rawSegments.push({ state, startMs: cursor, endMs: toMs, reason });
-					}
-				} else if (state === 'stopped' && currentStatus === 'online' && samplesInTail.length > 0) {
-					rawSegments.push(
-						...buildFromSamples(cursor, toMs, samplesInTail, sampleBucketMs, currentStatus)
-					);
-					if (seenOnline) {
-						restarts += 1;
-					}
-				} else {
-					rawSegments.push({ state, startMs: cursor, endMs: toMs, reason });
-				}
-			}
+			appendInterval(toMs);
 		}
 	}
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, untrack } from 'svelte';
 	import { timestampFromDate, timestampDate } from '@bufbuild/protobuf/wkt';
 	import { rpcClient, silentCallOptions } from '$lib/api/rpc-client';
 	import { wsClient } from '$lib/stores/websocket.svelte';
@@ -8,6 +8,7 @@
 	import MetricsChart from '$lib/components/metrics-chart.svelte';
 	import type { Server, MetricsSample, ServerAction } from '$lib/proto/discopanel/v1/storage_pb';
 	import { ServerActionKind, ServerStatus } from '$lib/proto/discopanel/v1/storage_pb';
+	import { createUptimeRefresh } from '$lib/utils/uptime-refresh';
 	import { formatDuration, timestampToDate } from '$lib/utils/time';
 	import {
 		buildAvailabilityTimeline,
@@ -29,7 +30,7 @@
 	let range = $state<(typeof ranges)[number]>(ranges[0]);
 	let samples = $state<MetricsSample[]>([]);
 	let sampleResolutionSec = $state(30);
-	let allActions = $state<ServerAction[]>([]);
+	let lifecycleEvents = $state<LifecycleEvent[]>([]);
 	let rangeFrom = $state(new Date());
 	let rangeTo = $state(new Date());
 	let loading = $state(true);
@@ -161,16 +162,13 @@
 		return `${span} · ${label} (${dur})${reason}`;
 	}
 
-	async function loadEvents() {
-		try {
-			const res = await rpcClient.server.getServerActions(
-				{ id: server.id, afterId: 0n },
-				silentCallOptions
-			);
-			allActions = res.actions;
-		} catch {
-			allActions = [];
-		}
+	let refreshEvents: ReturnType<typeof createUptimeRefresh> | undefined;
+
+	function advanceWindow(nowMs: number) {
+		rangeTo = new Date(nowMs);
+		const cutoff = nowMs - range.hours * 60 * 60 * 1000;
+		rangeFrom = new Date(cutoff);
+		samples = samples.filter((s) => sampleTs(s).getTime() >= cutoff);
 	}
 
 	// Show tick charts once tick data arrives
@@ -183,7 +181,6 @@
 		(server.agentConnected && server.heapUsedMb > 0) || samples.some((s) => s.heapUsedMb > 0)
 	);
 
-	let lifecycleEvents = $derived(mapLifecycleEvents(allActions));
 	let availability = $derived(
 		buildAvailabilityTimeline({
 			fromMs: rangeFrom.getTime(),
@@ -197,7 +194,9 @@
 		})
 	);
 
+	let historyRequest = 0;
 	async function loadHistory() {
+		const request = ++historyRequest;
 		loading = true;
 		hoveredSegment = null;
 		try {
@@ -214,13 +213,13 @@
 				},
 				silentCallOptions
 			);
+			if (request !== historyRequest) return;
 			samples = response.samples.filter((s) => s.timestamp !== undefined);
 			sampleResolutionSec = response.resolution > 0 ? response.resolution : 30;
-			await loadEvents();
 		} catch (error) {
 			console.error('Failed to load metrics history:', error);
 		} finally {
-			loading = false;
+			if (request === historyRequest) loading = false;
 		}
 	}
 
@@ -233,24 +232,32 @@
 	function appendLive(serverId: string, sample: MetricsSample) {
 		if (serverId !== server.id) return;
 		if (!sample.timestamp) return;
-		const nowMs = Math.max(Date.now(), sampleTs(sample).getTime());
-		const cutoff = nowMs - range.hours * 60 * 60 * 1000;
-		rangeTo = new Date(nowMs);
-		rangeFrom = new Date(cutoff);
-		samples = [...samples.filter((s) => sampleTs(s).getTime() >= cutoff), sample];
+		advanceWindow(Math.max(Date.now(), sampleTs(sample).getTime()));
+		samples.push(sample);
 	}
 
-	// Reload metrics and resubscribe when server changes
+	// Each subscription owns its action cursor and timer.
 	let subscribedId = '';
-	let lastStatus = $state<ServerStatus | null>(null);
+	let lastStatus: ServerStatus | undefined;
 	$effect(() => {
-		if (server.id === subscribedId) return;
+		const id = server.id;
+		if (id === subscribedId) return;
+		refreshEvents?.dispose();
 		if (subscribedId) wsClient.unsubscribeMetrics(subscribedId);
-		subscribedId = server.id;
+		subscribedId = id;
 		lastStatus = server.status;
 		samples = [];
-		allActions = [];
+		lifecycleEvents = [];
 		hoveredSegment = null;
+		refreshEvents = createUptimeRefresh(
+			async (afterId) =>
+				(await rpcClient.server.getServerActions({ id, afterId }, silentCallOptions)).actions,
+			(page) => {
+				lifecycleEvents = [...lifecycleEvents, ...mapLifecycleEvents(page)].slice(-2000);
+			},
+			advanceWindow
+		);
+		untrack(() => refreshEvents?.refresh());
 		loadHistory();
 		wsClient.subscribeMetrics(server.id);
 	});
@@ -258,11 +265,8 @@
 	// Refresh lifecycle events when server state changes while viewing Overview
 	$effect(() => {
 		const status = server.status;
-		if (lastStatus !== null && lastStatus !== status && server.id === subscribedId) {
-			const nowMs = Date.now();
-			rangeTo = new Date(nowMs);
-			rangeFrom = new Date(nowMs - range.hours * 60 * 60 * 1000);
-			void loadEvents();
+		if (lastStatus !== status && server.id === subscribedId) {
+			untrack(() => refreshEvents?.refresh());
 		}
 		lastStatus = status;
 	});
@@ -272,6 +276,7 @@
 	});
 
 	onDestroy(() => {
+		refreshEvents?.dispose();
 		unsubscribeMetrics?.();
 		if (subscribedId) wsClient.unsubscribeMetrics(subscribedId);
 	});
