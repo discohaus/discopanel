@@ -53,7 +53,7 @@ Some settings reach past a container onto the host, so they need administrator r
 - **Docker container overrides** in the **Advanced** section of a server's **Settings** tab: **Privileged mode**, **Network mode**, **Run as user**, **Entrypoint**, and the `cap_add`, `devices`, `security_opt` and `command` overrides.
 - **Volume mounts** on servers, modules and module templates that mount a named Docker volume, or bind a host path outside the server's own data directory.
 - Command overrides on modules, and the `security_opt` and command defaults of module templates.
-- [Webhooks](/guides/tasks/#where-a-webhook-can-point) that point at the panel host itself.
+- [Webhooks](/guides/tasks/#where-a-webhook-can-point) that point at the panel host, a private network, or RFC 6598 shared address space `100.64.0.0/10`. Changing any webhook setting on a task that points at one of those targets requires an administrator.
 
 Everyone else can bind paths inside the server's own directory, or use the `{{server.data_path}}` and `{{module.data_path}}` aliases (optionally followed by a sub path that stays inside them). Module templates have no server directory, so there the aliases are the only option. Values that are already saved are not checked again, so other users can still edit the rest of a server or module an administrator set up.
 
