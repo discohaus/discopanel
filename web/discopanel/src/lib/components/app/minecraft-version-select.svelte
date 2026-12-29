@@ -2,7 +2,13 @@
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
 	import { Popover, PopoverContent, PopoverTrigger } from '$lib/components/ui/popover';
-	import { Command, CommandInput, CommandItem, CommandList } from '$lib/components/ui/command';
+	import {
+		Command,
+		CommandInput,
+		CommandItem,
+		CommandList,
+		CommandViewport
+	} from '$lib/components/ui/command';
 	import { cn } from '$lib/utils';
 	import {
 		filterMinecraftVersions,
@@ -48,6 +54,7 @@
 	let searchQuery = $state('');
 	let filterMode = $state<VersionFilterMode>('releases');
 	let userToggled = $state(false);
+	let highlightedValue = $state('');
 	let searchInputRef = $state<HTMLInputElement | null>(null);
 
 	// Auto-start in All mode when an existing non-release version is selected
@@ -65,6 +72,27 @@
 	);
 	let isEmpty = $derived(!showAnyOption && filteredVersions.length === 0);
 
+	function defaultHighlightedValue(): string {
+		if (value && filteredVersions.some((v) => v.id === value)) {
+			return value;
+		}
+		if (showAnyOption) {
+			return ANY_ITEM_VALUE;
+		}
+		return filteredVersions[0]?.id ?? '';
+	}
+
+	// Keep the active option valid when the popover opens or visible versions change
+	$effect(() => {
+		if (!open) return;
+		const hasCurrent =
+			(showAnyOption && highlightedValue === ANY_ITEM_VALUE) ||
+			filteredVersions.some((v) => v.id === highlightedValue);
+		if (!hasCurrent) {
+			highlightedValue = defaultHighlightedValue();
+		}
+	});
+
 	let triggerLabel = $derived.by(() => {
 		if (value) {
 			return latestVersion && value === latestVersion ? `${value} (latest)` : value;
@@ -75,7 +103,9 @@
 
 	function handleOpenChange(nextOpen: boolean) {
 		open = nextOpen;
-		if (!nextOpen) {
+		if (nextOpen) {
+			highlightedValue = defaultHighlightedValue();
+		} else {
 			searchQuery = '';
 		}
 	}
@@ -156,7 +186,7 @@
 			</div>
 		</div>
 
-		<Command shouldFilter={false}>
+		<Command label="Minecraft versions" bind:value={highlightedValue} shouldFilter={false}>
 			<CommandInput
 				bind:ref={searchInputRef}
 				bind:value={searchQuery}
@@ -168,53 +198,55 @@
 					Searching all versions
 				</div>
 			{/if}
-			<CommandList class="p-1">
-				{#if showAnyOption}
-					<CommandItem
-						value={ANY_ITEM_VALUE}
-						onSelect={() => selectVersion('')}
-						class="justify-between pr-2"
-					>
-						<span class="truncate">{anyLabel}</span>
-						{#if value === ''}
-							<CheckIcon class="size-4 shrink-0" />
-						{/if}
-					</CommandItem>
-				{/if}
-
-				{#each filteredVersions as version (version.id)}
-					{@const badge = versionTypeBadge(version.type)}
-					{@const isSelected = value === version.id}
-					<CommandItem
-						value={version.id}
-						onSelect={() => selectVersion(version.id)}
-						class="justify-between gap-2 pr-2"
-					>
-						<span class="truncate">
-							{version.id}{#if latestVersion && version.id === latestVersion}<span
-									class="ml-1 text-muted-foreground">(latest)</span
-								>{/if}
-						</span>
-						<span class="flex shrink-0 items-center gap-1.5">
-							{#if badge}
-								<span
-									class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none font-medium text-muted-foreground"
-								>
-									{badge}
-								</span>
+			<CommandList aria-label="Minecraft versions">
+				<CommandViewport class="p-1">
+					{#if showAnyOption}
+						<CommandItem
+							value={ANY_ITEM_VALUE}
+							onSelect={() => selectVersion('')}
+							class="justify-between pr-2"
+						>
+							<span class="truncate">{anyLabel}</span>
+							{#if value === ''}
+								<CheckIcon class="size-4 shrink-0" />
 							{/if}
-							<span class="flex size-4 items-center justify-center">
-								{#if isSelected}
-									<CheckIcon class="size-4" />
-								{/if}
-							</span>
-						</span>
-					</CommandItem>
-				{/each}
+						</CommandItem>
+					{/if}
 
-				{#if isEmpty}
-					<div class="py-6 text-center text-sm text-muted-foreground">No matching versions</div>
-				{/if}
+					{#each filteredVersions as version (version.id)}
+						{@const badge = versionTypeBadge(version.type)}
+						{@const isSelected = value === version.id}
+						<CommandItem
+							value={version.id}
+							onSelect={() => selectVersion(version.id)}
+							class="justify-between gap-2 pr-2"
+						>
+							<span class="truncate">
+								{version.id}{#if latestVersion && version.id === latestVersion}<span
+										class="ml-1 text-muted-foreground">(latest)</span
+									>{/if}
+							</span>
+							<span class="flex shrink-0 items-center gap-1.5">
+								{#if badge}
+									<span
+										class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none font-medium text-muted-foreground"
+									>
+										{badge}
+									</span>
+								{/if}
+								<span class="flex size-4 items-center justify-center">
+									{#if isSelected}
+										<CheckIcon class="size-4" />
+									{/if}
+								</span>
+							</span>
+						</CommandItem>
+					{/each}
+
+					{#if isEmpty}
+						<div class="py-6 text-center text-sm text-muted-foreground">No matching versions</div>
+					{/if}
+				</CommandViewport>
 			</CommandList>
 		</Command>
 	</PopoverContent>
