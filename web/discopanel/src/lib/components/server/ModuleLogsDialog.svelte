@@ -34,12 +34,13 @@
 	let fetchGeneration = 0;
 	let lastModuleId: string | null = null;
 
+	let moduleId = $derived(module.id);
 	let statusMeta = $derived(moduleStatusMeta(module.status));
 
 	// Load logs on open and poll while visible
 	$effect(() => {
 		const isOpen = open;
-		const moduleId = module.id;
+		const targetModuleId = moduleId;
 		const tail = tailLines;
 
 		if (!isOpen) {
@@ -55,13 +56,13 @@
 		}
 
 		untrack(() => {
-			if (lastModuleId !== null && lastModuleId !== moduleId) {
+			if (lastModuleId !== null && lastModuleId !== targetModuleId) {
 				logEntries = [];
 				autoScroll = true;
 			}
-			lastModuleId = moduleId;
-			fetchLogs(moduleId, tail);
-			startPolling(moduleId, tail);
+			lastModuleId = targetModuleId;
+			fetchLogs(targetModuleId, tail);
+			startPolling(targetModuleId, tail);
 		});
 
 		return () => {
@@ -129,7 +130,7 @@
 		autoScroll = true;
 	}
 
-	async function fetchLogs(targetModuleId = module.id, targetTail = tailLines) {
+	async function fetchLogs(targetModuleId = moduleId, targetTail = tailLines) {
 		if (fetching) return;
 
 		// Skip log fetch while module container is creating
