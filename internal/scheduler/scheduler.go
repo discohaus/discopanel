@@ -26,11 +26,15 @@ import (
 	"github.com/discohaus/discopanel/pkg/utils"
 )
 
+type commandSender interface {
+	SendCommand(ctx context.Context, serverID, command string) (string, error)
+}
+
 // Manages scheduled tasks for all servers
 type Scheduler struct {
 	store         *storage.Store
 	docker        *docker.Client
-	sender        *command.Sender
+	sender        commandSender
 	lifecycle     *lifecycle.Manager
 	appConfig     *appconfig.Config
 	metrics       *metrics.Collector
@@ -72,10 +76,15 @@ func NewScheduler(store *storage.Store, docker *docker.Client, sender *command.S
 		cfg = config[0]
 	}
 
+	var cmdSender commandSender
+	if sender != nil {
+		cmdSender = sender
+	}
+
 	return &Scheduler{
 		store:             store,
 		docker:            docker,
-		sender:            sender,
+		sender:            cmdSender,
 		lifecycle:         lifecycleManager,
 		appConfig:         appCfg,
 		metrics:           metricsCollector,
