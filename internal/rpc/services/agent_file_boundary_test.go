@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -534,6 +535,9 @@ func TestAgentSessionCancellationUnblocksStalledSend(t *testing.T) {
 					err := hub.SendConsole(sendCtx, srv.Id, payload)
 					cancel()
 					if err != nil {
+						if !errors.Is(err, context.DeadlineExceeded) {
+							t.Fatalf("%s: expected deadline exceeded while stalling outbound sends, got: %v", label, err)
+						}
 						stalled = true
 						break
 					}
