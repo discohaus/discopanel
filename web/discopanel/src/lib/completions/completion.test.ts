@@ -719,4 +719,123 @@ it('disables completion without retrying when availability is denied by RBAC', a
 	assert.equal(session.supported, false);
 	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
 	assert.equal(timers.pendingCount, 0);
+
+	await timers.advance(60_000);
+	assert.equal(checks, 1);
+	assert.equal(timers.pendingCount, 0);
+});
+
+it('recovers from unsupported availability with backoff once JVM advertises support', async () => {
+	const timers = new FakeTimers();
+	const results: Array<boolean | 'unsupported'> = [
+		'unsupported',
+		'unsupported',
+		'unsupported',
+		'unsupported',
+		true
+	];
+	let checks = 0;
+
+	const session = new CompletionSession({
+		timers,
+		availabilityChecker: async () => results[checks++] ?? 'unsupported',
+		fetcher: async () => ({
+			tokens: [],
+			usageHints: [],
+			replaceStart: 0,
+			replaceEnd: 0,
+			status: CompletionStatus.READY
+		})
+	});
+
+	session.setServerContext('srv-1', 2, true);
+	await flushMicrotasks();
+	assert.equal(checks, 1);
+	assert.equal(session.supported, false);
+	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
+
+	// Backoff 1.5s -> 3s -> 6s -> 30s without any server status or auth change
+	await timers.advance(1499);
+	assert.equal(checks, 1);
+	await timers.advance(1);
+	assert.equal(checks, 2);
+	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
+
+	await timers.advance(2999);
+	assert.equal(checks, 2);
+	await timers.advance(1);
+	assert.equal(checks, 3);
+
+	await timers.advance(5999);
+	assert.equal(checks, 3);
+	await timers.advance(1);
+	assert.equal(checks, 4);
+
+	// Steady-state 30s interval avoids busy polling
+	await timers.advance(29_999);
+	assert.equal(checks, 4);
+	assert.equal(timers.pendingCount, 1);
+	await timers.advance(1);
+	assert.equal(checks, 5);
+	assert.equal(session.supported, true);
+	assert.equal(session.status, CompletionStatus.UNSPECIFIED);
+	assert.equal(timers.pendingCount, 0);
+});
+
+it('stops retrying when permission is denied after an earlier unsupported check', async () => {
+	const timers = new FakeTimers();
+	let checks = 0;
+
+	const session = new CompletionSession({
+		timers,
+		availabilityChecker: async () => {
+			checks++;
+			if (checks === 1) return 'unsupported';
+			throw new ConnectError('insufficient permissions', Code.PermissionDenied);
+		},
+		fetcher: async () => {
+			throw new Error('unexpected completion fetch');
+		}
+	});
+
+	session.setServerContext('srv-1', 2, true);
+	await flushMicrotasks();
+	assert.equal(checks, 1);
+	assert.equal(timers.pendingCount, 1);
+
+	await timers.advance(1500);
+	assert.equal(checks, 2);
+	assert.equal(session.supported, false);
+	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
+	assert.equal(timers.pendingCount, 0);
+
+	await timers.advance(60_000);
+	assert.equal(checks, 2);
+	assert.equal(timers.pendingCount, 0);
+});
+
+it('rechecks availability after an unsupported completion response and recovers', async () => {
+	const { session, fetches, availabilityCalls, timers } = await createReadyHarness();
+
+	session.requestNow('g', 1);
+	fetches[0].deferred.resolve({
+		status: CompletionStatus.UNSUPPORTED,
+		tokens: [],
+		usageHints: [],
+		replaceStart: 1,
+		replaceEnd: 1
+	});
+	await flushMicrotasks();
+
+	assert.equal(session.supported, false);
+	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
+
+	await timers.advance(1500);
+	assert.equal(availabilityCalls.length, 2);
+	availabilityCalls[1].deferred.resolve(true);
+	await flushMicrotasks();
+
+	assert.equal(session.supported, true);
+	assert.equal(session.status, CompletionStatus.UNSPECIFIED);
+	assert.equal(timers.pendingCount, 0);
 });

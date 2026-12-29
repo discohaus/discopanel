@@ -37,20 +37,23 @@ export class CompletionAvailability {
 			if (controller.signal.aborted) return;
 			this.timer = null;
 			let result: Availability;
+			let denied = false;
 			try {
 				result = await this.check(serverId, controller.signal);
 			} catch (error) {
-				result =
-					error instanceof ConnectError && error.code === Code.PermissionDenied
-						? 'unsupported'
-						: false;
+				if (error instanceof ConnectError && error.code === Code.PermissionDenied) {
+					result = 'unsupported';
+					denied = true;
+				} else {
+					result = false;
+				}
 			}
 			if (controller.signal.aborted) return;
 			this.receive(result);
-			if (result === false && !controller.signal.aborted) schedule(index);
+			if (result !== true && !denied && !controller.signal.aborted) schedule(index);
 		};
 		const schedule = (index: number) => {
-			// Slow down after startup. A runtime can reconnect without a server status change.
+			// Slow down after startup. Runtime reconnect or JVM support can arrive without a status change.
 			this.timer = this.timers.setTimeout(() => void poll(index + 1), this.delays[index] ?? 30000);
 		};
 		if (delayed) schedule(0);

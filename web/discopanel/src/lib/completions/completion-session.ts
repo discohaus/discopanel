@@ -464,9 +464,7 @@ export class CompletionSession<TToken extends CompletionToken = CompletionToken>
 				this._status === CompletionStatus.UNSUPPORTED
 			) {
 				this._supported = false;
-				this.availability.cancel();
-				if (this._status === CompletionStatus.UNAVAILABLE)
-					this.availability.start(this.serverId, true);
+				this.availability.start(this.serverId, true);
 			} else if (
 				res &&
 				res.status === CompletionStatus.READY &&
