@@ -52,13 +52,15 @@ Death, advancement and chat events also carry `{{.Data.detail}}` - the death mes
 
 ## Where a webhook can point
 
-Webhook URLs must be `http` or `https`. Public addresses and addresses on your own network (like `192.168.1.20`) work for anyone who can manage the task. A few targets are restricted:
+Webhook URLs must use `http` or `https`. Anyone who can manage tasks can configure webhooks to public addresses. Other targets have stricter rules:
 
-- **The panel host itself.** A URL that names it (`localhost`, `127.x.x.x`, `::1`, or the machine's own hostname) can only be created, or changed to, by an administrator (a role with global `settings: update`, like `admin`, see [Users & Roles](/guides/users/#what-only-administrators-can-change)). Tasks that already point there keep working, and other users can still edit them as long as they leave the URL alone.
-- **Link-local and cloud metadata addresses** (like `169.254.169.254`) are always refused at delivery time.
-- **Redirects and DNS.** A delivery to any other URL can never reach a loopback address, whether through a redirect or a hostname that resolves to one.
+- **The panel host and private or shared networks.** Only an administrator with global `settings: update` permission, such as `admin` in [Users & Roles](/guides/users/#what-only-administrators-can-change), can create a webhook for the panel host, a private network, or RFC 6598 shared address space `100.64.0.0/10`. Existing tasks keep running. Other users can still edit the rest of the task if they leave the webhook configuration unchanged. Changing any webhook setting on that task, or pointing another task at a restricted target, requires an administrator.
+- **Supported private and shared-space targets.** DiscoPanel grants loopback permission only when the URL names `localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or the panel host's own hostname. DiscoPanel grants private permission only for explicit private IP addresses, explicit `100.64.0.0/10` IP addresses, single-label hostnames like `ntfy`, or hostnames ending in `.local`, `.internal`, `.lan`, `.home.arpa`, `.localdomain`, `.home`, `.intranet`, `.corp`, or `.private`.
+- **Public hostnames resolving to internal IPs.** A public domain name that resolves through DNS to a loopback, private, or `100.64.0.0/10` address does not receive private or loopback permission, so delivery fails. This includes MagicDNS names under `.ts.net`. To deliver to a service on a private network or Tailscale, have an administrator configure its IP address, such as `192.168.1.20` or `100.64.0.1`, a single-label hostname, or one of the local suffixes listed above.
+- **Always-blocked addresses.** DiscoPanel refuses link-local, multicast, unspecified, cloud metadata, and reserved or translation addresses at delivery time, even for administrators. That includes the metadata addresses `169.254.169.254`, `fd00:ec2::254`, and `100.100.100.200` inside `100.64.0.0/10`. It also includes `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4`, `64:ff9b::/96`, `64:ff9b:1::/48`, and `100::/64`.
+- **Redirects and direct DNS checks.** Webhook deliveries refuse HTTP redirects. On direct connections, DiscoPanel checks the resolved IP address before opening the socket.
 
-If the panel has an HTTP proxy set in its environment (`HTTP_PROXY`, `HTTPS_PROXY`), deliveries go through that proxy and these address checks are left to it.
+If the panel routes a delivery through an HTTP proxy from `HTTP_PROXY` or `HTTPS_PROXY`, DiscoPanel still checks literal IP destinations in the webhook URL before sending the request to the proxy. The proxy resolves hostnames and enforces its own DNS policy.
 
 ## For developers on the receiving end
 

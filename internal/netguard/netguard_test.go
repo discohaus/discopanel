@@ -165,6 +165,71 @@ func TestDialControlHonoursContext(t *testing.T) {
 	}
 }
 
+func TestSharedSpacePolicy(t *testing.T) {
+	ctxForURL := func(raw string) context.Context {
+		ctx := WithLoopback(context.Background(), TargetsLoopback(raw))
+		return WithPrivate(ctx, TargetsPrivate(raw))
+	}
+
+	// Public hostnames (including Tailscale MagicDNS) never receive private permission.
+	for _, raw := range []string{"https://box.tailnet.ts.net/hook", "https://box.tailnet.ts.net./hook"} {
+		if TargetsPrivate(raw) || TargetsPrivateOrLoopback(raw) {
+			t.Errorf("%q must not gain private or loopback permission", raw)
+		}
+		ctx := ctxForURL(raw)
+		for _, dialAddr := range []string{"100.64.0.1:443", "[::ffff:100.64.0.1]:443", "100.100.100.200:80"} {
+			if err := DialControl(ctx, "tcp", dialAddr, nil); !errors.Is(err, ErrBlockedAddress) {
+				t.Errorf("%q dialing %s: got %v, want ErrBlockedAddress", raw, dialAddr, err)
+			}
+		}
+	}
+	if err := DialControl(WithLoopback(context.Background(), true), "tcp", "100.64.0.1:80", nil); !errors.Is(err, ErrBlockedAddress) {
+		t.Errorf("loopback-only context dialing 100.64.0.1:80: got %v, want ErrBlockedAddress", err)
+	}
+
+	// Explicit shared-space IP literals and reserved local hostnames require admin
+	// gating (TargetsPrivateOrLoopback) and receive private dial permission,
+	// while still refusing the cloud metadata IP inside 100.64.0.0/10.
+	for _, raw := range []string{
+		"http://100.64.0.1/hook",
+		"http://[::ffff:100.64.0.1]/hook",
+		"http://service.internal/hook",
+		"http://ntfy/hook",
+	} {
+		if !TargetsPrivate(raw) || !TargetsPrivateOrLoopback(raw) {
+			t.Errorf("%q should require private permission", raw)
+		}
+		ctx := ctxForURL(raw)
+		for _, dialAddr := range []string{"100.64.0.1:80", "[::ffff:100.64.0.1]:80"} {
+			if err := DialControl(ctx, "tcp", dialAddr, nil); err != nil {
+				t.Errorf("%q dialing %s failed: %v", raw, dialAddr, err)
+			}
+		}
+		for _, metaAddr := range []string{"100.100.100.200:80", "[::ffff:100.100.100.200]:80"} {
+			if err := DialControl(ctx, "tcp", metaAddr, nil); !errors.Is(err, ErrBlockedAddress) {
+				t.Errorf("%q dialing metadata %s: got %v, want ErrBlockedAddress", raw, metaAddr, err)
+			}
+		}
+	}
+
+	// The Alibaba Cloud metadata address inside 100.64.0.0/10 never qualifies as
+	// private and stays blocked even when both permissions are set.
+	allPerms := WithAllowPrivate(WithLoopback(context.Background(), true))
+	for _, raw := range []string{"http://100.100.100.200/latest", "http://[::ffff:100.100.100.200]/latest"} {
+		if TargetsPrivate(raw) || TargetsPrivateOrLoopback(raw) {
+			t.Errorf("metadata URL %q must not qualify as private or loopback", raw)
+		}
+		for _, metaAddr := range []string{"100.100.100.200:80", "[::ffff:100.100.100.200]:80"} {
+			if err := DialControl(ctxForURL(raw), "tcp", metaAddr, nil); !errors.Is(err, ErrBlockedAddress) {
+				t.Errorf("metadata URL %q dialing %s: got %v, want ErrBlockedAddress", raw, metaAddr, err)
+			}
+			if err := DialControl(allPerms, "tcp", metaAddr, nil); !errors.Is(err, ErrBlockedAddress) {
+				t.Errorf("all-perms dialing metadata %s: got %v, want ErrBlockedAddress", metaAddr, err)
+			}
+		}
+	}
+}
+
 func TestKeepAliveCannotReuseLoopbackPermission(t *testing.T) {
 	var hits atomic.Int32
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
