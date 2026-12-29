@@ -57,10 +57,38 @@ func (p *httpLane) stampForwarded(in *http.Request, header http.Header) {
 	}
 }
 
+type proxyMode uint8
+
+const (
+	proxyModeHTTP proxyMode = iota
+	proxyModeH2C
+	proxyModeWebSocket
+)
+
 // Cache key for backend address and transport type
 type proxyKey struct {
 	addr string
-	h2c  bool
+	mode proxyMode
+}
+
+// Builds a direct HTTP/1.1 transport for WebSocket upgrades without HTTP_PROXY
+func newDirectWebSocketTransport() *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   backendDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func closeProxyTransport(proxy *httputil.ReverseProxy) {
+	if t, ok := proxy.Transport.(*http.Transport); ok && t != nil {
+		t.CloseIdleConnections()
+	}
 }
 
 // Routes HTTP requests on a listener socket by host
@@ -205,11 +233,17 @@ func (p *httpLane) start(feed *connFeed) {
 // Stops the HTTP server while letting hijacked connections drain
 func (p *httpLane) stop() {
 	p.serverMutex.Lock()
-	defer p.serverMutex.Unlock()
 	if p.server != nil {
 		p.server.Close()
 		p.server = nil
 	}
+	p.serverMutex.Unlock()
+
+	p.proxiesMutex.Lock()
+	for _, proxy := range p.proxies {
+		closeProxyTransport(proxy)
+	}
+	p.proxiesMutex.Unlock()
 }
 
 // Reports whether the request is an HTTP/1.1 WebSocket upgrade
@@ -245,14 +279,21 @@ func (p *httpLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer st.ActiveConns.Add(-1)
 
 	r.Body = &countingReader{ReadCloser: r.Body, n: &st.BytesToBackend}
-	// HTTP/2 cleartext cannot negotiate HTTP/1.1 101 Switching Protocols upgrades
-	useH2C := route.OwnerKind == OwnerPanel && !isWebSocketRequest(r)
-	p.proxyFor(route, useH2C).ServeHTTP(&countingWriter{ResponseWriter: w, st: st}, r)
+	mode := proxyModeHTTP
+	switch {
+	case isWebSocketRequest(r):
+		// HTTP/2 cleartext cannot negotiate HTTP/1.1 101 Switching Protocols upgrades,
+		// and WebSocket upgrades dial backends directly instead of using HTTP_PROXY.
+		mode = proxyModeWebSocket
+	case route.OwnerKind == OwnerPanel:
+		mode = proxyModeH2C
+	}
+	p.proxyFor(route, mode).ServeHTTP(&countingWriter{ResponseWriter: w, st: st}, r)
 }
 
 // Returns the cached reverse proxy for a backend
-func (p *httpLane) proxyFor(route *Route, h2c bool) *httputil.ReverseProxy {
-	key := proxyKey{addr: route.BackendAddr(), h2c: h2c}
+func (p *httpLane) proxyFor(route *Route, mode proxyMode) *httputil.ReverseProxy {
+	key := proxyKey{addr: route.BackendAddr(), mode: mode}
 
 	p.proxiesMutex.Lock()
 	defer p.proxiesMutex.Unlock()
@@ -274,11 +315,15 @@ func (p *httpLane) proxyFor(route *Route, h2c bool) *httputil.ReverseProxy {
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		},
 	}
-	// Use cleartext HTTP/2 transport for panel backend
-	if key.h2c {
+	switch key.mode {
+	case proxyModeH2C:
+		// Use cleartext HTTP/2 transport for panel backend
 		protocols := new(http.Protocols)
 		protocols.SetUnencryptedHTTP2(true)
 		proxy.Transport = &http.Transport{Protocols: protocols}
+	case proxyModeWebSocket:
+		// Dial backends directly for WebSocket upgrades without HTTP_PROXY
+		proxy.Transport = newDirectWebSocketTransport()
 	}
 	p.proxies[key] = proxy
 	return proxy
@@ -290,9 +335,11 @@ func (p *httpLane) pruneProxies() {
 	live := make(map[proxyKey]bool, len(p.routesMap)*2)
 	for _, route := range p.routesMap {
 		addr := route.BackendAddr()
-		live[proxyKey{addr: addr, h2c: false}] = true
+		live[proxyKey{addr: addr, mode: proxyModeWebSocket}] = true
 		if route.OwnerKind == OwnerPanel {
-			live[proxyKey{addr: addr, h2c: true}] = true
+			live[proxyKey{addr: addr, mode: proxyModeH2C}] = true
+		} else {
+			live[proxyKey{addr: addr, mode: proxyModeHTTP}] = true
 		}
 	}
 	p.routesMutex.RUnlock()
@@ -305,9 +352,7 @@ func (p *httpLane) pruneProxies() {
 		}
 		delete(p.proxies, key)
 		// Close idle connections on evicted custom transports
-		if t, ok := proxy.Transport.(*http.Transport); ok && t != nil {
-			t.CloseIdleConnections()
-		}
+		closeProxyTransport(proxy)
 	}
 }
 

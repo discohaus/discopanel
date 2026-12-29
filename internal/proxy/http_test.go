@@ -8,7 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,4 +383,297 @@ func TestWebSocketUpgradeOverTLS(t *testing.T) {
 		t.Fatalf("expected non-zero byte counters, got toBackend=%d toClient=%d",
 			st.BytesToBackend.Load(), st.BytesToClient.Load())
 	}
+}
+
+func startRouteProxyTestWithConnState(t *testing.T, cfg *Config, ownerKind, hostname string, handler http.Handler, connState func(net.Conn, http.ConnState)) *ListenerSocket {
+	t.Helper()
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ownerKind == OwnerPanel {
+		handler = h2c.NewHandler(handler, &http2.Server{})
+	}
+	backend := &http.Server{
+		Handler:   handler,
+		ConnState: connState,
+	}
+	go func() { _ = backend.Serve(backendLn) }()
+	t.Cleanup(func() { backend.Close() })
+
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.Logger = logger.New()
+	sock := NewListenerSocket(cfg)
+	if err := sock.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sock.Stop() })
+
+	sock.SetRoutes([]Route{{
+		ServerID:    "svc",
+		OwnerKind:   ownerKind,
+		OwnerID:     "svc",
+		Hostname:    hostname,
+		Protocol:    v1.ModuleProtocol_MODULE_PROTOCOL_HTTP,
+		BackendHost: "127.0.0.1",
+		BackendPort: backendLn.Addr().(*net.TCPAddr).Port,
+	}})
+	return sock
+}
+
+func waitForConnClosed(t *testing.T, mu *sync.Mutex, closed map[string]bool, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		isClosed := closed[addr]
+		mu.Unlock()
+		if isClosed {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("backend connection %s stayed open after cleanup", addr)
+}
+
+func TestWebSocketUpgradeBypassesDefaultProxy(t *testing.T) {
+	var trapHits atomic.Int32
+	var trapSawUpgrade atomic.Bool
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		if isWebSocketRequest(r) {
+			trapSawUpgrade.Store(true)
+			http.Error(w, "websocket routed via HTTP_PROXY", http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, "via-proxy")
+	}))
+	t.Cleanup(trapProxy.Close)
+
+	prevDefaultTransport := http.DefaultTransport
+	baseTransport, ok := prevDefaultTransport.(*http.Transport)
+	if !ok {
+		t.Fatalf("http.DefaultTransport has type %T, want *http.Transport", prevDefaultTransport)
+	}
+	trapURL, err := url.Parse(trapProxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxiedDefault := baseTransport.Clone()
+	proxiedDefault.Proxy = http.ProxyURL(trapURL)
+	http.DefaultTransport = proxiedDefault
+	t.Cleanup(func() {
+		http.DefaultTransport = prevDefaultTransport
+		proxiedDefault.CloseIdleConnections()
+	})
+
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	for _, ownerKind := range []string{OwnerModule, OwnerPanel} {
+		t.Run(ownerKind, func(t *testing.T) {
+			const host = "panel.example.com"
+			trapHits.Store(0)
+			trapSawUpgrade.Store(false)
+
+			var connMu sync.Mutex
+			closedConns := make(map[string]bool)
+			var rejectAddrs []string
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, "proto=%s", r.Proto)
+			})
+			mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				mt, msg, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				_ = conn.WriteMessage(mt, append([]byte("direct:"), msg...))
+			})
+			mux.HandleFunc("/ws-reject", func(w http.ResponseWriter, r *http.Request) {
+				connMu.Lock()
+				rejectAddrs = append(rejectAddrs, r.RemoteAddr)
+				connMu.Unlock()
+				w.WriteHeader(http.StatusForbidden)
+			})
+
+			sock := startRouteProxyTestWithConnState(t, &Config{}, ownerKind, host, mux, func(c net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					connMu.Lock()
+					closedConns[c.RemoteAddr().String()] = true
+					connMu.Unlock()
+				}
+			})
+
+			// WebSocket upgrade must dial the backend directly instead of using DefaultTransport's proxy.
+			hdr := http.Header{}
+			hdr.Set("Host", host)
+			dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+			wsConn, resp, err := dialer.Dial("ws://"+sock.listener.Addr().String()+"/ws", hdr)
+			if err != nil {
+				t.Fatalf("websocket dial failed (trapHits=%d trapSawUpgrade=%v): %v",
+					trapHits.Load(), trapSawUpgrade.Load(), err)
+			}
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("upgrade status = %d, want 101", resp.StatusCode)
+			}
+			if err := wsConn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
+				t.Fatal(err)
+			}
+			_, got, err := wsConn.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "direct:ping" {
+				t.Fatalf("ws reply = %q, want direct:ping", string(got))
+			}
+			wsConn.Close()
+			if trapHits.Load() != 0 || trapSawUpgrade.Load() {
+				t.Fatalf("websocket upgrade hit default proxy: hits=%d upgrade=%v",
+					trapHits.Load(), trapSawUpgrade.Load())
+			}
+
+			// Direct client to talk to the local proxy listener without hitting DefaultTransport.
+			directTransport := &http.Transport{}
+			t.Cleanup(directTransport.CloseIdleConnections)
+			directClient := &http.Client{Transport: directTransport}
+
+			// Repeated WebSocket upgrade requests must reuse the direct upgrade transport.
+			for i := 0; i < 2; i++ {
+				req, err := http.NewRequest(http.MethodGet, "http://"+sock.listener.Addr().String()+"/ws-reject", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Host = host
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "websocket")
+				res, err := directClient.Do(req)
+				if err != nil {
+					t.Fatalf("ws-reject request %d failed: %v", i, err)
+				}
+				_, _ = io.Copy(io.Discard, res.Body)
+				res.Body.Close()
+				if res.StatusCode != http.StatusForbidden {
+					t.Fatalf("ws-reject status = %d, want 403", res.StatusCode)
+				}
+			}
+			if trapHits.Load() != 0 {
+				t.Fatalf("ws-reject hit default proxy: hits=%d", trapHits.Load())
+			}
+
+			connMu.Lock()
+			if len(rejectAddrs) != 2 {
+				connMu.Unlock()
+				t.Fatalf("got %d ws-reject requests, want 2", len(rejectAddrs))
+			}
+			firstRejectAddr, secondRejectAddr := rejectAddrs[0], rejectAddrs[1]
+			connMu.Unlock()
+			if firstRejectAddr != secondRejectAddr {
+				t.Fatalf("expected reusable WebSocket transport to pool backend conn: first=%s second=%s",
+					firstRejectAddr, secondRejectAddr)
+			}
+
+			// Ordinary HTTP behavior: module keeps default nil transport (DefaultTransport), panel keeps h2c.
+			req, err := http.NewRequest(http.MethodGet, "http://"+sock.listener.Addr().String()+"/health", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = host
+			healthResp, err := directClient.Do(req)
+			if err != nil {
+				t.Fatalf("health request failed: %v", err)
+			}
+			healthBody, err := io.ReadAll(healthResp.Body)
+			healthResp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if healthResp.StatusCode != http.StatusOK {
+				t.Fatalf("health status = %d, want 200", healthResp.StatusCode)
+			}
+			if ownerKind == OwnerModule {
+				if string(healthBody) != "via-proxy" || trapHits.Load() != 1 {
+					t.Fatalf("module ordinary HTTP = %q (trapHits=%d), want via-proxy (trapHits=1)",
+						string(healthBody), trapHits.Load())
+				}
+			} else {
+				if string(healthBody) != "proto=HTTP/2.0" || trapHits.Load() != 0 {
+					t.Fatalf("panel ordinary HTTP = %q (trapHits=%d), want proto=HTTP/2.0 (trapHits=0)",
+						string(healthBody), trapHits.Load())
+				}
+			}
+
+			// Removing the route must evict cached proxies and close idle WebSocket transport connections.
+			sock.SetRoutes(nil)
+			sock.httpLane.proxiesMutex.Lock()
+			remainingProxies := len(sock.httpLane.proxies)
+			sock.httpLane.proxiesMutex.Unlock()
+			if remainingProxies != 0 {
+				t.Fatalf("remaining cached proxies after SetRoutes(nil) = %d, want 0", remainingProxies)
+			}
+			waitForConnClosed(t, &connMu, closedConns, firstRejectAddr)
+		})
+	}
+}
+
+func TestHTTPLaneStopClosesIdleUpgradeTransport(t *testing.T) {
+	const host = "panel.example.com"
+	var connMu sync.Mutex
+	closedConns := make(map[string]bool)
+	var rejectAddr string
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connMu.Lock()
+		rejectAddr = r.RemoteAddr
+		connMu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+	})
+
+	sock := startRouteProxyTestWithConnState(t, &Config{}, OwnerModule, host, handler, func(c net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			connMu.Lock()
+			closedConns[c.RemoteAddr().String()] = true
+			connMu.Unlock()
+		}
+	})
+
+	directTransport := &http.Transport{}
+	t.Cleanup(directTransport.CloseIdleConnections)
+	directClient := &http.Client{Transport: directTransport}
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+sock.listener.Addr().String()+"/ws-reject", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	res, err := directClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", res.StatusCode)
+	}
+
+	connMu.Lock()
+	addr := rejectAddr
+	connMu.Unlock()
+	if addr == "" {
+		t.Fatal("backend did not record upgrade request address")
+	}
+
+	if err := sock.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	waitForConnClosed(t, &connMu, closedConns, addr)
 }
