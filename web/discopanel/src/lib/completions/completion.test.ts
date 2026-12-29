@@ -839,3 +839,92 @@ it('rechecks availability after an unsupported completion response and recovers'
 	assert.equal(session.status, CompletionStatus.UNSPECIFIED);
 	assert.equal(timers.pendingCount, 0);
 });
+
+it('stops retrying when a completion RPC fetch is denied by RBAC until auth or server changes', async () => {
+	const { session, fetches, availabilityCalls, timers } = await createReadyHarness();
+
+	session.requestNow('gam', 3);
+	assert.equal(fetches.length, 1);
+	fetches[0].deferred.reject(new ConnectError('insufficient permissions', Code.PermissionDenied));
+	await flushMicrotasks();
+
+	assert.equal(session.supported, false);
+	assert.equal(session.status, CompletionStatus.UNSUPPORTED);
+	assert.equal(session.visible, false);
+	assert.equal(timers.pendingCount, 0);
+
+	await timers.advance(1500);
+	assert.equal(availabilityCalls.length, 1);
+	await timers.advance(60_000);
+	assert.equal(availabilityCalls.length, 1);
+	assert.equal(timers.pendingCount, 0);
+
+	// Typing does not trigger new fetches while denied.
+	session.onInputChange('gamemode', 8);
+	await timers.advance(200);
+	assert.equal(fetches.length, 1);
+
+	// Re-authenticating rechecks availability and restores completions when permitted.
+	session.refreshAvailability();
+	assert.equal(availabilityCalls.length, 2);
+	assert.equal(availabilityCalls[1].serverId, 'srv-1');
+	availabilityCalls[1].deferred.resolve(true);
+	await flushMicrotasks();
+	assert.equal(session.supported, true);
+	assert.equal(session.status, CompletionStatus.UNSPECIFIED);
+
+	// Switching servers after denial also starts a fresh availability check.
+	session.requestNow('give', 4);
+	fetches[1].deferred.reject(new ConnectError('insufficient permissions', Code.PermissionDenied));
+	await flushMicrotasks();
+	assert.equal(session.supported, false);
+	assert.equal(timers.pendingCount, 0);
+
+	session.setServerContext('srv-2', 2, true);
+	assert.equal(availabilityCalls.length, 3);
+	assert.equal(availabilityCalls[2].serverId, 'srv-2');
+	availabilityCalls[2].deferred.resolve(true);
+	await flushMicrotasks();
+	assert.equal(session.supported, true);
+	assert.equal(session.status, CompletionStatus.UNSPECIFIED);
+});
+
+it('still rechecks availability after a transient completion fetch failure', async () => {
+	const { session, fetches, availabilityCalls, timers } = await createReadyHarness();
+
+	session.requestNow('g', 1);
+	fetches[0].deferred.reject(new ConnectError('upstream unavailable', Code.Unavailable));
+	await flushMicrotasks();
+
+	assert.equal(session.supported, false);
+	assert.equal(session.status, CompletionStatus.UNAVAILABLE);
+	assert.equal(timers.pendingCount, 1);
+
+	await timers.advance(1500);
+	assert.equal(availabilityCalls.length, 2);
+});
+
+it('ignores permission denial from a cancelled completion fetch', async () => {
+	const { session, fetches, availabilityCalls } = await createReadyHarness();
+
+	session.requestNow('g', 1);
+	session.requestNow('ga', 2);
+	assert.equal(fetches[0].signal.aborted, true);
+
+	fetches[1].deferred.resolve({
+		tokens: [tok('gamemode')],
+		usageHints: [],
+		replaceStart: 0,
+		replaceEnd: 2,
+		status: CompletionStatus.READY
+	});
+	await flushMicrotasks();
+
+	fetches[0].deferred.reject(new ConnectError('insufficient permissions', Code.PermissionDenied));
+	await flushMicrotasks();
+
+	assert.equal(session.supported, true);
+	assert.equal(session.visible, true);
+	assert.equal(session.status, CompletionStatus.READY);
+	assert.equal(availabilityCalls.length, 1);
+});

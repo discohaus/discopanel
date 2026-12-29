@@ -1,3 +1,4 @@
+import { Code, ConnectError } from '@connectrpc/connect';
 import type { CompletionToken } from './apply-completion.ts';
 import type {
 	CompletionFetcher,
@@ -32,7 +33,7 @@ export class CompletionRequests<T extends CompletionToken> {
 		command: string,
 		cursor: number,
 		immediate: boolean,
-		receive: (response?: CompletionResponse<T>) => void
+		receive: (response: CompletionResponse<T> | undefined, denied: boolean) => void
 	): void {
 		this.cancel();
 		this.target = { command, cursor };
@@ -41,15 +42,19 @@ export class CompletionRequests<T extends CompletionToken> {
 			if (controller.signal.aborted) return;
 			this.timer = null;
 			let result: CompletionResponse<T> | undefined;
+			let denied = false;
 			try {
 				result = await this.fetcher(serverId, command, cursor, controller.signal);
-			} catch {
-				/* A transport failure clears the current suggestions. */
+			} catch (error) {
+				if (error instanceof ConnectError && error.code === Code.PermissionDenied) {
+					denied = true;
+				}
+				/* Other transport failures clear the current suggestions and trigger an availability recheck. */
 			}
 			if (controller.signal.aborted) return;
 			this.controller = null;
 			this.target = null;
-			receive(result);
+			receive(result, denied);
 		};
 		if (immediate || this.debounceMs <= 0) void run();
 		else this.timer = this.timers.setTimeout(() => void run(), this.debounceMs);

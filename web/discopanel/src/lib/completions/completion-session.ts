@@ -456,8 +456,15 @@ export class CompletionSession<TToken extends CompletionToken = CompletionToken>
 	}
 
 	private scheduleRequest(cmd: string, cursor: number, immediate: boolean): void {
-		this.requests.schedule(this.serverId, cmd, cursor, immediate, (res) => {
+		this.requests.schedule(this.serverId, cmd, cursor, immediate, (res, denied) => {
 			this.clearSnapshotState();
+			if (denied) {
+				this._supported = false;
+				this._status = CompletionStatus.UNSUPPORTED;
+				this.availability.cancel();
+				this.emit();
+				return;
+			}
 			this._status = res?.status ?? CompletionStatus.UNAVAILABLE;
 			if (
 				this._status === CompletionStatus.UNAVAILABLE ||
