@@ -93,7 +93,12 @@
 					kind = 'remove';
 					break;
 			}
-			if (kind) out.push({ tsMs, kind, message: a.message || undefined });
+			const exitedAtRaw = a.attrs?.exited_at_ms ? Number(a.attrs.exited_at_ms) : Number.NaN;
+			const occurredAtMs =
+				Number.isFinite(exitedAtRaw) && exitedAtRaw > 0 && exitedAtRaw <= tsMs
+					? exitedAtRaw
+					: undefined;
+			if (kind) out.push({ tsMs, occurredAtMs, kind, message: a.message || undefined });
 		}
 		return out;
 	}

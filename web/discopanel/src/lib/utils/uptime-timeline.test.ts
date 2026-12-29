@@ -124,4 +124,278 @@ describe('buildAvailabilityTimeline', () => {
 		assert.equal(res.stoppedMs, 1 * HOUR);
 		assert.equal(res.uptimePercent, 75);
 	});
+
+	it('reconciles external stop with samples and live status when prior start event exists', () => {
+		const fromMs = toMs - 60 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= fromMs + 29 * MIN + 30_000; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [{ tsMs: fromMs - 10 * MIN, kind: 'start', message: 'started the server' }],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'stopped',
+			lastStartedMs: fromMs - 10 * MIN
+		});
+
+		assert.equal(res.onlineMs, 30 * MIN);
+		assert.equal(res.stoppedMs, 30 * MIN);
+		assert.equal(res.uptimePercent, 50);
+		assert.equal(res.restarts, 0);
+		assert.deepEqual(
+			res.segments.map((s) => s.state),
+			['online', 'stopped']
+		);
+	});
+
+	it('handles delayed crash replay after Docker external restart without ending crashed', () => {
+		const fromMs = toMs - 60 * MIN;
+		const restartMs = fromMs + 30 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= toMs; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start', message: 'started the server' },
+				{ tsMs: restartMs + 20_000, kind: 'crash', message: 'server crashed (exit code 137)' }
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: restartMs
+		});
+
+		assert.equal(res.crashes, 1);
+		assert.equal(res.restarts, 1);
+		assert.equal(res.segments[res.segments.length - 1].state, 'online');
+		assert.ok(res.segments.some((s) => s.state === 'crash'));
+		assert.ok(res.uptimePercent !== null && res.uptimePercent > 99);
+	});
+
+	it('uses actual exit time when provided on a delayed crash report', () => {
+		const fromMs = toMs - 60 * MIN;
+		const exitMs = fromMs + 28 * MIN;
+		const restartMs = fromMs + 30 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= fromMs + 27 * MIN + 30_000; t += 30_000) samples.push(t);
+		for (let t = restartMs; t <= toMs; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start' },
+				{
+					tsMs: restartMs + 20_000,
+					occurredAtMs: exitMs,
+					kind: 'oom',
+					message: 'server was killed after OOM'
+				}
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: restartMs
+		});
+
+		assert.equal(res.crashes, 1);
+		assert.equal(res.restarts, 1);
+		assert.equal(res.crashMs, 2 * MIN);
+		assert.equal(res.onlineMs, 58 * MIN);
+		assert.deepEqual(
+			res.segments.map((s) => s.state),
+			['online', 'crash', 'online']
+		);
+	});
+
+	it('preserves genuine unrecovered crash when server stays down', () => {
+		const fromMs = toMs - 60 * MIN;
+		const crashMs = fromMs + 30 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= crashMs - 30_000; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start' },
+				{ tsMs: crashMs, kind: 'crash', message: 'server crashed (exit code 1)' }
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'crash',
+			lastStartedMs: fromMs - 10 * MIN
+		});
+
+		assert.equal(res.crashes, 1);
+		assert.equal(res.restarts, 0);
+		assert.equal(res.onlineMs, 30 * MIN);
+		assert.equal(res.crashMs, 30 * MIN);
+		assert.equal(res.uptimePercent, 50);
+		assert.deepEqual(
+			res.segments.map((s) => s.state),
+			['online', 'crash']
+		);
+	});
+
+	it('counts an external restart with no crash event while status remains online', () => {
+		const fromMs = toMs - 60 * MIN;
+		const restartMs = fromMs + 30 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= toMs; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [{ tsMs: fromMs - 10 * MIN, kind: 'start', message: 'started the server' }],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: restartMs
+		});
+
+		assert.equal(res.restarts, 1);
+		assert.equal(res.crashes, 0);
+		assert.equal(res.uptimePercent, 100);
+		assert.deepEqual(
+			res.segments.map((s) => s.state),
+			['online']
+		);
+	});
+
+	it('does not double-count a panel start when Docker StartedAt and action timestamp differ slightly', () => {
+		const fromMs = toMs - 60 * MIN;
+		const dockerStartMs = fromMs + 30 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= fromMs + 28 * MIN; t += 30_000) samples.push(t);
+		for (let t = dockerStartMs; t <= toMs; t += 30_000) samples.push(t);
+
+		// Docker StartedAt slightly before panel action timestamp (typical manager.go order)
+		const beforeAction = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start' },
+				{ tsMs: fromMs + 28 * MIN + 30_000, kind: 'stop' },
+				{ tsMs: dockerStartMs + 3_000, kind: 'start' }
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: dockerStartMs
+		});
+		assert.equal(beforeAction.restarts, 1);
+
+		// Docker StartedAt slightly after panel action timestamp
+		const afterAction = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start' },
+				{ tsMs: fromMs + 28 * MIN + 30_000, kind: 'stop' },
+				{ tsMs: dockerStartMs - 4_000, kind: 'start' }
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: dockerStartMs
+		});
+		assert.equal(afterAction.restarts, 1);
+
+		// Panel start from stopped with slight timestamp skew is not counted as a restart
+		const fromStopped = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'stop' },
+				{ tsMs: dockerStartMs + 3_000, kind: 'start' }
+			],
+			sampleTimestampsMs: samples.filter((t) => t >= dockerStartMs),
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: dockerStartMs
+		});
+		assert.equal(fromStopped.restarts, 0);
+	});
+
+	it('handles delayed crash replay after a panel start without double-counting restarts', () => {
+		const fromMs = toMs - 60 * MIN;
+		const restartMs = fromMs + 30 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= toMs; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start' },
+				{ tsMs: restartMs + 2_000, kind: 'start' },
+				{ tsMs: restartMs + 20_000, kind: 'crash', message: 'server crashed (exit code 137)' }
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: restartMs
+		});
+
+		assert.equal(res.crashes, 1);
+		assert.equal(res.restarts, 1);
+		assert.equal(res.segments[res.segments.length - 1].state, 'online');
+		assert.ok(res.uptimePercent !== null && res.uptimePercent > 99);
+	});
+
+	it('preserves a genuine recent crash when no samples arrive after it', () => {
+		const fromMs = toMs - 60 * MIN;
+		const restartMs = fromMs + 30 * MIN;
+		const crashMs = toMs - 20_000;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= toMs - 30_000; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [
+				{ tsMs: fromMs - 10 * MIN, kind: 'start' },
+				{ tsMs: crashMs, kind: 'crash', message: 'server crashed (exit code 1)' }
+			],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: restartMs
+		});
+
+		assert.equal(res.crashes, 1);
+		assert.equal(res.segments[res.segments.length - 1].state, 'crash');
+	});
+
+	it('reflects an unrecorded stopped gap before an external restart', () => {
+		const fromMs = toMs - 60 * MIN;
+		const restartMs = fromMs + 45 * MIN;
+		const samples: number[] = [];
+		for (let t = fromMs; t <= fromMs + 14 * MIN + 30_000; t += 30_000) samples.push(t);
+		for (let t = restartMs; t <= toMs; t += 30_000) samples.push(t);
+
+		const res = buildAvailabilityTimeline({
+			fromMs,
+			toMs,
+			events: [{ tsMs: fromMs - 10 * MIN, kind: 'start' }],
+			sampleTimestampsMs: samples,
+			sampleBucketMs: 30_000,
+			currentStatus: 'online',
+			lastStartedMs: restartMs
+		});
+
+		assert.equal(res.onlineMs, 30 * MIN);
+		assert.equal(res.stoppedMs, 30 * MIN);
+		assert.equal(res.uptimePercent, 50);
+		assert.equal(res.restarts, 1);
+		assert.deepEqual(
+			res.segments.map((s) => s.state),
+			['online', 'stopped', 'online']
+		);
+	});
 });
