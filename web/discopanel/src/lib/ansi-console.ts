@@ -49,8 +49,12 @@ export function themedAnsiConverter(mode: string | undefined) {
 		colors: light ? LIGHT_BG_COLORS : DARK_BG_COLORS,
 		newline: false,
 		escapeXML: true,
-		stream: true
+		stream: false
 	});
+}
+
+export function renderConsoleLineHtml(converter: AnsiToHtml, message: string): string {
+	return converter.toHtml(parseMinecraftColors(message));
 }
 
 export function parseMinecraftColors(text: string): string {
