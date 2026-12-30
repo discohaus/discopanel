@@ -35,18 +35,25 @@
 	} from '@lucide/svelte';
 	import * as Tooltip from '$lib/components/ui/tooltip/index.js';
 	import { mode } from 'mode-watcher';
-	import { parseMinecraftColors, themedAnsiConverter } from '$lib/ansi-console';
+	import { renderConsoleLineHtml, themedAnsiConverter } from '$lib/ansi-console';
 	import { statusMeta, isUp, TONE_BG } from '$lib/server-status';
 	import { wsClient } from '$lib/stores/websocket.svelte';
 	import { registerRefresh } from '$lib/stores/refresh';
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { ConfirmDialog } from '$lib/components/app';
 
+	interface RenderedLogEntry {
+		uid: number;
+		entry: LogEntry;
+		html: string;
+	}
+
 	let ansiConverter = $derived(themedAnsiConverter(mode.current));
 
 	let { server, active = false }: { server: Server; active?: boolean } = $props();
 
-	let logEntries = $state<LogEntry[]>([]);
+	let nextLogUid = 0;
+	let logEntries = $state.raw<RenderedLogEntry[]>([]);
 	let command = $state('');
 	let loading = $state(false);
 	let commandInFlight = $state(false);
@@ -202,6 +209,31 @@
 		if (commandTimeout) clearTimeout(commandTimeout);
 	});
 
+	function renderLogs(logs: LogEntry[]): RenderedLogEntry[] {
+		const capped = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
+		const converter = ansiConverter;
+		return capped.map((entry) => ({
+			uid: nextLogUid++,
+			entry,
+			html: renderConsoleLineHtml(converter, entry.message)
+		}));
+	}
+
+	// Re-render cached log HTML only when the theme changes
+	let lastAnsiConverter = untrack(() => ansiConverter);
+	$effect(() => {
+		const converter = ansiConverter;
+		if (converter === lastAnsiConverter) return;
+		lastAnsiConverter = converter;
+		untrack(() => {
+			if (logEntries.length === 0) return;
+			logEntries = logEntries.map((item) => ({
+				...item,
+				html: renderConsoleLineHtml(converter, item.entry.message)
+			}));
+		});
+	});
+
 	// Subscribe to WebSocket while console tab is active
 	$effect(() => {
 		if (active) {
@@ -258,15 +290,18 @@
 
 		const unsubLogs = wsClient.onLogs((serverId, logs) => {
 			if (serverId === server.id) {
-				logEntries = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
+				logEntries = renderLogs(logs);
 			}
 		});
 
 		const unsubLogEntry = wsClient.onLogEntry((serverId, logs) => {
 			if (serverId === server.id && logs.length > 0) {
-				const combined = [...logEntries, ...logs];
+				const appended = renderLogs(logs);
+				const overflow = logEntries.length + appended.length - MAX_LOG_ENTRIES;
 				logEntries =
-					combined.length > MAX_LOG_ENTRIES ? combined.slice(-MAX_LOG_ENTRIES) : combined;
+					overflow > 0
+						? [...logEntries.slice(overflow), ...appended]
+						: [...logEntries, ...appended];
 				if (!autoScroll) unseenLines += logs.length;
 			}
 		});
@@ -352,7 +387,7 @@
 			// Ignore stale responses after server switch or reconnect
 			if (requestedId !== server.id || (background && streamLive)) return;
 			const logs = response.logs || [];
-			logEntries = logs.length > MAX_LOG_ENTRIES ? logs.slice(-MAX_LOG_ENTRIES) : logs;
+			logEntries = renderLogs(logs);
 		} catch (error) {
 			if (!background) console.error('Failed to fetch logs:', error);
 		} finally {
@@ -629,7 +664,7 @@
 	}
 
 	function downloadLogs() {
-		const logText = logEntries.map((entry) => entry.message).join('\n');
+		const logText = logEntries.map(({ entry }) => entry.message).join('\n');
 		const blob = new Blob([logText], { type: 'text/plain' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
@@ -927,7 +962,7 @@
 				</div>
 			{:else}
 				<div class="font-mono text-xs leading-relaxed text-terminal-foreground">
-					{#each logEntries as entry, i (i)}
+					{#each logEntries as { uid, entry, html } (uid)}
 						<div
 							class="log-line break-all whitespace-pre-wrap"
 							data-type={entry.source === 'command' || entry.source === 'command_output'
@@ -935,7 +970,7 @@
 								: entry.level}
 						>
 							<!-- eslint-disable-next-line svelte/no-at-html-tags -->
-							{@html ansiConverter.toHtml(parseMinecraftColors(entry.message))}
+							{@html html}
 						</div>
 					{/each}
 				</div>
