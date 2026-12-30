@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/discohaus/discopanel/internal/command"
 	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/pkg/files"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
@@ -126,7 +128,20 @@ func (s *Scheduler) pauseWorldSaves(ctx context.Context, server *v1.Server) func
 		return func() {}
 	}
 
+	resumeSaves := func() {
+		// Use fresh context so saves re-enable even if cancelled
+		resumeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := s.sender.SendCommand(resumeCtx, server.Id, "save-on"); err != nil {
+			s.log.Error("Backup: failed to re-enable world saves on server %s: %v", server.Name, err)
+		}
+	}
+
 	if _, err := s.sender.SendCommand(ctx, server.Id, "save-off"); err != nil {
+		if errors.Is(err, command.ErrRCONResponseUncertain) {
+			s.log.Warn("Backup: world save disable response was uncertain on server %s (continuing anyway; will re-enable saves after backup): %v", server.Name, err)
+			return resumeSaves
+		}
 		s.log.Warn("Backup: failed to disable world saves on server %s (continuing anyway): %v", server.Name, err)
 		return func() {}
 	}
@@ -141,14 +156,7 @@ func (s *Scheduler) pauseWorldSaves(ctx context.Context, server *v1.Server) func
 		}
 	}
 
-	return func() {
-		// Use fresh context so saves re-enable even if cancelled
-		resumeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := s.sender.SendCommand(resumeCtx, server.Id, "save-on"); err != nil {
-			s.log.Error("Backup: failed to re-enable world saves on server %s: %v", server.Name, err)
-		}
-	}
+	return resumeSaves
 }
 
 // Deletes old backups exceeding retention days or max count
