@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"connectrpc.com/grpcreflect"
+	"github.com/discohaus/discopanel/internal/agent"
 	"github.com/discohaus/discopanel/internal/auth"
 	"github.com/discohaus/discopanel/internal/command"
 	storage "github.com/discohaus/discopanel/internal/db"
@@ -60,7 +61,7 @@ type Server struct {
 	metricsCollector *metrics.Collector
 	moduleManager    *module.Manager
 	bus              *events.Bus
-	agentHub         *metrics.Hub
+	agentHub         *agent.Hub
 	uploadManager    *transfer.UploadManager
 	downloadManager  *transfer.DownloadManager
 	prov             *provisioner.Provisioner
@@ -71,7 +72,7 @@ type Server struct {
 }
 
 // Initializes the Connect RPC server and its subsystems
-func NewServer(store *storage.Store, docker *docker.Client, sender *command.Sender, cfg *config.Config, proxyManager *proxy.Manager, sched *scheduler.Scheduler, lifecycleManager *lifecycle.Manager, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, agentHub *metrics.Hub, prov *provisioner.Provisioner, rec *metrics.Recorder, log *logger.Logger) (*Server, error) {
+func NewServer(store *storage.Store, docker *docker.Client, sender *command.Sender, cfg *config.Config, proxyManager *proxy.Manager, sched *scheduler.Scheduler, lifecycleManager *lifecycle.Manager, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, agentHub *agent.Hub, prov *provisioner.Provisioner, rec *metrics.Recorder, log *logger.Logger) (*Server, error) {
 	// Abort startup if RBAC enforcer fails to initialize
 	enforcer, err := rbac.NewEnforcer(store.DB())
 	if err != nil {
@@ -99,7 +100,8 @@ func NewServer(store *storage.Store, docker *docker.Client, sender *command.Send
 
 	downloadManager := transfer.NewDownloadManager(cfg.Storage.TempDir, uploadTTL, log)
 
-	completion := command.NewCompletion(log, store, sender, metricsCollector, bus)
+	// Initialize command completion service backed by the JVM agent
+	completion := command.NewCompletion(log, agentHub)
 
 	wsHub := ws.NewHub(logStreamer, authManager, enforcer, store, docker, sender, metricsCollector, rec, log, completion)
 	go wsHub.Run()

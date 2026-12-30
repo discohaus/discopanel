@@ -2,124 +2,139 @@ package command
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"time"
 
-	storage "github.com/discohaus/discopanel/internal/db"
-	"github.com/discohaus/discopanel/internal/metrics"
-	"github.com/discohaus/discopanel/pkg/events"
+	"github.com/discohaus/discopanel/internal/agent"
 	"github.com/discohaus/discopanel/pkg/logger"
-	"github.com/discohaus/discopanel/pkg/mcconsole"
-	"github.com/discohaus/discopanel/pkg/minecraft"
+	agentv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/agent/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 )
 
-const completionTimeout = 15 * time.Second
+type AgentCompletionProvider interface {
+	CheckCommandCompletion(serverID string) error
+	RequestCommandCompletion(ctx context.Context, serverID, command string, cursor *int32) (*agentv1.CommandCompletionResponse, error)
+}
 
-// Serves cached completion engines for panel servers
+// Result of one native in-JVM command completion query
+type CompletionResult struct {
+	Tokens       []*v1.CommandToken
+	ReplaceStart int32
+	ReplaceEnd   int32
+	UsageHints   []string
+	Status       v1.CommandCompletionStatus
+}
+
+// Serves live command completions directly from each server's in-JVM agent
 type Completion struct {
-	engineCache *EngineCache
-	store       *storage.Store
-	sender      *Sender
-	logger      *logger.Logger
-	collector   *metrics.Collector
+	logger *logger.Logger
+	agent  AgentCompletionProvider
 }
 
-func NewCompletion(log *logger.Logger, store *storage.Store, sender *Sender, collector *metrics.Collector, bus *events.Bus) *Completion {
-	c := &Completion{
-		engineCache: NewEngineCache(),
-		logger:      log,
-		store:       store,
-		sender:      sender,
-		collector:   collector,
-	}
-
-	if bus != nil {
-		bus.Subscribe(func(ctx context.Context, event events.Event) {
-			switch event.Type {
-			case v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_START,
-				v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_RESTART,
-				v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_STOP,
-				v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_SERVER_DELETE:
-				c.engineCache.RemoveEngine(event.ServerId)
-			}
-		})
-	}
-
-	return c
+func NewCompletion(log *logger.Logger, provider AgentCompletionProvider) *Completion {
+	return &Completion{logger: log, agent: provider}
 }
 
-// Validates whether command completion supports the server
-func checkSupport(server *v1.Server) error {
-	switch mcconsole.HelpSyntaxFor(server.ModLoader) {
-	case mcconsole.HelpSyntaxVanilla:
-		if server.McVersion != "" && minecraft.CompareGameVersions(server.McVersion, mcconsole.VanillaHelpMinVersion) < 0 {
-			return fmt.Errorf("vanilla completion is only supported for Minecraft version %s or newer (server version: %s)", mcconsole.VanillaHelpMinVersion, server.McVersion)
+func (c *Completion) Availability(serverID string) (available, unsupported bool) {
+	if c.agent == nil || serverID == "" {
+		return false, false
+	}
+	err := c.agent.CheckCommandCompletion(serverID)
+	return err == nil, errors.Is(err, agent.ErrUnsupported)
+}
+
+// Counts UTF-16 code units to match JavaScript and Java cursor indices
+func utf16Len(s string) int32 {
+	var n int32
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
 		}
-		return nil
-	case mcconsole.HelpSyntaxBukkit:
-		return nil
-	default:
-		return fmt.Errorf("unsupported mod loader: %v", server.ModLoader)
 	}
+	return n
 }
 
-func (c *Completion) IsAvailable(ctx context.Context, serverID string) (bool, error) {
-	server, err := c.store.GetServer(ctx, serverID)
-	if err != nil {
-		return false, fmt.Errorf("failed to fetch server: %w", err)
+func clampCursorUTF16(cmd string, cursor *int32) int32 {
+	maxPos := utf16Len(cmd)
+	if cursor != nil && *cursor >= 0 && *cursor <= maxPos {
+		return *cursor
 	}
-	return checkSupport(server) == nil, nil
+	return maxPos
 }
 
-func (c *Completion) GetCompletion(ctx context.Context, serverID string, cmd string) ([]*mcconsole.Token, error) {
+func (c *Completion) GetCompletion(ctx context.Context, serverID, cmd string, cursor *int32) (*CompletionResult, error) {
 	if err := validateCommand(cmd); err != nil {
 		return nil, err
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, completionTimeout)
-	defer cancel()
-
-	// Skip allocating a per-server lock for nonexistent servers
-	if _, ok := c.engineCache.GetEngine(serverID); !ok {
-		if _, err := c.store.GetServer(callCtx, serverID); err != nil {
-			return nil, fmt.Errorf("failed to fetch server: %w", err)
-		}
+	defaultPos := clampCursorUTF16(cmd, cursor)
+	unavailable := &CompletionResult{
+		ReplaceStart: defaultPos,
+		ReplaceEnd:   defaultPos,
+		Status:       v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNAVAILABLE,
+	}
+	notReady := &CompletionResult{
+		ReplaceStart: defaultPos,
+		ReplaceEnd:   defaultPos,
+		Status:       v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_NOT_READY,
 	}
 
-	defer c.engineCache.Lock(serverID)()
-	engine, ok := c.engineCache.GetEngine(serverID)
-	if !ok || engine == nil {
-		var err error
-		engine, err = c.CreateEngine(callCtx, serverID)
-		if err != nil {
-			c.logger.Warn("Failed to create completion engine: serverId=%s, err=%v", serverID, err)
-			return nil, err
+	if available, unsupported := c.Availability(serverID); !available {
+		if unsupported {
+			unavailable.Status = v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNSUPPORTED
 		}
-		c.engineCache.SetEngine(serverID, engine)
+		return unavailable, nil
 	}
 
-	return engine.GetPredictions(callCtx, cmd)
+	agentCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	response, err := c.agent.RequestCommandCompletion(agentCtx, serverID, cmd, cursor)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if c.logger != nil {
+			c.logger.Debug("Agent command completion failed: serverId=%s, err=%v", serverID, err)
+		}
+		if errors.Is(err, agent.ErrUnsupported) {
+			unavailable.Status = v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNSUPPORTED
+			return unavailable, nil
+		}
+		if errors.Is(err, agent.ErrNoSession) || errors.Is(err, agent.ErrSessionClosed) {
+			return unavailable, nil
+		}
+		return notReady, nil
+	}
+	if response == nil || !response.GetReady() {
+		return notReady, nil
+	}
+
+	return &CompletionResult{
+		Tokens:       toV1CommandTokens(response.GetTokens()),
+		ReplaceStart: response.GetReplaceStart(),
+		ReplaceEnd:   response.GetReplaceEnd(),
+		UsageHints:   response.GetUsageHints(),
+		Status:       v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_READY,
+	}, nil
 }
 
-func (c *Completion) CreateEngine(ctx context.Context, serverID string) (mcconsole.CompletionEngine, error) {
-	server, err := c.store.GetServer(ctx, serverID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch server: %w", err)
-	}
-	if err := checkSupport(server); err != nil {
-		return nil, err
-	}
-
-	commands := mcconsole.CommandFunc(func(callCtx context.Context, command string) (string, error) {
-		return c.sender.SendCommand(callCtx, serverID, command)
-	})
-	players := mcconsole.PlayerListFunc(func() ([]string, error) {
-		m := c.collector.GetMetrics(serverID)
-		if m == nil {
-			return []string{}, nil
+// Converts agent completion tokens to the panel API shape
+func toV1CommandTokens(in []*agentv1.CommandToken) []*v1.CommandToken {
+	out := make([]*v1.CommandToken, 0, len(in))
+	for _, t := range in {
+		if t == nil {
+			continue
 		}
-		return m.PlayerSample, nil
-	})
-	return mcconsole.NewCompletionEngine(server.ModLoader, commands, players)
+		out = append(out, &v1.CommandToken{
+			Text:       t.GetText(),
+			IsOptional: t.GetIsOptional(),
+			IsArgument: t.GetIsArgument(),
+			IsStatic:   t.GetIsStatic(),
+			IsPlayer:   t.GetIsPlayer(),
+			Tooltip:    t.GetTooltip(),
+		})
+	}
+	return out
 }

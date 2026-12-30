@@ -147,7 +147,7 @@ service ServerService {
   rpc IsCommandCompletionAvailable(IsCommandCompletionAvailableRequest) returns (IsCommandCompletionAvailableResponse) {
     option (discopanel.options.v1.perm) = {
       resource: RESOURCE_TYPE_SERVERS
-      action: ACTION_TYPE_READ
+      action: ACTION_TYPE_COMMAND
       object_id_field: "id"
     };
   }
@@ -580,24 +580,43 @@ message GetServerMetricsHistoryResponse {
   int32 resolution = 2; // bucket seconds actually served
 }
 
-// A token parsed from a command string
+// One selectable completion suggestion
 message CommandToken {
   string text = 1;
   bool is_optional = 2;
   bool is_argument = 3;
   bool is_static = 4;
   bool is_player = 5;
+  string tooltip = 6;
 }
 
 // Request for command completions
 message GetCommandCompletionsRequest {
   string id = 1;
   string command = 2;
+  optional int32 cursor = 3;
+}
+
+// Readiness state of a command completion query
+enum CommandCompletionStatus {
+  COMMAND_COMPLETION_STATUS_UNSPECIFIED = 0;
+  // Server command registry answered the query
+  COMMAND_COMPLETION_STATUS_READY = 1;
+  // Agent supports completions but the server engine is not ready or timed out
+  COMMAND_COMPLETION_STATUS_NOT_READY = 2;
+  // Agent is disconnected or unavailable
+  COMMAND_COMPLETION_STATUS_UNAVAILABLE = 3;
+  // The connected runtime does not advertise completion support.
+  COMMAND_COMPLETION_STATUS_UNSUPPORTED = 4;
 }
 
 // Response for command completions
 message GetCommandCompletionsResponse {
   repeated CommandToken tokens = 1;
+  int32 replace_start = 2;
+  int32 replace_end = 3;
+  repeated string usage_hints = 4;
+  CommandCompletionStatus status = 5;
 }
 
 // Request to check if command completion is available
@@ -608,4 +627,5 @@ message IsCommandCompletionAvailableRequest {
 // Response indicating if command completion is available
 message IsCommandCompletionAvailableResponse {
   bool available = 1;
+  bool unsupported = 2;
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/discohaus/discopanel/internal/metrics"
 	"github.com/discohaus/discopanel/internal/rbac"
 	"github.com/discohaus/discopanel/pkg/logger"
-	"github.com/discohaus/discopanel/pkg/mcconsole"
 	optionsv1 "github.com/discohaus/discopanel/pkg/proto/discopanel/options/v1"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/gorilla/websocket"
@@ -82,6 +81,10 @@ type Client struct {
 
 	// Subscribed server IDs for metrics updates
 	metricsSubs map[string]bool
+
+	// Latest-wins cancellation for async WebSocket completion requests
+	completionMu sync.Mutex
+	completions  map[uint32]*pendingCompletion
 }
 
 func NewHub(logStreamer *logger.LogStreamer, authManager *auth.Manager, enforcer *rbac.Enforcer, store *storage.Store, docker *docker.Client, sender *command.Sender, metricsCollector *metrics.Collector, rec *metrics.Recorder, log *logger.Logger, completion *command.Completion) *Hub {
@@ -504,7 +507,7 @@ func (c *Client) handleCommand(msg *v1.CommandMessage) {
 	c.sendCommandResult(msg.ServerId, true, output, "")
 }
 
-// Fetches command autocomplete suggestions for a server
+// Fetches command autocomplete suggestions asynchronously so readPump never blocks
 func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 	user, authenticated := c.identity()
 	if !authenticated || user == nil {
@@ -518,43 +521,87 @@ func (c *Client) handleCommandCompletions(msg *v1.CommandCompletionsMessage) {
 	}
 
 	allowed, err := c.hub.enforcer.Enforce(user.Roles, optionsv1.ResourceType_RESOURCE_TYPE_SERVERS, optionsv1.ActionType_ACTION_TYPE_COMMAND, msg.ServerId)
-	if err != nil || !allowed {
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+	if err != nil || !allowed || c.hub.completion == nil {
+		c.sendCommandCompletionsResult(msg, nil)
 		return
 	}
 
-	if c.hub.completion == nil {
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
+	ctx, pending := c.beginCompletion(msg.ConsoleId)
+	if pending == nil {
+		c.sendCommandCompletionsResult(msg, nil)
 		return
 	}
-
-	ctx := context.Background()
-	tokens, err := c.hub.completion.GetCompletion(ctx, msg.ServerId, msg.Command)
-	if err != nil {
-		c.hub.log.Warn("Failed to get WS completions for server %s: %v", msg.ServerId, err)
-		c.sendCommandCompletionsResult(msg.ServerId, msg.Command, nil)
-		return
-	}
-
-	c.sendCommandCompletionsResult(msg.ServerId, msg.Command, mcconsole.ProtoTokens(tokens))
+	go func() {
+		defer pending.cancel()
+		result, err := c.hub.completion.GetCompletion(ctx, msg.ServerId, msg.Command, msg.Cursor)
+		c.completionMu.Lock()
+		current := c.completions[msg.ConsoleId] == pending
+		if current {
+			delete(c.completions, msg.ConsoleId)
+		}
+		c.completionMu.Unlock()
+		if !current {
+			return
+		}
+		if err != nil {
+			c.hub.log.Warn("Failed to get WS completions for server %s: %v", msg.ServerId, err)
+		}
+		c.sendCommandCompletionsResult(msg, result)
+	}()
 }
 
-// Sends autocomplete tokens paired with original command text
-func (c *Client) sendCommandCompletionsResult(serverId, command string, tokens []*v1.CommandToken) {
+type pendingCompletion struct{ cancel context.CancelFunc }
+
+// Console zero preserves latest-wins behavior for legacy clients.
+func (c *Client) beginCompletion(consoleID uint32) (context.Context, *pendingCompletion) {
+	c.completionMu.Lock()
+	defer c.completionMu.Unlock()
+	if c.completions == nil {
+		c.completions = make(map[uint32]*pendingCompletion)
+	}
+	if previous := c.completions[consoleID]; previous != nil {
+		previous.cancel()
+	} else if len(c.completions) >= 16 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	pending := &pendingCompletion{cancel: cancel}
+	c.completions[consoleID] = pending
+	return ctx, pending
+}
+
+func (c *Client) sendCommandCompletionsResult(msg *v1.CommandCompletionsMessage, result *command.CompletionResult) {
+	res := &v1.CommandCompletionsResultMessage{
+		ServerId:  msg.ServerId,
+		Command:   msg.Command,
+		Cursor:    msg.Cursor,
+		RequestId: msg.RequestId,
+		Status:    v1.CommandCompletionStatus_COMMAND_COMPLETION_STATUS_UNAVAILABLE,
+	}
+	if result != nil {
+		res.Status = result.Status
+		res.Tokens = result.Tokens
+		res.ReplaceStart = result.ReplaceStart
+		res.ReplaceEnd = result.ReplaceEnd
+		res.UsageHints = result.UsageHints
+	}
 	c.sendMessage(&v1.WebSocketServerMessage{
 		Type: v1.WSMessageType_WS_MESSAGE_TYPE_COMMAND_COMPLETIONS_RESULT,
 		Payload: &v1.WebSocketServerMessage_CommandCompletionsResult{
-			CommandCompletionsResult: &v1.CommandCompletionsResultMessage{
-				ServerId: serverId,
-				Command:  command,
-				Tokens:   tokens,
-			},
+			CommandCompletionsResult: res,
 		},
 	})
 }
 
 // Cleans up subscriptions and signals write pump on disconnect
 func (c *Client) cleanup() {
+	c.completionMu.Lock()
+	for _, pending := range c.completions {
+		pending.cancel()
+	}
+	clear(c.completions)
+	c.completionMu.Unlock()
+
 	c.subscriptionsMu.Lock()
 	defer c.subscriptionsMu.Unlock()
 

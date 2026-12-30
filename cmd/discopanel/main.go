@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/discohaus/discopanel/internal/agent"
 	"github.com/discohaus/discopanel/internal/alias"
 	"github.com/discohaus/discopanel/internal/command"
 	storage "github.com/discohaus/discopanel/internal/db"
@@ -211,7 +212,7 @@ func main() {
 	metricsCollector.SetProxyTrafficSource(proxyManager.GetRouteStats)
 
 	// Receives agent telemetry and sends console commands
-	agentHub := metrics.NewHub(metricsCollector, eventBus, rec, log)
+	agentHub := agent.NewHub(metricsCollector, eventBus, rec, log)
 	sender.SetAgent(agentHub)
 
 	// Manages server start, stop, and pause transitions

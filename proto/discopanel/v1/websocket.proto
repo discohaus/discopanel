@@ -143,6 +143,10 @@ message MetricsMessage {
 message CommandCompletionsMessage {
   string server_id = 1;
   string command = 2;
+  optional int32 cursor = 3;
+  uint32 request_id = 4;
+  // Each console on a shared connection supersedes only its own previous request.
+  uint32 console_id = 5;
 }
 
 // Command completions response, echoes the command it answers
@@ -150,5 +154,11 @@ message CommandCompletionsResultMessage {
   string server_id = 1;
   repeated CommandToken tokens = 2;
   string command = 3;
+  int32 replace_start = 4;
+  int32 replace_end = 5;
+  repeated string usage_hints = 6;
+  optional int32 cursor = 7;
+  uint32 request_id = 8;
+  CommandCompletionStatus status = 9;
 }
 
