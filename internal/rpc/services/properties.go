@@ -104,6 +104,9 @@ func (s *PropertiesService) UpdateServerProperties(ctx context.Context, req *con
 		s.log.Error("Failed to apply config updates: %v", err)
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if config.Id != before.Id || config.ServerId != before.ServerId {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot change server identity"))
+	}
 	if negativeIDChanged(before.Uid, config.Uid) || negativeIDChanged(before.Gid, config.Gid) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("uid and gid must be non-negative"))
 	}

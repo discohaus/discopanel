@@ -83,11 +83,8 @@ func openDownloadFile(session *transfer.DownloadSession, tempDir string) (*os.Fi
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, nil, fs.ErrPermission
 	}
-	if files.LinkEscapes(rootDir, rel) {
-		return nil, nil, fs.ErrPermission
-	}
 
-	file, stat, err := files.OpenFileUnder(rootDir, rel)
+	file, stat, err := files.OpenUserFileUnder(rootDir, rel)
 	if err != nil {
 		return nil, nil, err
 	}

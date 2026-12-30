@@ -13,6 +13,8 @@ import (
 	storage "github.com/discohaus/discopanel/internal/db"
 	"github.com/discohaus/discopanel/pkg/config"
 	"github.com/discohaus/discopanel/pkg/logger"
+    v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+    "github.com/discohaus/discopanel/pkg/runtimespec"
 )
 
 func testManager(t *testing.T) *Manager {
@@ -129,4 +131,24 @@ func TestStopIntentLifecycle(t *testing.T) {
 	if src := m.StopRequestedBy("srv"); src != "" {
 		t.Fatalf("start must clear the intent, got %q", src)
 	}
+}
+
+func TestWriteAgentSpecRevokesAndRotates(t *testing.T) {
+    m := testManager(t)
+    ctx := t.Context()
+    m.cfg.Docker.AgentURL = "http://localhost:8080"
+    server := &v1.Server{Id:"agent", Name:"agent", DataPath:t.TempDir()}
+    if err := m.store.CreateServer(ctx, server); err != nil { t.Fatal(err) }
+    if err := m.writeAgentSpec(ctx, server, nil); err != nil { t.Fatal(err) }
+    spec, err := runtimespec.ReadAgentSpec(server.DataPath)
+    if err != nil || !spec.GetEnabled() || spec.GetToken() == "" { t.Fatalf("missing enabled spec: %v", err) }
+    stale := server.AgentTokenHash
+    if stale == "" { t.Fatal("missing hash") }
+    if err := m.writeAgentSpec(ctx, server, &v1.ServerProperties{EnableAgent: new(false)}); err != nil { t.Fatal(err) }
+    row, err := m.store.GetServer(ctx, server.Id)
+    if err != nil || row.AgentTokenHash != "" || server.AgentTokenHash != "" { t.Fatalf("hash not revoked: %v", err) }
+    spec, err = runtimespec.ReadAgentSpec(server.DataPath)
+    if err != nil || spec.GetEnabled() || spec.GetToken() != "" { t.Fatalf("disabled spec still active: %v", err) }
+    if err := m.writeAgentSpec(ctx, server, nil); err != nil { t.Fatal(err) }
+    if server.AgentTokenHash == "" || server.AgentTokenHash == stale { t.Fatal("token not rotated") }
 }

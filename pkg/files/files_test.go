@@ -369,3 +369,106 @@ func TestFindWorldDirsGuardsRootAndLinks(t *testing.T) {
 		t.Fatalf("FindWorldDirs = %v, want only overworld", dirs)
 	}
 }
+
+func TestUserPathsAndArchivesExcludeRuntimeState(t *testing.T) {
+    base := t.TempDir()
+    secret := filepath.Join(base, ".discopanel", "agent.json")
+    mustWrite(t, secret, "private")
+    mustWrite(t, filepath.Join(base, "world", ".discopanel", "nested"), "private")
+    mustWrite(t, filepath.Join(base, "world", "level.dat"), "level")
+    mustSymlink(t, ".discopanel", filepath.Join(base, "state"))
+    mustSymlink(t, "../state/agent.json", filepath.Join(base, "world", "alias"))
+    mustSymlink(t, ".discopanel/missing", filepath.Join(base, "dangling"))
+    mustSymlink(t, "world/level.dat", filepath.Join(base, "level"))
+    if err := os.Link(secret, filepath.Join(base, "hardlink")); err != nil { t.Fatal(err) }
+    for _, name := range []string{
+        ".discopanel", "/.DISCOPANEL/", "world/../.discopanel/agent.json",
+        "world/.discopanel/nested", ".discopanel/../world", "a\\.discopanel\\agent.json",
+        "world/alias", "state/new", "dangling", "hardlink", "../outside",
+    } {
+        if _, err := ResolveUserPath(base, name); err == nil { t.Errorf("accepted private path %q", name) }
+        if _, err := CreateZipToWriter([]string{name}, base, io.Discard, true); err == nil { t.Errorf("archived private path %q", name) }
+    }
+    for _, name := range []string{"/world", "level", ".discopanel-old", "world/../server.properties"} {
+        if _, err := ResolveUserPath(base, name); err != nil { t.Errorf("rejected %q: %v", name, err) }
+    }
+    dest := filepath.Join(t.TempDir(), "backup.zip")
+    if _, err := CreateZipArchive([]string{"."}, base, dest, true); err != nil { t.Fatal(err) }
+    zr, err := zip.OpenReader(dest)
+    if err != nil { t.Fatal(err) }
+    defer zr.Close()
+    var levels int
+    for _, f := range zr.File {
+        if IsStatePath(f.Name) { t.Errorf("included %s", f.Name) }
+        if f.FileInfo().IsDir() { continue }
+        rc, err := f.Open()
+        if err != nil { t.Fatal(err) }
+        body, err := io.ReadAll(rc)
+        rc.Close()
+        if err != nil || string(body) != "level" { t.Errorf("unexpected entry %s: %q, %v", f.Name, body, err) }
+        levels++
+    }
+    if levels != 2 { t.Errorf("want level.dat and its safe link, got %d files", levels) }
+    for _, name := range []string{".discopanel/agent.json", "state/agent.json", "world/.DISCOPANEL/name", "world/alias", "hardlink"} {
+        archive := writeTestZip(t, []zipEntry{{name:name, body:"overwritten"}})
+        if _, err := ExtractArchive(t.Context(), archive, base, nil); err == nil { t.Errorf("extracted %q", name) }
+    }
+    if got, err := os.ReadFile(secret); err != nil || string(got) != "private" { t.Fatalf("state changed: %q, %v", got, err) }
+}
+
+func TestResolveUserEntryPathSafeAbsoluteLinks(t *testing.T) {
+	parent := t.TempDir()
+	realBase := filepath.Join(parent, "real-server")
+	sibling := filepath.Join(parent, "real-server2")
+	aliasBase := filepath.Join(parent, "server-link")
+
+	mustWrite(t, filepath.Join(realBase, "server.properties"), "motd=ok\n")
+	mustWrite(t, filepath.Join(realBase, "world", "level.dat"), "level")
+	mustWrite(t, filepath.Join(realBase, ".discopanel", "agent.json"), "secret")
+	mustWrite(t, filepath.Join(sibling, "other.txt"), "outside")
+	if err := os.Link(filepath.Join(realBase, ".discopanel", "agent.json"), filepath.Join(realBase, "agent_hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, realBase, aliasBase)
+
+	for link, target := range map[string]string{
+		"abs_alias":          filepath.Join(aliasBase, "server.properties"),
+		"abs_real":           filepath.Join(realBase, "server.properties"),
+		"abs_dir":            filepath.Join(realBase, "world"),
+		"world/abs_nested":   filepath.Join(realBase, "server.properties"),
+		"abs_dangling_safe":  filepath.Join(realBase, "missing.txt"),
+		"abs_sibling_prefix": filepath.Join(sibling, "other.txt"),
+		"abs_dotdot_escape":  realBase + string(filepath.Separator) + ".." + string(filepath.Separator) + "real-server2" + string(filepath.Separator) + "other.txt",
+		"abs_via_state":      realBase + string(filepath.Separator) + ".discopanel" + string(filepath.Separator) + ".." + string(filepath.Separator) + "server.properties",
+		"abs_state_dir":      filepath.Join(realBase, ".discopanel"),
+		"abs_agent":          filepath.Join(realBase, ".discopanel", "agent.json"),
+		"abs_hardlink":       filepath.Join(realBase, "agent_hardlink"),
+		"abs_loop":           filepath.Join(realBase, "abs_loop"),
+	} {
+		mustSymlink(t, target, filepath.Join(realBase, link))
+	}
+
+	for _, safe := range []string{"abs_alias", "abs_real", "abs_dir", "world/abs_nested", "abs_dangling_safe"} {
+		if _, err := ResolveUserEntryPath(aliasBase, safe); err != nil {
+			t.Errorf("ResolveUserEntryPath(%q) rejected safe link: %v", safe, err)
+		}
+		if _, err := ResolveUserPath(aliasBase, safe); err == nil {
+			t.Errorf("ResolveUserPath(%q) should still reject absolute symlink", safe)
+		}
+	}
+
+	for _, blocked := range []string{
+		"abs_sibling_prefix",
+		"abs_dotdot_escape",
+		"abs_via_state",
+		"abs_state_dir",
+		"abs_agent",
+		"abs_hardlink",
+		"abs_loop",
+		"abs_dir/level.dat",
+	} {
+		if _, err := ResolveUserEntryPath(aliasBase, blocked); err == nil {
+			t.Errorf("ResolveUserEntryPath(%q) accepted unsafe path", blocked)
+		}
+	}
+}

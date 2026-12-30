@@ -19,8 +19,78 @@ import (
 	"time"
 
 	"github.com/discohaus/discopanel/pkg/minecraft"
+	"github.com/discohaus/discopanel/pkg/runtimespec"
 	"github.com/mholt/archives"
 )
+
+// IsStatePath checks components before cleaning, including paths from foreign archives.
+func IsStatePath(name string) bool {
+	for part := range strings.SplitSeq(strings.ReplaceAll(name, "\\", "/"), "/") {
+		if strings.EqualFold(strings.TrimRight(part, " ."), runtimespec.StateDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveUserPath is for user-selected server files. Runtime code can still
+// access private state with the lower-level jailed operations.
+func ResolveUserPath(base, name string) (string, error) {
+	rel, err := jailRel(name)
+	if err != nil || IsStatePath(name) || linkEscapes(base, rel, true) {
+		return "", fs.ErrPermission
+	}
+	full := filepath.Join(base, rel)
+	if info, err := os.Stat(full); err == nil && isAgentFile(base, info) {
+		return "", fs.ErrPermission
+	}
+	return full, nil
+}
+
+// ResolveUserEntryPath resolves a user-visible directory entry for listing or
+// unlinking. Parent components still follow ResolveUserPath rules; only the
+// final entry may be a symlink with an absolute target staying within base and
+// outside runtime state.
+func ResolveUserEntryPath(base, name string) (string, error) {
+	rel, err := jailRel(name)
+	if err != nil || IsStatePath(name) {
+		return "", fs.ErrPermission
+	}
+	if parent := filepath.Dir(rel); parent != "." {
+		if _, err := ResolveUserPath(base, parent); err != nil {
+			return "", fs.ErrPermission
+		}
+	}
+	if linkEscapesOpts(base, rel, true, true) {
+		return "", fs.ErrPermission
+	}
+	full := filepath.Join(base, rel)
+	if info, err := os.Stat(full); err == nil && isAgentFile(base, info) {
+		return "", fs.ErrPermission
+	}
+	return full, nil
+}
+
+// Also guard hard links and check the opened file, not just its name.
+func isAgentFile(base string, info fs.FileInfo) bool {
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	agent, err := os.Stat(runtimespec.AgentPath(base))
+	return err == nil && os.SameFile(agent, info)
+}
+
+func OpenUserFileUnder(base, rel string) (*os.File, os.FileInfo, error) {
+	if _, err := ResolveUserPath(base, rel); err != nil {
+		return nil, nil, err
+	}
+	f, info, err := OpenFileUnder(base, rel)
+	if err == nil && isAgentFile(base, info) {
+		f.Close()
+		return nil, nil, fs.ErrPermission
+	}
+	return f, info, err
+}
 
 // Joins rel under base and rejects escaping paths
 func ResolveUnder(base, rel string) (string, error) {
@@ -144,6 +214,9 @@ func walkJailDir(jail *os.Root, dir string, visit func(name string, d fs.DirEntr
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
+		if IsStatePath(entry.Name()) {
+			continue
+		}
 		name := filepath.Join(dir, entry.Name())
 		if err := visit(name, entry); err != nil {
 			return err
@@ -193,6 +266,23 @@ func RemoveUnder(base, rel string) error {
 	return jail.RemoveAll(rel)
 }
 
+// Unlinks a single entry under base without following symlinks or recursing
+func UnlinkUnder(base, rel string) error {
+	rel, err := jailRel(rel)
+	if err != nil || rel == "." {
+		return fmt.Errorf("refusing to remove %q", rel)
+	}
+	jail, err := openJail(base)
+	if err != nil {
+		return err
+	}
+	defer jail.Close()
+	if err := jail.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // Renames a path inside base, creating parent directories
 func RenameUnder(base, oldRel, newRel string) error {
 	oldRel, err := jailRel(oldRel)
@@ -216,6 +306,12 @@ func RenameUnder(base, oldRel, newRel string) error {
 
 // Copies a file or folder tree inside base
 func CopyUnder(base, srcRel, dstRel string) error {
+	if _, err := ResolveUserPath(base, srcRel); err != nil {
+		return err
+	}
+	if _, err := ResolveUserPath(base, dstRel); err != nil {
+		return err
+	}
 	srcRel, err := jailRel(srcRel)
 	if err != nil {
 		return err
@@ -245,6 +341,9 @@ func CopyUnder(base, srcRel, dstRel string) error {
 			return err
 		}
 		target := filepath.Join(dstRel, inner)
+		if _, err := ResolveUserPath(base, target); err != nil {
+			return err
+		}
 		if d == nil || d.IsDir() {
 			return mkdirAllIn(jail, target, 0755)
 		}
@@ -269,6 +368,9 @@ func copyFileIn(jail *os.Root, srcRel, dstRel string) error {
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", srcRel)
+	}
+	if isAgentFile(jail.Name(), info) {
+		return fs.ErrPermission
 	}
 	return stageIn(jail, in, info.Mode().Perm(), dstRel)
 }
@@ -482,8 +584,21 @@ func stageOnto(src, dst string) error {
 
 // Reports whether rel escapes base through any symlink
 func LinkEscapes(base, rel string) bool {
+	return linkEscapes(base, rel, false)
+}
+
+func linkEscapes(base, rel string, excludeState bool) bool {
+	return linkEscapesOpts(base, rel, excludeState, false)
+}
+
+func linkEscapesOpts(base, rel string, excludeState, allowAbsInBase bool) bool {
+	baseClean := filepath.Clean(base)
+	var (
+		baseReal     string
+		baseRealDone bool
+	)
 	pending := strings.Split(filepath.Clean(rel), string(filepath.Separator))
-	cur := base
+	cur := baseClean
 	hops := 0
 	for len(pending) > 0 {
 		part := pending[0]
@@ -492,7 +607,7 @@ func LinkEscapes(base, rel string) bool {
 		case "", ".":
 			continue
 		case "..":
-			if cur == base {
+			if cur == baseClean {
 				return true
 			}
 			cur = filepath.Dir(cur)
@@ -510,13 +625,76 @@ func LinkEscapes(base, rel string) bool {
 		}
 		target, err := os.Readlink(next)
 		hops++
-		// Reject absolute symlink targets and excessive hop counts
-		if err != nil || filepath.IsAbs(target) || hops > 32 {
+		if err != nil || hops > 32 {
+			return true
+		}
+		if filepath.IsAbs(target) {
+			if !allowAbsInBase {
+				return true
+			}
+			if !baseRealDone {
+				baseReal, _ = resolveExisting(baseClean)
+				baseRealDone = true
+			}
+			suffix, ok := stripBaseTarget(baseClean, baseReal, target)
+			if !ok || (excludeState && IsStatePath(suffix)) {
+				return true
+			}
+			cur = baseClean
+			pending = append(strings.Split(suffix, string(filepath.Separator)), pending...)
+			continue
+		}
+		if excludeState && IsStatePath(target) {
 			return true
 		}
 		pending = append(strings.Split(target, string(filepath.Separator)), pending...)
 	}
 	return false
+}
+
+// Converts an absolute symlink target within baseClean or baseReal into its
+// uncleaned relative suffix so state-path and parent-traversal checks still run.
+func stripBaseTarget(baseClean, baseReal, target string) (string, bool) {
+	norm := collapseSeparators(filepath.FromSlash(target))
+	if suffix, ok := stripBasePrefix(baseClean, norm); ok {
+		return suffix, true
+	}
+	if baseReal != "" && baseReal != baseClean {
+		if suffix, ok := stripBasePrefix(baseReal, norm); ok {
+			return suffix, true
+		}
+	}
+	return "", false
+}
+
+func collapseSeparators(p string) string {
+	sep := string(filepath.Separator)
+	double := sep + sep
+	for strings.Contains(p, double) {
+		p = strings.ReplaceAll(p, double, sep)
+	}
+	return p
+}
+
+func stripBasePrefix(base, target string) (string, bool) {
+	if base == "" || !strings.HasPrefix(target, base) {
+		return "", false
+	}
+	rest := target[len(base):]
+	if rest == "" {
+		return ".", true
+	}
+	if rest[0] == filepath.Separator {
+		rest = strings.TrimLeft(rest, string(filepath.Separator))
+		if rest == "" {
+			return ".", true
+		}
+		return rest, true
+	}
+	if base[len(base)-1] == filepath.Separator {
+		return rest, true
+	}
+	return "", false
 }
 
 // Reports whether child is at or inside parent
@@ -684,6 +862,12 @@ func ExtractArchiveUnder(ctx context.Context, rootDir, archiveRel, destRel strin
 }
 
 func extractArchiveUnder(ctx context.Context, rootDir, archiveRel, destRel string, counter *atomic.Int32, limits extractLimits) (int, error) {
+	if _, err := ResolveUserPath(rootDir, archiveRel); err != nil {
+		return 0, err
+	}
+	if _, err := ResolveUserPath(rootDir, destRel); err != nil {
+		return 0, err
+	}
 	archiveRel, err := jailRel(archiveRel)
 	if err != nil {
 		return 0, err
@@ -751,7 +935,7 @@ func extractArchiveInto(ctx context.Context, archiveName string, archiveFile *os
 	err = extractor.Extract(ctx, stream, func(ctx context.Context, f archives.FileInfo) error {
 		// Reject path traversal entries
 		rel, err := jailRel(f.NameInArchive)
-		if err != nil {
+		if err != nil || IsStatePath(f.NameInArchive) || linkEscapes(jail.Name(), rel, true) {
 			return fmt.Errorf("illegal file path in archive: %s", f.NameInArchive)
 		}
 
@@ -777,6 +961,9 @@ func extractArchiveInto(ctx context.Context, archiveName string, archiveFile *os
 			return fmt.Errorf("failed to create parent directory: %w", err)
 		}
 
+		if existing, err := jail.Stat(rel); err == nil && isAgentFile(jail.Name(), existing) {
+			return fs.ErrPermission
+		}
 		_, existedErr := jail.Lstat(rel)
 		outFile, err := jail.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
@@ -955,6 +1142,9 @@ func createZipToWriter(paths []string, basePath string, w io.Writer, compress bo
 
 	count := 0
 	addFile := func(rel, name string, link bool) error {
+		if link && linkEscapes(basePath, rel, true) {
+			return nil
+		}
 		if skipRel != "" && filepath.Clean(rel) == filepath.Clean(skipRel) {
 			return nil
 		}
@@ -976,7 +1166,7 @@ func createZipToWriter(paths []string, basePath string, w io.Writer, compress bo
 			return fmt.Errorf("%s links to a folder, archive its target instead", name)
 		}
 		// Skip non-regular files like pipes and devices
-		if !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() || isAgentFile(basePath, info) {
 			return nil
 		}
 		header, err := zip.FileInfoHeader(info)
@@ -995,6 +1185,9 @@ func createZipToWriter(paths []string, basePath string, w io.Writer, compress bo
 	}
 
 	for _, p := range paths {
+		if _, err := ResolveUserPath(basePath, p); err != nil {
+			return count, err
+		}
 		rel, err := jailRel(p)
 		if err != nil {
 			return count, fmt.Errorf("failed to stat %s: %w", p, err)
@@ -1005,7 +1198,7 @@ func createZipToWriter(paths []string, basePath string, w io.Writer, compress bo
 		}
 
 		if !info.IsDir() {
-			if err := addFile(rel, p, false); err != nil {
+			if err := addFile(rel, rel, false); err != nil {
 				return count, fmt.Errorf("failed to write %s to zip: %w", p, err)
 			}
 			continue
@@ -1045,6 +1238,9 @@ func CreateZipArchive(paths []string, basePath string, destPath string, compress
 
 // Creates a zip archive atomically inside basePath
 func CreateZipArchiveUnder(paths []string, basePath string, destRel string, compress bool) (int, error) {
+	if _, err := ResolveUserPath(basePath, destRel); err != nil {
+		return 0, err
+	}
 	destRel, err := jailRel(destRel)
 	if err != nil || destRel == "." {
 		return 0, fmt.Errorf("invalid archive destination: %s", destRel)

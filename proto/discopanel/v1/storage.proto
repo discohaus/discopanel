@@ -962,7 +962,7 @@ message Server {
       {
         name: "GetServerByAgentTokenHash"
         kind: QUERY_KIND_GET
-        where: "agent_token_hash = ? AND agent_token_hash != ''"
+        where: "agent_token_hash = ? AND agent_token_hash != '' AND NOT EXISTS (SELECT 1 FROM server_properties WHERE server_id = servers.id AND enable_agent = false)"
         params: ["hash string"]
       }
     ]
@@ -1921,7 +1921,7 @@ message ProxyConfig {
 message ServerProperties {
   option (protogorm.v1.model) = {
     table: "server_properties"
-    skip: ["get"]
+    skip: ["get", "update"]
     queries: [
       {
         name: "GetServerProperties"
